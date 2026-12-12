@@ -32,6 +32,8 @@ import {
   type ResolvedSeedPlayer,
   type TrackedPlayer,
 } from './storage/roster-store.js';
+import { UpdateChecker, type UpdateCheckerFetch } from './version/update-checker.js';
+import { readLocalVersion } from './version/version.js';
 
 export type AppLogger = LoggerLike & PipelineLogger & AdviceLogger;
 
@@ -63,6 +65,8 @@ export interface AppOverrides {
   createKookWsClient?: (options: KookWsClientOptions) => AppKookWsClient;
   nowMs?: () => number;
   runPollerImmediatelyOnStart?: boolean;
+  updateCheckFetch?: UpdateCheckerFetch;
+  currentVersion?: string;
 }
 
 export interface BotApp {
@@ -208,6 +212,8 @@ export async function createApp(
   let matchProcessor: MatchProcessor;
   let poller: MatchPoller;
   let wsClient: AppKookWsClient | null = null;
+  let updateChecker: UpdateChecker | null = null;
+  const currentVersion = overrides?.currentVersion ?? readLocalVersion();
   const inFlightCommandTasks = new Set<Promise<void>>();
 
   try {
@@ -264,6 +270,21 @@ export async function createApp(
       nowMs,
       runImmediatelyOnStart: overrides?.runPollerImmediatelyOnStart ?? true,
     });
+
+    if (config.updateCheckEnabled) {
+      updateChecker = new UpdateChecker({
+        currentVersion,
+        repo: config.updateCheckRepo,
+        branch: config.updateCheckBranch,
+        kookChannelId: config.kookChannelId,
+        kookClient,
+        matchStore,
+        logger,
+        intervalMs: config.updateCheckIntervalHours * 60 * 60 * 1000,
+        proxyUrl: config.pubgHttpProxy,
+        ...(overrides?.updateCheckFetch ? { fetchImpl: overrides.updateCheckFetch } : {}),
+      });
+    }
 
     // Mode B (interactive) only: construct KookCommandHandler and KookWsClient.
     // Mode A (push_only) intentionally never constructs KookWsClient or connects to KOOK gateway.
@@ -500,6 +521,7 @@ export async function createApp(
     const runStart = (async (): Promise<void> => {
       let pollerStarted = false;
       let wsStarted = false;
+      let updateCheckerStarted = false;
 
       try {
         await syncRosterOnStartup();
@@ -526,19 +548,29 @@ export async function createApp(
           }
         }
 
+        if (updateChecker !== null) {
+          updateChecker.start();
+          updateCheckerStarted = true;
+        }
+
         started = true;
         logger.info(
           {
+            version: currentVersion,
             interactionMode: config.interactionMode,
             pubgPlatform: config.pubgPlatform,
             adviceMode: config.adviceMode,
             pollIntervalSec: config.pollIntervalSec,
             activePlayers: rosterStore.listActive().length,
             proxyEnabled: Boolean(config.pubgHttpProxy),
+            updateCheckEnabled: config.updateCheckEnabled,
           },
           'KookPUBGBot started',
         );
       } catch (err) {
+        if (updateCheckerStarted && updateChecker !== null) {
+          await updateChecker.stop().catch(() => undefined);
+        }
         if (wsStarted && wsClient !== null) {
           await wsClient.stop().catch(() => undefined);
         }
@@ -567,6 +599,14 @@ export async function createApp(
     stopPromise = (async (): Promise<void> => {
       if (startPromise !== null) {
         await startPromise.catch(() => undefined);
+      }
+
+      if (updateChecker !== null) {
+        try {
+          await updateChecker.stop();
+        } catch (err) {
+          logger.warn({ err: formatError(err) }, 'Error while stopping UpdateChecker');
+        }
       }
 
       if (wsClient !== null) {

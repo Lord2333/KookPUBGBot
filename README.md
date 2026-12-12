@@ -252,6 +252,10 @@ export class CustomLlmAdviceProvider implements AdviceProvider {
 | `BROWSER_IDLE_TIMEOUT_SEC` | 否 | `60` | Playwright Chromium 空闲自动关闭超时（秒） |
 | `TZ` | 否 | `Asia/Shanghai` | 对局结束时间与日志显示时区（也支持 `TIMEZONE` 覆盖） |
 | `LOG_LEVEL` | 否 | `info` | 日志级别：`fatal`/`error`/`warn`/`info`/`debug`/`trace`/`silent` |
+| `UPDATE_CHECK_ENABLED` | 否 | `true` | 是否开启 GitHub 仓库 `package.json` 版本自动更新检测（发现新版本后在频道提示一次并附最新 Release 链接） |
+| `UPDATE_CHECK_REPO` | 否 | `Lord2333/KookPUBGBot` | 用于检测新版本的 GitHub 仓库（`owner/repo` 格式） |
+| `UPDATE_CHECK_BRANCH` | 否 | `main` | 检测 `package.json` 所使用的 GitHub 分支 |
+| `UPDATE_CHECK_INTERVAL_HOURS` | 否 | `6` | 定时检查新版本的间隔（小时，正整数） |
 
 ---
 
@@ -269,6 +273,9 @@ npx playwright install chromium
 # 使用模拟吃鸡对局本地渲染战绩卡片（输出 ./preview-card.png）
 npm run preview:card
 
+# 一次渲染全部三种三级头吃鸡主角顶部背景效果（吃鸡 / 第 2 名遗憾 / 5 分钟内落地成盒）
+npm run preview:card -- --all
+
 # 运行 TypeScript 编译与全部测试
 npm run build
 npm test
@@ -277,7 +284,7 @@ npm test
 npm run dev
 ```
 
-执行 `npm run preview:card` 后会在项目根目录生成 `preview-card.png`（已加入 `.gitignore`），可直接打开检查中文字体、数值对齐、高光彩蛋与复盘建议排版效果。
+执行 `npm run preview:card` 后会在项目根目录生成 `preview-card.png`（`--all` 还会生成 `preview-card-runner-up.png` 与 `preview-card-early-death.png`，均已加入 `.gitignore`），可直接打开检查中文字体、三级头鸡顶部特效、数值对齐、高光彩蛋与复盘建议排版效果。
 
 ---
 

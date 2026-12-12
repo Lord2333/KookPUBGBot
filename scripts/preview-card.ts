@@ -127,23 +127,161 @@ const MOCK_CHICKEN_DINNER_MATCH: MatchReportViewModel = {
   telemetryDegraded: false,
 };
 
-async function main(): Promise<void> {
-  const outputPath = resolve(process.cwd(), process.argv[2] ?? 'preview-card.png');
-  const renderer = new PlaywrightCardRenderer({ idleTimeoutMs: 5_000 });
+const MOCK_RUNNER_UP_MATCH: MatchReportViewModel = {
+  matchId: 'b7e4c19d-3a20-4f88-9c31-18b42a9d0e22',
+  rank: 2,
+  totalTeams: 27,
+  mapZh: '泰戈',
+  mapEn: 'Taego',
+  modeLabel: '四排 TPP',
+  durationSec: 1690,
+  finishedAtText: '2026-12-12 22:30',
+  members: [
+    {
+      accountId: 'account.alpha',
+      pubgName: '91_MrDeng',
+      displayName: '邓先森',
+      isTracked: true,
+      isMvp: true,
+      kills: 4,
+      assists: 1,
+      dbnos: 5,
+      damageDealt: 659,
+      revives: 1,
+      survivalTimeSec: 1685,
+      headshotKills: 1,
+      longestKill: 177,
+    },
+    {
+      accountId: 'account.bravo',
+      pubgName: 'LaoWang_Medic',
+      displayName: '老王',
+      isTracked: true,
+      isMvp: false,
+      kills: 2,
+      assists: 2,
+      dbnos: 2,
+      damageDealt: 312,
+      revives: 2,
+      survivalTimeSec: 1620,
+      headshotKills: 0,
+      longestKill: 84,
+    },
+  ],
+  highlights: [
+    {
+      category: 'longest_kill',
+      title: '超远狙杀',
+      description: '91_MrDeng 使用 Mk14 在 177m 外完成超远淘汰',
+      playerName: '91_MrDeng',
+      accountId: 'account.alpha',
+    },
+  ],
+  advices: [
+    {
+      accountId: 'account.alpha',
+      playerName: '91_MrDeng',
+      tags: ['输出核心', '决赛圈缺投掷'],
+      summary: '全场打出 659 伤害，距离吃鸡仅差一步，决赛圈多留两颗烟雷能进一步提高胜率。',
+    },
+  ],
+  telemetryDegraded: false,
+};
+
+const MOCK_EARLY_DEATH_MATCH: MatchReportViewModel = {
+  matchId: 'c9d2a011-7e55-4b10-a042-77c12f8e4a99',
+  rank: 24,
+  totalTeams: 27,
+  mapZh: '萨诺',
+  mapEn: 'Sanhok',
+  modeLabel: '四排 FPP',
+  durationSec: 1580,
+  finishedAtText: '2026-12-12 23:05',
+  members: [
+    {
+      accountId: 'account.alpha',
+      pubgName: 'Ares_Sniper98k',
+      displayName: '阿强',
+      isTracked: true,
+      isMvp: true,
+      kills: 0,
+      assists: 0,
+      dbnos: 1,
+      damageDealt: 86,
+      revives: 0,
+      survivalTimeSec: 164,
+      headshotKills: 0,
+      longestKill: 0,
+    },
+    {
+      accountId: 'account.bravo',
+      pubgName: 'XiaoChen_RushB',
+      displayName: '小陈',
+      isTracked: true,
+      isMvp: false,
+      kills: 0,
+      assists: 0,
+      dbnos: 0,
+      damageDealt: 24,
+      revives: 0,
+      survivalTimeSec: 142,
+      headshotKills: 0,
+      longestKill: 0,
+    },
+  ],
+  highlights: [],
+  advices: [
+    {
+      accountId: 'account.alpha',
+      playerName: 'Ares_Sniper98k',
+      tags: ['前期出局'],
+      summary: '落地 2 分钟内交火偏急，下把跳点可先拉开视野拿齐基础防具再接团。',
+    },
+  ],
+  telemetryDegraded: false,
+};
+
+async function renderVariant(
+  renderer: PlaywrightCardRenderer,
+  vm: MatchReportViewModel,
+  outputPath: string,
+): Promise<void> {
   const startedAt = Date.now();
+  const pngBuffer = await renderer.render(vm);
+  await writeFile(outputPath, pngBuffer);
+
+  const width = pngBuffer.readUInt32BE(16);
+  const height = pngBuffer.readUInt32BE(20);
+  const elapsedMs = Date.now() - startedAt;
+  const sizeKb = (pngBuffer.length / 1024).toFixed(1);
+
+  console.log(
+    `Generated preview card: ${outputPath} (${width}x${height}px, ${sizeKb} KB, ${elapsedMs}ms)`,
+  );
+}
+
+async function main(): Promise<void> {
+  const arg = process.argv[2];
+  const renderer = new PlaywrightCardRenderer({ idleTimeoutMs: 5_000 });
 
   try {
-    const pngBuffer = await renderer.render(MOCK_CHICKEN_DINNER_MATCH);
-    await writeFile(outputPath, pngBuffer);
+    if (arg === '--all') {
+      await renderVariant(renderer, MOCK_CHICKEN_DINNER_MATCH, resolve(process.cwd(), 'preview-card.png'));
+      await renderVariant(
+        renderer,
+        MOCK_RUNNER_UP_MATCH,
+        resolve(process.cwd(), 'preview-card-runner-up.png'),
+      );
+      await renderVariant(
+        renderer,
+        MOCK_EARLY_DEATH_MATCH,
+        resolve(process.cwd(), 'preview-card-early-death.png'),
+      );
+      return;
+    }
 
-    const width = pngBuffer.readUInt32BE(16);
-    const height = pngBuffer.readUInt32BE(20);
-    const elapsedMs = Date.now() - startedAt;
-    const sizeKb = (pngBuffer.length / 1024).toFixed(1);
-
-    console.log(
-      `Generated preview card: ${outputPath} (${width}x${height}px, ${sizeKb} KB, ${elapsedMs}ms)`,
-    );
+    const outputPath = resolve(process.cwd(), arg ?? 'preview-card.png');
+    await renderVariant(renderer, MOCK_CHICKEN_DINNER_MATCH, outputPath);
   } finally {
     await renderer.close();
   }

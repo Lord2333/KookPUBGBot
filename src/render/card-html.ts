@@ -1,5 +1,10 @@
 import type { PlayerAdvice } from '../advice/types.js';
 import type { FunHighlight, FunHighlightCategory } from '../pubg/types.js';
+import { HEADER_BANNER_DATA_URIS, type HeaderBannerMood } from './banner-assets.js';
+
+export type { HeaderBannerMood } from './banner-assets.js';
+
+export const EARLY_DEATH_MAX_SURVIVAL_SEC = 300;
 
 export interface CardMemberRow {
   accountId: string;
@@ -88,7 +93,43 @@ function formatSurvivalTime(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function resolveRankTheme(rank: number, totalTeams: number): RankThemeMeta {
+export function resolveHeaderBannerMood(
+  vm: Pick<MatchReportViewModel, 'rank' | 'members'>,
+): HeaderBannerMood | null {
+  const safeRank = Number.isFinite(vm.rank) && vm.rank > 0 ? Math.round(vm.rank) : 0;
+  if (safeRank === 1) {
+    return 'chicken';
+  }
+  if (safeRank === 2) {
+    return 'runner_up';
+  }
+
+  const trackedMembers = vm.members.filter((m) => m.isTracked);
+  const relevantMembers = trackedMembers.length > 0 ? trackedMembers : vm.members;
+  if (relevantMembers.length === 0) {
+    return null;
+  }
+
+  let maxSurvivalSec = 0;
+  for (const member of relevantMembers) {
+    const survival = safeNonNegativeInt(member.survivalTimeSec);
+    if (survival > maxSurvivalSec) {
+      maxSurvivalSec = survival;
+    }
+  }
+
+  if (maxSurvivalSec <= EARLY_DEATH_MAX_SURVIVAL_SEC) {
+    return 'early_death';
+  }
+
+  return null;
+}
+
+function resolveRankTheme(
+  rank: number,
+  totalTeams: number,
+  bannerMood: HeaderBannerMood | null,
+): RankThemeMeta {
   const safeRank = Number.isFinite(rank) && rank > 0 ? Math.round(rank) : 0;
   const safeTeams = Number.isFinite(totalTeams) && totalTeams > 0 ? Math.round(totalTeams) : 0;
   const teamFraction = safeTeams > 0 ? `第 ${safeRank || '-'} / ${safeTeams} 队` : `第 ${safeRank || '-'} 名`;
@@ -100,11 +141,41 @@ function resolveRankTheme(rank: number, totalTeams: number): RankThemeMeta {
       subText: teamFraction,
       accent: '#f5b942',
       accentBright: '#ffd97d',
-      accentSoft: 'rgba(245, 185, 66, 0.14)',
-      accentBorder: 'rgba(245, 185, 66, 0.42)',
+      accentSoft: 'rgba(245, 185, 66, 0.16)',
+      accentBorder: 'rgba(245, 185, 66, 0.5)',
       headerGlow:
-        'linear-gradient(118deg, rgba(245, 185, 66, 0.22) 0%, rgba(245, 185, 66, 0.06) 42%, rgba(20, 25, 35, 0) 76%)',
+        'linear-gradient(112deg, rgba(245, 185, 66, 0.24) 0%, rgba(245, 185, 66, 0.08) 38%, rgba(20, 25, 35, 0.02) 64%, rgba(245, 185, 66, 0.1) 100%)',
       headlineColor: '#ffd97d',
+    };
+  }
+  if (bannerMood === 'runner_up') {
+    return {
+      className: 'theme-top10',
+      badgeText: '一步之遥 · 惜败第二',
+      subText: teamFraction,
+      accent: '#cbd5e1',
+      accentBright: '#f1f5f9',
+      accentSoft: 'rgba(148, 163, 184, 0.16)',
+      accentBorder: 'rgba(203, 213, 225, 0.42)',
+      headerGlow:
+        'linear-gradient(116deg, rgba(148, 163, 184, 0.2) 0%, rgba(100, 116, 139, 0.08) 44%, rgba(20, 25, 35, 0.02) 76%)',
+      headlineColor: '#e2e8f0',
+    };
+  }
+  if (bannerMood === 'early_death') {
+    const className: RankThemeMeta['className'] =
+      safeRank >= 2 && safeRank <= 10 ? 'theme-top10' : 'theme-default';
+    return {
+      className,
+      badgeText: '落地成盒 · 光速出局',
+      subText: teamFraction,
+      accent: '#60a5fa',
+      accentBright: '#93c5fd',
+      accentSoft: 'rgba(96, 165, 250, 0.15)',
+      accentBorder: 'rgba(96, 165, 250, 0.4)',
+      headerGlow:
+        'linear-gradient(116deg, rgba(59, 130, 246, 0.2) 0%, rgba(30, 58, 138, 0.12) 46%, rgba(20, 25, 35, 0.02) 78%)',
+      headlineColor: '#bfdbfe',
     };
   }
   if (safeRank >= 2 && safeRank <= 10) {
@@ -416,7 +487,14 @@ const CARD_STYLES = `
     background: linear-gradient(90deg, var(--accent) 0%, var(--accent-bright) 48%, rgba(255, 255, 255, 0.08) 100%);
   }
 
+  .top-accent-bar.accent-chicken {
+    height: 5px;
+    background: linear-gradient(90deg, #d97706 0%, #f5b942 28%, #fff0b8 56%, #f5b942 78%, rgba(245, 185, 66, 0.25) 100%);
+    box-shadow: 0 2px 16px rgba(245, 185, 66, 0.45);
+  }
+
   .card-header {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -424,9 +502,87 @@ const CARD_STYLES = `
     padding: 22px 24px 20px;
     background-image: var(--header-glow);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+
+  .card-header.has-banner {
+    min-height: 164px;
+    padding: 24px 24px 22px;
+  }
+
+  .header-banner-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 0;
+  }
+
+  .header-banner-art {
+    position: absolute;
+    top: -4px;
+    bottom: -4px;
+    left: 56%;
+    transform: translateX(-50%);
+    width: 340px;
+    background-size: contain;
+    background-position: center bottom;
+    background-repeat: no-repeat;
+    opacity: 0.94;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.8) 16%, #000 30%, #000 72%, rgba(0, 0, 0, 0.8) 86%, transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.8) 16%, #000 30%, #000 72%, rgba(0, 0, 0, 0.8) 86%, transparent 100%);
+  }
+
+  .card-header.banner-chicken .header-banner-art {
+    top: -6px;
+    bottom: -6px;
+    width: 360px;
+    filter: drop-shadow(0 0 22px rgba(245, 185, 66, 0.22));
+  }
+
+  .card-header.banner-runner-up .header-banner-art {
+    opacity: 0.88;
+    filter: saturate(0.95) drop-shadow(0 0 18px rgba(148, 163, 184, 0.16));
+  }
+
+  .card-header.banner-early-death .header-banner-art {
+    opacity: 0.9;
+    filter: drop-shadow(0 0 18px rgba(59, 130, 246, 0.2));
+  }
+
+  .header-banner-fx {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+  }
+
+  .header-banner-fx svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .card-header.banner-chicken .header-banner-fx {
+    background:
+      radial-gradient(ellipse 300px 150px at 56% 52%, rgba(255, 217, 125, 0.15) 0%, rgba(245, 185, 66, 0.04) 55%, transparent 80%),
+      radial-gradient(ellipse 220px 140px at 8% 50%, rgba(245, 185, 66, 0.14) 0%, transparent 72%);
+  }
+
+  .card-header.banner-runner-up .header-banner-fx {
+    background:
+      radial-gradient(ellipse 320px 150px at 56% 40%, rgba(148, 163, 184, 0.14) 0%, rgba(100, 116, 139, 0.04) 58%, transparent 80%),
+      linear-gradient(180deg, rgba(15, 23, 42, 0.18) 0%, rgba(15, 23, 42, 0.35) 100%);
+  }
+
+  .card-header.banner-early-death .header-banner-fx {
+    background:
+      radial-gradient(ellipse 290px 150px at 56% 36%, rgba(59, 130, 246, 0.18) 0%, rgba(30, 58, 138, 0.06) 56%, transparent 82%),
+      linear-gradient(180deg, rgba(10, 15, 28, 0.12) 0%, rgba(10, 15, 28, 0.34) 100%);
   }
 
   .header-left {
+    position: relative;
+    z-index: 2;
     display: flex;
     align-items: center;
     gap: 18px;
@@ -446,6 +602,11 @@ const CARD_STYLES = `
     border: 1px solid var(--accent-border);
     color: var(--accent);
     flex-shrink: 0;
+    backdrop-filter: blur(4px);
+  }
+
+  .card-header.banner-chicken .rank-emblem {
+    box-shadow: 0 0 24px rgba(245, 185, 66, 0.24), inset 0 1px 0 rgba(255, 240, 184, 0.3);
   }
 
   .rank-emblem .icon-crown,
@@ -483,6 +644,11 @@ const CARD_STYLES = `
     font-weight: 800;
     letter-spacing: 0.02em;
     color: var(--headline-color, #f8fafc);
+    text-shadow: 0 2px 10px rgba(12, 15, 20, 0.85);
+  }
+
+  .card-header.banner-chicken .rank-headline {
+    text-shadow: 0 0 18px rgba(245, 185, 66, 0.38), 0 2px 10px rgba(12, 15, 20, 0.85);
   }
 
   .rank-fraction-pill {
@@ -495,6 +661,7 @@ const CARD_STYLES = `
     background: var(--accent-soft);
     border: 1px solid var(--accent-border);
     color: var(--accent-bright);
+    backdrop-filter: blur(4px);
   }
 
   .map-mode-row {
@@ -510,7 +677,8 @@ const CARD_STYLES = `
     align-items: center;
     gap: 6px;
     min-width: 0;
-    max-width: 310px;
+    max-width: 280px;
+    text-shadow: 0 1px 8px rgba(12, 15, 20, 0.9);
   }
 
   .icon-meta {
@@ -534,7 +702,7 @@ const CARD_STYLES = `
     font-weight: 600;
     letter-spacing: 0.06em;
     text-transform: uppercase;
-    color: #64748b;
+    color: #7c8ba1;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -548,15 +716,18 @@ const CARD_STYLES = `
     font-size: 12px;
     font-weight: 600;
     color: #cbd5e1;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(12, 15, 20, 0.58);
+    border: 1px solid rgba(255, 255, 255, 0.11);
     max-width: 180px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    backdrop-filter: blur(4px);
   }
 
   .header-right {
+    position: relative;
+    z-index: 2;
     display: flex;
     flex-direction: column;
     align-items: flex-end;
@@ -577,8 +748,9 @@ const CARD_STYLES = `
     min-width: 72px;
     padding: 6px 10px;
     border-radius: 8px;
-    background: rgba(12, 15, 20, 0.55);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(12, 15, 20, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    backdrop-filter: blur(4px);
   }
 
   .kpi-label {
@@ -1193,8 +1365,70 @@ const CARD_STYLES = `
   }
 `;
 
+function renderHeaderBannerFxSvg(mood: HeaderBannerMood): string {
+  if (mood === 'chicken') {
+    return `<svg viewBox="0 0 920 170" preserveAspectRatio="none" aria-hidden="true">
+      <g fill="#ffd97d" opacity="0.72">
+        <path d="M358 24l2.5 6.5L367 33l-6.5 2.5L358 42l-2.5-6.5L349 33l6.5-2.5Z"/>
+        <path d="M640 20l2 5.2 5.2 2-5.2 2-2 5.2-2-5.2-5.2-2 5.2-2Z"/>
+        <path d="M396 130l1.8 4.4 4.4 1.8-4.4 1.8-1.8 4.4-1.8-4.4-4.4-1.8 4.4-1.8Z" opacity="0.65"/>
+        <path d="M618 118l2.2 5.5 5.5 2.2-5.5 2.2-2.2 5.5-2.2-5.5-5.5-2.2 5.5-2.2Z" opacity="0.65"/>
+      </g>
+      <g fill="#f5b942" opacity="0.52">
+        <rect x="330" y="54" width="9" height="4" rx="1.5" transform="rotate(-24 330 54)"/>
+        <rect x="415" y="18" width="10" height="4" rx="1.5" transform="rotate(28 415 18)"/>
+        <rect x="598" y="34" width="10" height="4" rx="1.5" transform="rotate(-32 598 34)"/>
+        <rect x="664" y="64" width="8" height="4" rx="1.5" transform="rotate(22 664 64)"/>
+        <circle cx="378" cy="96" r="2.2"/>
+        <circle cx="634" cy="88" r="2.4"/>
+        <circle cx="442" cy="146" r="2"/>
+        <circle cx="585" cy="144" r="2"/>
+      </g>
+    </svg>`;
+  }
+  if (mood === 'runner_up') {
+    return `<svg viewBox="0 0 920 170" preserveAspectRatio="none" aria-hidden="true">
+      <g stroke="#94a3b8" stroke-linecap="round" stroke-width="1.2" opacity="0.28">
+        <line x1="364" y1="8" x2="352" y2="42"/>
+        <line x1="418" y1="16" x2="404" y2="54"/>
+        <line x1="472" y1="6" x2="460" y2="38"/>
+        <line x1="564" y1="10" x2="552" y2="46"/>
+        <line x1="612" y1="22" x2="598" y2="62"/>
+        <line x1="654" y1="12" x2="642" y2="48"/>
+        <line x1="388" y1="86" x2="376" y2="124"/>
+        <line x1="628" y1="92" x2="616" y2="130"/>
+      </g>
+    </svg>`;
+  }
+  return `<svg viewBox="0 0 920 170" preserveAspectRatio="none" aria-hidden="true">
+    <g stroke="#60a5fa" stroke-linecap="round" stroke-width="1.3" opacity="0.32">
+      <line x1="356" y1="10" x2="346" y2="48"/>
+      <line x1="406" y1="20" x2="394" y2="64"/>
+      <line x1="454" y1="8" x2="444" y2="44"/>
+      <line x1="576" y1="12" x2="566" y2="52"/>
+      <line x1="624" y1="26" x2="612" y2="68"/>
+      <line x1="668" y1="14" x2="656" y2="54"/>
+      <line x1="380" y1="96" x2="368" y2="136"/>
+      <line x1="642" y1="94" x2="630" y2="134"/>
+    </g>
+  </svg>`;
+}
+
+function renderHeaderBannerLayer(mood: HeaderBannerMood | null): string {
+  if (mood === null) {
+    return '';
+  }
+  const dataUri = HEADER_BANNER_DATA_URIS[mood];
+  const fxSvg = renderHeaderBannerFxSvg(mood);
+  return `        <div class="header-banner-layer" aria-hidden="true">
+          <div class="header-banner-art" style="background-image: url('${dataUri}');"></div>
+          <div class="header-banner-fx">${fxSvg}</div>
+        </div>`;
+}
+
 export function buildMatchCardHtml(vm: MatchReportViewModel): string {
-  const theme = resolveRankTheme(vm.rank, vm.totalTeams);
+  const bannerMood = resolveHeaderBannerMood(vm);
+  const theme = resolveRankTheme(vm.rank, vm.totalTeams, bannerMood);
   const safeRankDisplay = Number.isFinite(vm.rank) && vm.rank > 0 ? `#${Math.round(vm.rank)}` : '#-';
   const rankIcon = theme.className === 'theme-chicken' ? ICON_CROWN : ICON_SHIELD;
 
@@ -1227,6 +1461,18 @@ export function buildMatchCardHtml(vm: MatchReportViewModel): string {
     ? `<span class="telemetry-notice" data-notice="telemetry-degraded">${ICON_INFO}本局遥测暂不可用</span>`
     : `<span class="footer-tag">OFFLINE TACTICAL CARD</span>`;
 
+  const bannerClassSuffix =
+    bannerMood === 'chicken'
+      ? ' has-banner banner-chicken'
+      : bannerMood === 'runner_up'
+        ? ' has-banner banner-runner-up'
+        : bannerMood === 'early_death'
+          ? ' has-banner banner-early-death'
+          : '';
+  const bannerAttr = bannerMood !== null ? ` data-banner-mood="${bannerMood}"` : '';
+  const accentBarClass = bannerMood === 'chicken' ? 'top-accent-bar accent-chicken' : 'top-accent-bar';
+  const bannerLayerHtml = renderHeaderBannerLayer(bannerMood);
+
   const activeThemeStyles = `
   #card-root.${theme.className} {
     --accent: ${theme.accent};
@@ -1248,8 +1494,9 @@ export function buildMatchCardHtml(vm: MatchReportViewModel): string {
 <body>
   <div id="card-root" class="${theme.className}">
     <div class="hud-shell">
-      <div class="top-accent-bar"></div>
-      <header class="card-header">
+      <div class="${accentBarClass}"></div>
+      <header class="card-header${bannerClassSuffix}"${bannerAttr}>
+${bannerLayerHtml}
         <div class="header-left">
           <div class="rank-emblem">
             ${rankIcon}

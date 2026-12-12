@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildMatchCardHtml,
+  resolveHeaderBannerMood,
   type CardMemberRow,
   type MatchReportViewModel,
 } from '../../src/render/card-html.js';
@@ -136,6 +137,79 @@ describe('buildMatchCardHtml', () => {
     expect(defaultHtml).not.toContain('theme-chicken');
     expect(defaultHtml).not.toContain('theme-top10');
     expect(defaultHtml).toContain('#15');
+    expect(defaultHtml).not.toContain('data-banner-mood=');
+  });
+
+  it('activates Lv3-helmet chicken header banners & effects for rank 1 (chicken), rank 2 (runner_up), and <=5min early death', () => {
+    // 1. Chicken dinner (rank 1)
+    const chickenVm = makeViewModel({ rank: 1 });
+    expect(resolveHeaderBannerMood(chickenVm)).toBe('chicken');
+    const chickenHtml = buildMatchCardHtml(chickenVm);
+    expect(chickenHtml).toContain('data-banner-mood="chicken"');
+    expect(chickenHtml).toContain('banner-chicken');
+    expect(chickenHtml).toContain('data:image/webp;base64,');
+    expect(chickenHtml).toContain('header-banner-fx');
+
+    // 2. Runner-up regret (rank 2)
+    const runnerUpVm = makeViewModel({ rank: 2 });
+    expect(resolveHeaderBannerMood(runnerUpVm)).toBe('runner_up');
+    const runnerUpHtml = buildMatchCardHtml(runnerUpVm);
+    expect(runnerUpHtml).toContain('theme-top10');
+    expect(runnerUpHtml).toContain('data-banner-mood="runner_up"');
+    expect(runnerUpHtml).toContain('banner-runner-up');
+    expect(runnerUpHtml).toContain('惜败第二');
+    expect(runnerUpHtml).toContain('data:image/webp;base64,');
+
+    // 3. Early death (tracked friends all eliminated within 5 minutes / <= 300s)
+    const earlyDeathVm = makeViewModel({
+      rank: 23,
+      durationSec: 1680,
+      members: [
+        makeMember({ survivalTimeSec: 185, kills: 0, damageDealt: 42 }),
+        makeMember({
+          accountId: 'account.bravo',
+          pubgName: 'BravoMedic',
+          isTracked: true,
+          isMvp: false,
+          survivalTimeSec: 295,
+          kills: 0,
+          damageDealt: 18,
+        }),
+        makeMember({
+          accountId: 'account.random',
+          pubgName: 'RandomBush',
+          isTracked: false,
+          isMvp: false,
+          survivalTimeSec: 960,
+        }),
+      ],
+    });
+    expect(resolveHeaderBannerMood(earlyDeathVm)).toBe('early_death');
+    const earlyDeathHtml = buildMatchCardHtml(earlyDeathVm);
+    expect(earlyDeathHtml).toContain('data-banner-mood="early_death"');
+    expect(earlyDeathHtml).toContain('banner-early-death');
+    expect(earlyDeathHtml).toContain('落地成盒');
+    expect(earlyDeathHtml).toContain('data:image/webp;base64,');
+
+    // Boundary: 301s survival does NOT trigger early_death
+    const survivedOver5MinVm = makeViewModel({
+      rank: 18,
+      members: [makeMember({ survivalTimeSec: 301 })],
+    });
+    expect(resolveHeaderBannerMood(survivedOver5MinVm)).toBeNull();
+    expect(buildMatchCardHtml(survivedOver5MinVm)).not.toContain('data-banner-mood=');
+
+    // Priority: rank 1 and rank 2 always take precedence over <= 300s survival
+    expect(
+      resolveHeaderBannerMood(
+        makeViewModel({ rank: 1, members: [makeMember({ survivalTimeSec: 120 })] }),
+      ),
+    ).toBe('chicken');
+    expect(
+      resolveHeaderBannerMood(
+        makeViewModel({ rank: 2, members: [makeMember({ survivalTimeSec: 120 })] }),
+      ),
+    ).toBe('runner_up');
   });
 
   it('renders tracked friends with accent badge + displayName and randoms with 路人 muted badge', () => {

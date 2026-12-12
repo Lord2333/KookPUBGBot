@@ -47,6 +47,10 @@ export interface AppConfig {
   browserIdleTimeoutSec: number;
   timezone: string;
   logLevel: LogLevel;
+  updateCheckEnabled: boolean;
+  updateCheckRepo: string;
+  updateCheckBranch: string;
+  updateCheckIntervalHours: number;
 }
 
 const pubgPlatformSchema = z.enum(PUBG_PLATFORMS);
@@ -276,6 +280,21 @@ const rawEnvSchema = z.object({
   TIMEZONE: z.string().optional(),
   TZ: z.string().optional(),
   LOG_LEVEL: optionalEnumEnvSchema(LOG_LEVELS, 'info'),
+  UPDATE_CHECK_ENABLED: booleanEnvSchema('UPDATE_CHECK_ENABLED', true),
+  UPDATE_CHECK_REPO: z.preprocess(
+    (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
+    z
+      .string()
+      .default('Lord2333/KookPUBGBot')
+      .refine((value) => /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(value), {
+        message: 'must be in "owner/repo" format (e.g. Lord2333/KookPUBGBot)',
+      }),
+  ),
+  UPDATE_CHECK_BRANCH: z.preprocess(
+    (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
+    z.string().min(1, 'must be non-empty').default('main'),
+  ),
+  UPDATE_CHECK_INTERVAL_HOURS: positiveIntEnvSchema('UPDATE_CHECK_INTERVAL_HOURS', 6),
 });
 
 export function loadConfig(
@@ -332,5 +351,9 @@ export function loadConfig(
     browserIdleTimeoutSec: data.BROWSER_IDLE_TIMEOUT_SEC,
     timezone,
     logLevel: data.LOG_LEVEL,
+    updateCheckEnabled: data.UPDATE_CHECK_ENABLED,
+    updateCheckRepo: data.UPDATE_CHECK_REPO,
+    updateCheckBranch: data.UPDATE_CHECK_BRANCH,
+    updateCheckIntervalHours: data.UPDATE_CHECK_INTERVAL_HOURS,
   };
 }

@@ -109,6 +109,10 @@ function makeConfig(dbPath: string, overrides: Partial<AppConfig> = {}): AppConf
     browserIdleTimeoutSec: 60,
     timezone: 'Asia/Shanghai',
     logLevel: 'silent',
+    updateCheckEnabled: false,
+    updateCheckRepo: 'Lord2333/KookPUBGBot',
+    updateCheckBranch: 'main',
+    updateCheckIntervalHours: 6,
     ...overrides,
   };
 }
@@ -1022,6 +1026,90 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         }),
       );
       await expect(modeBApp.stop()).resolves.toBeUndefined();
+    });
+
+    it('runs GitHub package.json update checker on startup, notifies KOOK channel once with release link, and cleans up timers on stop()', async () => {
+      vi.useFakeTimers();
+      const dbPath = createTempDbPath();
+      const fetchCalls: string[] = [];
+
+      const updateCheckFetch = vi.fn(async (url: string | URL) => {
+        fetchCalls.push(String(url));
+        return new Response(JSON.stringify({ name: 'kook-pubg-bot', version: '1.0.2' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+
+      const boot1 = makeMockClients();
+      const app1 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'push_only',
+          updateCheckEnabled: true,
+          updateCheckRepo: 'Lord2333/KookPUBGBot',
+          updateCheckBranch: 'main',
+          updateCheckIntervalHours: 6,
+        }),
+        {
+          logger: createSilentLogger(),
+          pubgClient: boot1.pubgClient,
+          kookClient: boot1.kookClient,
+          cardRenderer: boot1.cardRenderer,
+          runPollerImmediatelyOnStart: false,
+          updateCheckFetch,
+        },
+      );
+      activeApps.push(app1);
+
+      await app1.start();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(fetchCalls).toEqual([
+        'https://raw.githubusercontent.com/Lord2333/KookPUBGBot/main/package.json',
+      ]);
+      expect(boot1.kookClient.sendChannelMessage).toHaveBeenCalledTimes(1);
+      const [chanId, msg] = boot1.kookClient.sendChannelMessage.mock.calls[0] as unknown as [
+        string,
+        string,
+      ];
+      expect(chanId).toBe('chan-pubg-1');
+      expect(msg).toContain('v1.0.1');
+      expect(msg).toContain('v1.0.2');
+      expect(msg).toContain('https://github.com/Lord2333/KookPUBGBot/releases/latest');
+
+      await app1.stop();
+      activeApps.pop();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Second boot on same SQLite DB must NOT re-send the same 1.0.2 update notice
+      const boot2 = makeMockClients();
+      const app2 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'push_only',
+          updateCheckEnabled: true,
+          updateCheckRepo: 'Lord2333/KookPUBGBot',
+          updateCheckBranch: 'main',
+          updateCheckIntervalHours: 6,
+        }),
+        {
+          logger: createSilentLogger(),
+          pubgClient: boot2.pubgClient,
+          kookClient: boot2.kookClient,
+          cardRenderer: boot2.cardRenderer,
+          runPollerImmediatelyOnStart: false,
+          updateCheckFetch,
+        },
+      );
+      activeApps.push(app2);
+
+      await app2.start();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(boot2.kookClient.sendChannelMessage).not.toHaveBeenCalled();
+
+      await app2.stop();
+      activeApps.pop();
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 });

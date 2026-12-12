@@ -49,6 +49,10 @@ describe('loadConfig', () => {
       browserIdleTimeoutSec: 60,
       timezone: 'Asia/Shanghai',
       logLevel: 'info',
+      updateCheckEnabled: true,
+      updateCheckRepo: 'Lord2333/KookPUBGBot',
+      updateCheckBranch: 'main',
+      updateCheckIntervalHours: 6,
     });
   });
 
@@ -270,5 +274,33 @@ describe('loadConfig', () => {
       { pubgName: 'ExamplePlayer1', displayName: '队长', platform: 'steam' },
       { pubgName: 'ExamplePlayer2', displayName: '狙击手' },
     ]);
+  });
+
+  it('loads update check defaults, supports overrides, and validates UPDATE_CHECK_REPO format', () => {
+    const cwd = makeTempDir();
+    const defaults = loadConfig(BASE_ENV, cwd);
+    expect(defaults.updateCheckEnabled).toBe(true);
+    expect(defaults.updateCheckRepo).toBe('Lord2333/KookPUBGBot');
+    expect(defaults.updateCheckBranch).toBe('main');
+    expect(defaults.updateCheckIntervalHours).toBe(6);
+
+    const custom = loadConfig(
+      {
+        ...BASE_ENV,
+        UPDATE_CHECK_ENABLED: 'false',
+        UPDATE_CHECK_REPO: 'my-org/custom-bot',
+        UPDATE_CHECK_BRANCH: 'release',
+        UPDATE_CHECK_INTERVAL_HOURS: '12',
+      },
+      cwd,
+    );
+    expect(custom.updateCheckEnabled).toBe(false);
+    expect(custom.updateCheckRepo).toBe('my-org/custom-bot');
+    expect(custom.updateCheckBranch).toBe('release');
+    expect(custom.updateCheckIntervalHours).toBe(12);
+
+    expect(() =>
+      loadConfig({ ...BASE_ENV, UPDATE_CHECK_REPO: 'invalid-repo-format' }, cwd),
+    ).toThrow(/UPDATE_CHECK_REPO/);
   });
 });

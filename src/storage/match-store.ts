@@ -25,6 +25,7 @@ export const DEFAULT_MAX_RETRIES = 3;
 
 const AUTO_PUSH_PAUSED_KEY = 'auto_push_paused';
 const LAST_POLL_AT_KEY = 'last_poll_at';
+const LAST_NOTIFIED_VERSION_KEY = 'last_notified_version';
 
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set<MatchStatus>([
   'pushed',
@@ -260,5 +261,22 @@ export class MatchStore {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       )
       .run(LAST_POLL_AT_KEY, iso);
+  }
+
+  getLastNotifiedVersion(): string | null {
+    const row = this.db
+      .prepare('SELECT value FROM bot_meta WHERE key = ?')
+      .get(LAST_NOTIFIED_VERSION_KEY) as { value: string } | undefined;
+    return row ? String(row.value) : null;
+  }
+
+  setLastNotifiedVersion(version: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO bot_meta (key, value)
+         VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(LAST_NOTIFIED_VERSION_KEY, version);
   }
 }
