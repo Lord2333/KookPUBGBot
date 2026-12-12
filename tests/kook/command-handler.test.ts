@@ -1095,6 +1095,7 @@ describe('KookCommandHandler', () => {
         adviceMode: 'rules',
         pollIntervalSec: 120,
         maxMatchAgeMinutes: 60,
+        includeIbr: true,
         includeArcade: false,
         includeCustom: false,
         adminKookIds: ['admin-1'],
@@ -1104,6 +1105,10 @@ describe('KookCommandHandler', () => {
         browserIdleTimeoutSec: 60,
         timezone: 'Asia/Shanghai',
         logLevel: 'silent',
+        updateCheckEnabled: true,
+        updateCheckRepo: 'Lord2333/KookPUBGBot',
+        updateCheckBranch: 'main',
+        updateCheckIntervalHours: 6,
       };
 
       const pubgClientStub: Pick<PubgClient, 'fetchPlayersByNames' | 'fetchPlayersByIds'> = {

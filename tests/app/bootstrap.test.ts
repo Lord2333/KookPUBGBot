@@ -100,6 +100,7 @@ function makeConfig(dbPath: string, overrides: Partial<AppConfig> = {}): AppConf
     adviceMode: 'rules',
     pollIntervalSec: 120,
     maxMatchAgeMinutes: 60,
+    includeIbr: true,
     includeArcade: false,
     includeCustom: false,
     adminKookIds: [],

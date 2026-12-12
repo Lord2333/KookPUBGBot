@@ -162,6 +162,36 @@ describe('shouldProcessMatch', () => {
     }
   });
 
+  it('allows IBR (Intense Battle Royale) matches when includeIbr is true while still rejecting tdm, training, and custom', () => {
+    const ibrOpts = { ...defaultOpts, includeIbr: true, includeArcade: false, includeCustom: false };
+
+    const acceptedIbrCases: Array<Partial<PubgMatchDetail>> = [
+      { gameMode: 'ibr', matchType: 'event' },
+      { gameMode: 'ibr-fpp', matchType: 'event' },
+      { gameMode: 'ibr', matchType: 'arcade' },
+      { gameMode: 'intense', matchType: 'event' },
+    ];
+    for (const patch of acceptedIbrCases) {
+      expect(
+        shouldProcessMatch(makeMatchDetail(patch), ibrOpts),
+        `accept IBR ${patch.gameMode}/${patch.matchType}`,
+      ).toEqual({ ok: true });
+    }
+
+    const rejectedNonIbrCases: Array<Partial<PubgMatchDetail>> = [
+      { gameMode: 'tdm', matchType: 'arcade' },
+      { gameMode: 'training', matchType: 'training' },
+      { gameMode: 'arcade', matchType: 'arcade' },
+      { gameMode: 'ibr', matchType: 'event', isCustomMatch: true },
+    ];
+    for (const patch of rejectedNonIbrCases) {
+      expect(
+        shouldProcessMatch(makeMatchDetail(patch), ibrOpts),
+        `reject non-IBR ${patch.gameMode}/${patch.matchType}`,
+      ).toEqual({ ok: false, reason: 'skipped_mode' });
+    }
+  });
+
   it('rejects custom matches as skipped_mode when includeCustom is false and accepts when true', () => {
     const customFlagMatch = makeMatchDetail({
       gameMode: 'squad-fpp',
@@ -1216,6 +1246,7 @@ describe('MatchProcessor & MatchPoller', () => {
       adviceMode: 'rules',
       pollIntervalSec: 120,
       maxMatchAgeMinutes: 60,
+      includeIbr: true,
       includeArcade: false,
       includeCustom: false,
       adminKookIds: [],
@@ -1225,6 +1256,10 @@ describe('MatchProcessor & MatchPoller', () => {
       browserIdleTimeoutSec: 60,
       timezone: 'Asia/Shanghai',
       logLevel: 'silent',
+      updateCheckEnabled: true,
+      updateCheckRepo: 'Lord2333/KookPUBGBot',
+      updateCheckBranch: 'main',
+      updateCheckIntervalHours: 6,
     };
 
     const pubgClientStub: Pick<
@@ -1336,6 +1371,60 @@ describe('MatchProcessor & MatchPoller', () => {
     const failedLater = await h.poller.pollOnce();
     expect(failedLater).toEqual({ polledPlayers: 0, candidateMatches: 0, pushedReports: 0 });
     expect(h.matchStore.getStats().lastPollAt).toBe(t1Iso);
+  });
+
+  it('processes multiple rapid IBR matches discovered in a single poll cycle in chronological order (older match first)', async () => {
+    const h = createHarness({
+      config: { includeIbr: true, includeArcade: false, includeCustom: false },
+    });
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    // PUBG /players returns newest match first: [newer-1955, older-1952]
+    h.mocks.fetchPlayersByIds.mockResolvedValueOnce([
+      {
+        accountId: 'account.alice',
+        name: 'Alice',
+        platform: 'steam',
+        matchIds: ['match-ibr-1955', 'match-ibr-1952'],
+      },
+    ]);
+
+    const pushedOrder: string[] = [];
+    h.mocks.fetchMatch.mockImplementation(async (_platform, matchId) =>
+      makeMatchDetail({
+        matchId,
+        gameMode: 'ibr',
+        matchType: 'event',
+        mapName: matchId === 'match-ibr-1952' ? 'DihorOtok_Main' : 'Kiki_Main',
+        durationSec: 420,
+        createdAt: new Date(
+          BASE_NOW_MS - (matchId === 'match-ibr-1952' ? 15 : 10) * 60_000,
+        ).toISOString(),
+        telemetryUrl: null,
+        rosters: [
+          makeRoster({
+            rosterId: `roster-${matchId}`,
+            rank: 5,
+            participants: [
+              makeParticipant({
+                accountId: 'account.alice',
+                name: 'Alice',
+                survivalTimeSec: matchId === 'match-ibr-1952' ? 42 : 97,
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+
+    h.mocks.render.mockImplementation(async (vm) => {
+      pushedOrder.push(vm.matchId);
+      return Buffer.from(`png-${vm.matchId}`);
+    });
+
+    const pollRes = await h.poller.pollOnce();
+    expect(pollRes).toEqual({ polledPlayers: 1, candidateMatches: 2, pushedReports: 2 });
+    expect(pushedOrder).toEqual(['match-ibr-1952', 'match-ibr-1955']);
   });
 });
 

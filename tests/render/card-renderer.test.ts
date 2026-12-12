@@ -210,6 +210,43 @@ describe('buildMatchCardHtml', () => {
         makeViewModel({ rank: 2, members: [makeMember({ survivalTimeSec: 120 })] }),
       ),
     ).toBe('runner_up');
+
+    // 4. Small-lobby IBR (5 teams): never labels #3-#5 as "前十突围", uses 150s early-death threshold
+    const ibrQuickDeathVm = makeViewModel({
+      rank: 5,
+      totalTeams: 5,
+      durationSec: 494,
+      modeLabel: '激战模式 · TPP',
+      members: [makeMember({ survivalTimeSec: 97, kills: 0, damageDealt: 0 })],
+    });
+    expect(resolveHeaderBannerMood(ibrQuickDeathVm)).toBe('early_death');
+    const ibrQuickDeathHtml = buildMatchCardHtml(ibrQuickDeathVm);
+    expect(ibrQuickDeathHtml).toContain('data-banner-mood="early_death"');
+    expect(ibrQuickDeathHtml).toContain('落地成盒');
+    expect(ibrQuickDeathHtml).not.toContain('前十突围');
+
+    const ibrNormalRank5Vm = makeViewModel({
+      rank: 5,
+      totalTeams: 5,
+      durationSec: 494,
+      modeLabel: '激战模式 · TPP',
+      members: [makeMember({ survivalTimeSec: 210, kills: 1, damageDealt: 180 })],
+    });
+    expect(resolveHeaderBannerMood(ibrNormalRank5Vm)).toBeNull();
+    const ibrNormalRank5Html = buildMatchCardHtml(ibrNormalRank5Vm);
+    expect(ibrNormalRank5Html).toContain('theme-default');
+    expect(ibrNormalRank5Html).toContain('战局复盘');
+    expect(ibrNormalRank5Html).not.toContain('前十突围');
+    expect(ibrNormalRank5Html).not.toContain('data-banner-mood=');
+
+    const ibrRunnerUpVm = makeViewModel({
+      rank: 2,
+      totalTeams: 5,
+      durationSec: 494,
+      members: [makeMember({ survivalTimeSec: 420 })],
+    });
+    expect(resolveHeaderBannerMood(ibrRunnerUpVm)).toBe('runner_up');
+    expect(buildMatchCardHtml(ibrRunnerUpVm)).toContain('惜败第二');
   });
 
   it('renders tracked friends with accent badge + displayName and randoms with 路人 muted badge', () => {

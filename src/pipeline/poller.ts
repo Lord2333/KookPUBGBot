@@ -196,8 +196,10 @@ export class MatchPoller {
           );
         }
 
-        for (const rawMatchId of summary.matchIds) {
-          const matchId = rawMatchId.trim();
+        // PUBG /players returns matchIds newest-first; iterate in reverse so multiple rapid
+        // matches discovered in one poll cycle are processed and pushed chronologically.
+        for (let i = summary.matchIds.length - 1; i >= 0; i -= 1) {
+          const matchId = summary.matchIds[i]!.trim();
           if (!matchId || seenMatchIds.has(matchId)) {
             continue;
           }

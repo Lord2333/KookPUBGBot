@@ -37,6 +37,7 @@ export interface AppConfig {
   adviceMode: AdviceMode;
   pollIntervalSec: number;
   maxMatchAgeMinutes: number;
+  includeIbr: boolean;
   includeArcade: boolean;
   includeCustom: boolean;
   adminKookIds: string[];
@@ -261,6 +262,7 @@ const rawEnvSchema = z.object({
   ADVICE_MODE: optionalEnumEnvSchema(ADVICE_MODES, 'rules'),
   POLL_INTERVAL_SEC: positiveIntEnvSchema('POLL_INTERVAL_SEC', 120),
   MAX_MATCH_AGE_MINUTES: positiveIntEnvSchema('MAX_MATCH_AGE_MINUTES', 60),
+  INCLUDE_IBR: booleanEnvSchema('INCLUDE_IBR', true),
   INCLUDE_ARCADE: booleanEnvSchema('INCLUDE_ARCADE', false),
   INCLUDE_CUSTOM: booleanEnvSchema('INCLUDE_CUSTOM', false),
   ADMIN_KOOK_IDS: z.string().optional(),
@@ -341,6 +343,7 @@ export function loadConfig(
     adviceMode: data.ADVICE_MODE,
     pollIntervalSec: data.POLL_INTERVAL_SEC,
     maxMatchAgeMinutes: data.MAX_MATCH_AGE_MINUTES,
+    includeIbr: data.INCLUDE_IBR,
     includeArcade: data.INCLUDE_ARCADE,
     includeCustom: data.INCLUDE_CUSTOM,
     adminKookIds: parseAdminIds(data.ADMIN_KOOK_IDS),

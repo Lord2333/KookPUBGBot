@@ -39,6 +39,7 @@ describe('loadConfig', () => {
       adviceMode: 'rules',
       pollIntervalSec: 120,
       maxMatchAgeMinutes: 60,
+      includeIbr: true,
       includeArcade: false,
       includeCustom: false,
       adminKookIds: [],
@@ -287,6 +288,7 @@ describe('loadConfig', () => {
     const custom = loadConfig(
       {
         ...BASE_ENV,
+        INCLUDE_IBR: 'false',
         UPDATE_CHECK_ENABLED: 'false',
         UPDATE_CHECK_REPO: 'my-org/custom-bot',
         UPDATE_CHECK_BRANCH: 'release',
@@ -294,6 +296,7 @@ describe('loadConfig', () => {
       },
       cwd,
     );
+    expect(custom.includeIbr).toBe(false);
     expect(custom.updateCheckEnabled).toBe(false);
     expect(custom.updateCheckRepo).toBe('my-org/custom-bot');
     expect(custom.updateCheckBranch).toBe('release');

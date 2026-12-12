@@ -55,8 +55,10 @@ const GAME_MODE_LABELS: Record<string, string> = {
   'esports-solo-fpp': '电竞单排 FPP',
   'esports-solo': '电竞单排 TPP',
   tdm: '团队淘汰赛 (TDM)',
-  ibr: '激战模式 (IBR)',
-  intense: '激战模式',
+  ibr: '激战模式 · TPP',
+  'ibr-fpp': '激战模式 · FPP',
+  intense: '激战模式 · TPP',
+  'intense-fpp': '激战模式 · FPP',
   training: '训练场',
   arcade: '街机模式',
   war: '对抗模式',
@@ -77,7 +79,9 @@ const MATCH_TYPE_PREFIXES: Record<string, string> = {
 const ARCADE_BASE_MODES = new Set([
   'tdm',
   'ibr',
+  'ibr-fpp',
   'intense',
+  'intense-fpp',
   'arcade',
   'war',
   'warmode',
@@ -397,6 +401,10 @@ export function getGameModeLabel(gameMode: string, matchType?: string): string {
       return baseLabel;
     }
     return `街机${baseLabel}`;
+  }
+
+  if (normalizedType === 'event' && ARCADE_BASE_MODES.has(normalizedMode)) {
+    return baseLabel;
   }
 
   const prefix = ownGet(MATCH_TYPE_PREFIXES, normalizedType);

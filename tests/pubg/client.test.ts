@@ -86,7 +86,10 @@ describe('PUBG dictionaries', () => {
       expect(getGameModeLabel('solo')).toBe('单排 TPP');
       expect(getGameModeLabel('squad-fpp', 'custom')).toBe('自定义四排 FPP');
       expect(getGameModeLabel('tdm', 'arcade')).toBe('团队淘汰赛 (TDM)');
-      expect(getGameModeLabel('ibr', 'arcade')).toBe('激战模式 (IBR)');
+      expect(getGameModeLabel('ibr', 'arcade')).toBe('激战模式 · TPP');
+      expect(getGameModeLabel('ibr', 'event')).toBe('激战模式 · TPP');
+      expect(getGameModeLabel('ibr-fpp', 'event')).toBe('激战模式 · FPP');
+      expect(getGameModeLabel('intense', 'event')).toBe('激战模式 · TPP');
     });
   });
 

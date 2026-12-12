@@ -40,6 +40,7 @@ export interface PipelineLogger {
 
 export interface MatchProcessorConfig {
   kookChannelId: string;
+  includeIbr?: boolean;
   includeArcade: boolean;
   includeCustom: boolean;
   maxMatchAgeMinutes: number;
@@ -211,6 +212,7 @@ export class MatchProcessor {
 
     if (!force) {
       const filterResult = shouldProcessMatch(match, {
+        ...(this.config.includeIbr !== undefined ? { includeIbr: this.config.includeIbr } : {}),
         includeArcade: this.config.includeArcade,
         includeCustom: this.config.includeCustom,
         maxMatchAgeMinutes: this.config.maxMatchAgeMinutes,

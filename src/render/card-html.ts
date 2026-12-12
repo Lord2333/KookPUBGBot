@@ -5,6 +5,7 @@ import { HEADER_BANNER_DATA_URIS, type HeaderBannerMood } from './banner-assets.
 export type { HeaderBannerMood } from './banner-assets.js';
 
 export const EARLY_DEATH_MAX_SURVIVAL_SEC = 300;
+export const EARLY_DEATH_SMALL_LOBBY_MAX_SURVIVAL_SEC = 150;
 
 export interface CardMemberRow {
   accountId: string;
@@ -94,7 +95,7 @@ function formatSurvivalTime(seconds: number): string {
 }
 
 export function resolveHeaderBannerMood(
-  vm: Pick<MatchReportViewModel, 'rank' | 'members'>,
+  vm: Pick<MatchReportViewModel, 'rank' | 'members'> & { totalTeams?: number },
 ): HeaderBannerMood | null {
   const safeRank = Number.isFinite(vm.rank) && vm.rank > 0 ? Math.round(vm.rank) : 0;
   if (safeRank === 1) {
@@ -118,7 +119,16 @@ export function resolveHeaderBannerMood(
     }
   }
 
-  if (maxSurvivalSec <= EARLY_DEATH_MAX_SURVIVAL_SEC) {
+  const safeTeams =
+    vm.totalTeams !== undefined && Number.isFinite(vm.totalTeams) && vm.totalTeams > 0
+      ? Math.round(vm.totalTeams)
+      : 0;
+  const earlyDeathThresholdSec =
+    safeTeams > 0 && safeTeams <= 10
+      ? EARLY_DEATH_SMALL_LOBBY_MAX_SURVIVAL_SEC
+      : EARLY_DEATH_MAX_SURVIVAL_SEC;
+
+  if (maxSurvivalSec <= earlyDeathThresholdSec) {
     return 'early_death';
   }
 
@@ -132,6 +142,7 @@ function resolveRankTheme(
 ): RankThemeMeta {
   const safeRank = Number.isFinite(rank) && rank > 0 ? Math.round(rank) : 0;
   const safeTeams = Number.isFinite(totalTeams) && totalTeams > 0 ? Math.round(totalTeams) : 0;
+  const isSmallLobby = safeTeams > 0 && safeTeams <= 10;
   const teamFraction = safeTeams > 0 ? `第 ${safeRank || '-'} / ${safeTeams} 队` : `第 ${safeRank || '-'} 名`;
 
   if (safeRank === 1) {
@@ -164,7 +175,7 @@ function resolveRankTheme(
   }
   if (bannerMood === 'early_death') {
     const className: RankThemeMeta['className'] =
-      safeRank >= 2 && safeRank <= 10 ? 'theme-top10' : 'theme-default';
+      !isSmallLobby && safeRank >= 2 && safeRank <= 10 ? 'theme-top10' : 'theme-default';
     return {
       className,
       badgeText: '落地成盒 · 光速出局',
@@ -178,7 +189,7 @@ function resolveRankTheme(
       headlineColor: '#bfdbfe',
     };
   }
-  if (safeRank >= 2 && safeRank <= 10) {
+  if (!isSmallLobby && safeRank >= 2 && safeRank <= 10) {
     return {
       className: 'theme-top10',
       badgeText: '前十突围',

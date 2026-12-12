@@ -251,6 +251,7 @@ export async function createApp(
       kookClient,
       config: {
         kookChannelId: config.kookChannelId,
+        includeIbr: config.includeIbr,
         includeArcade: config.includeArcade,
         includeCustom: config.includeCustom,
         maxMatchAgeMinutes: config.maxMatchAgeMinutes,

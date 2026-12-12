@@ -241,7 +241,8 @@ export class CustomLlmAdviceProvider implements AdviceProvider {
 | `ADVICE_MODE` | 否 | `rules` | `rules` / `off` / `llm`（v1 回退至 `rules`） |
 | `POLL_INTERVAL_SEC` | 否 | `120` | 定时轮询间隔（秒，正整数） |
 | `MAX_MATCH_AGE_MINUTES` | 否 | `60` | 超过该结束时长的旧对局自动跳过（分钟） |
-| `INCLUDE_ARCADE` | 否 | `false` | 是否播报街机/死斗/训练场模式 |
+| `INCLUDE_IBR` | 否 | `true` | 是否播报街机「激战模式」（Intense Battle Royale，含 `ibr`/`ibr-fpp`），独立于 `INCLUDE_ARCADE`（默认开启，不会顺带放行死斗/训练场） |
+| `INCLUDE_ARCADE` | 否 | `false` | 是否播报其他街机/死斗（TDM）/训练场模式 |
 | `INCLUDE_CUSTOM` | 否 | `false` | 是否播报自定义房间对局 |
 | `ADMIN_KOOK_IDS` | 否 | 空 | Mode B 管理员 KOOK ID（逗号分隔；空则全员可用） |
 | `DB_PATH` | 否 | `./data/bot.sqlite` | SQLite 数据库文件路径 |

@@ -1,6 +1,7 @@
 import type { PubgMatchDetail } from '../pubg/types.js';
 
 export interface MatchFilterOptions {
+  includeIbr?: boolean;
   includeArcade: boolean;
   includeCustom: boolean;
   maxMatchAgeMinutes: number;
@@ -26,6 +27,13 @@ const STANDARD_BR_MATCH_TYPES: ReadonlySet<string> = new Set([
   'competitive',
   'airoyale',
   'seasonal',
+]);
+
+const IBR_GAME_MODES: ReadonlySet<string> = new Set([
+  'ibr',
+  'ibr-fpp',
+  'intense',
+  'intense-fpp',
 ]);
 
 export function getMatchFinishedAtMs(
@@ -63,6 +71,11 @@ export function shouldProcessMatch(
 
   if (isCustom) {
     return options.includeCustom ? { ok: true } : { ok: false, reason: 'skipped_mode' };
+  }
+
+  const isIbr = IBR_GAME_MODES.has(gameMode);
+  if (isIbr && (options.includeIbr || options.includeArcade)) {
+    return { ok: true };
   }
 
   const isStandardBr =
