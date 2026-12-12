@@ -1,0 +1,637 @@
+import { existsSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  buildMatchCardHtml,
+  type CardMemberRow,
+  type MatchReportViewModel,
+} from '../../src/render/card-html.js';
+import {
+  detectAvailableChromiumPath,
+  PlaywrightCardRenderer,
+  type BrowserContextLike,
+  type BrowserLike,
+  type ElementHandleLike,
+  type PageLike,
+  type RouteLike,
+} from '../../src/render/card-renderer.js';
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function makeMember(overrides: Partial<CardMemberRow> = {}): CardMemberRow {
+  return {
+    accountId: 'account.alpha',
+    pubgName: 'AlphaSniper',
+    displayName: '阿强',
+    isTracked: true,
+    isMvp: true,
+    kills: 6,
+    assists: 2,
+    dbnos: 5,
+    damageDealt: 782.4,
+    revives: 1,
+    survivalTimeSec: 1715,
+    headshotKills: 3,
+    longestKill: 248.6,
+    ...overrides,
+  };
+}
+
+function makeViewModel(overrides: Partial<MatchReportViewModel> = {}): MatchReportViewModel {
+  return {
+    matchId: 'match-abc-123456',
+    rank: 1,
+    totalTeams: 26,
+    mapZh: '艾伦格',
+    mapEn: 'Erangel',
+    modeLabel: '四排 TPP',
+    durationSec: 1742,
+    finishedAtText: '2026-12-12 21:35',
+    members: [
+      makeMember(),
+      makeMember({
+        accountId: 'account.bravo',
+        pubgName: 'BravoMedic',
+        displayName: '老王',
+        isTracked: true,
+        isMvp: false,
+        kills: 2,
+        assists: 4,
+        dbnos: 3,
+        damageDealt: 365.2,
+        revives: 3,
+        survivalTimeSec: 1715,
+        headshotKills: 0,
+        longestKill: 94,
+      }),
+      makeMember({
+        accountId: 'account.random',
+        pubgName: 'RandomTeammate99',
+        displayName: undefined,
+        isTracked: false,
+        isMvp: false,
+        kills: 1,
+        assists: 1,
+        dbnos: 1,
+        damageDealt: 188,
+        revives: 0,
+        survivalTimeSec: 1120,
+        headshotKills: 0,
+        longestKill: 0,
+      }),
+    ],
+    highlights: [
+      {
+        category: 'longest_kill',
+        title: '超远狙杀',
+        description: 'AlphaSniper 使用 Kar98k 在 249m 外完成超远淘汰',
+        playerName: 'AlphaSniper',
+        accountId: 'account.alpha',
+      },
+      {
+        category: 'throwable',
+        title: '爆破专家',
+        description: 'BravoMedic 投掷/爆破物造成 185 伤害并拿下 1 淘汰（破片手榴弹）',
+        playerName: 'BravoMedic',
+        accountId: 'account.bravo',
+      },
+    ],
+    advices: [
+      {
+        accountId: 'account.alpha',
+        playerName: 'AlphaSniper',
+        tags: ['输出核心'],
+        summary: '全场打出 782 伤害并拿下 6 个淘汰，火力拉满，继续保持这份压制力。',
+      },
+      {
+        accountId: 'account.bravo',
+        playerName: 'BravoMedic',
+        tags: ['救人先锋', '决赛圈缺投掷'],
+        summary: '本局完成 3 次救援，关键时刻稳住了小队续航，拉人前记得先封烟掩护。',
+      },
+    ],
+    telemetryDegraded: false,
+    ...overrides,
+  };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+describe('buildMatchCardHtml', () => {
+  it('applies rank-based theme classes: rank 1 (chicken), rank 4 (top10), rank 15 (default)', () => {
+    const chickenHtml = buildMatchCardHtml(makeViewModel({ rank: 1 }));
+    expect(chickenHtml).toContain('theme-chicken');
+    expect(chickenHtml).toContain('吃鸡');
+    expect(chickenHtml).toContain('#1');
+
+    const top10Html = buildMatchCardHtml(makeViewModel({ rank: 4 }));
+    expect(top10Html).toContain('theme-top10');
+    expect(top10Html).not.toContain('theme-chicken');
+    expect(top10Html).not.toContain('吃鸡');
+    expect(top10Html).toContain('#4');
+
+    const defaultHtml = buildMatchCardHtml(makeViewModel({ rank: 15 }));
+    expect(defaultHtml).toContain('theme-default');
+    expect(defaultHtml).not.toContain('theme-chicken');
+    expect(defaultHtml).not.toContain('theme-top10');
+    expect(defaultHtml).toContain('#15');
+  });
+
+  it('renders tracked friends with accent badge + displayName and randoms with 路人 muted badge', () => {
+    const html = buildMatchCardHtml(makeViewModel());
+
+    expect(html).toContain('member-tracked');
+    expect(html).toContain('AlphaSniper');
+    expect(html).toContain('阿强');
+    expect(html).toContain('MVP');
+    expect(html).toContain('BravoMedic');
+    expect(html).toContain('老王');
+    expect(html).toContain('RandomTeammate99');
+    expect(html).toContain('路人');
+    expect(html).toContain('爆头');
+    expect(html).toContain('最远');
+  });
+
+  it('omits highlights container completely when highlights is empty and renders all categories when populated', () => {
+    const emptyHighlightsHtml = buildMatchCardHtml(makeViewModel({ highlights: [] }));
+    expect(emptyHighlightsHtml).not.toContain('data-section="highlights"');
+    expect(emptyHighlightsHtml).not.toContain('highlights-section');
+
+    const allCategoriesHtml = buildMatchCardHtml(
+      makeViewModel({
+        highlights: [
+          {
+            category: 'throwable',
+            title: '雷神降临',
+            description: '手雷双杀',
+            playerName: 'P1',
+          },
+          {
+            category: 'vehicle',
+            title: '公路杀手',
+            description: '吉普车撞倒淘汰',
+            playerName: 'P2',
+          },
+          {
+            category: 'melee',
+            title: '平底锅战神',
+            description: '平底锅近战淘汰',
+            playerName: 'P3',
+          },
+          {
+            category: 'crossbow',
+            title: '冷兵器大师',
+            description: '十字弩精准淘汰',
+            playerName: 'P4',
+          },
+          {
+            category: 'friendly_fire',
+            title: '友伤警告',
+            description: '误伤队友 45 伤害',
+            playerName: 'P5',
+          },
+          {
+            category: 'longest_kill',
+            title: '超远狙杀',
+            description: '260m 狙杀',
+            playerName: 'P6',
+          },
+          {
+            category: 'unusual_death',
+            title: '毒圈吞噬',
+            description: '倒在了蓝圈之中',
+            playerName: 'P7',
+          },
+        ],
+      }),
+    );
+
+    expect(allCategoriesHtml).toContain('data-section="highlights"');
+    for (const text of [
+      '雷神降临',
+      '手雷双杀',
+      '公路杀手',
+      '平底锅战神',
+      '冷兵器大师',
+      '友伤警告',
+      '超远狙杀',
+      '毒圈吞噬',
+    ]) {
+      expect(allCategoriesHtml).toContain(text);
+    }
+  });
+
+  it('omits advice container completely when advices is empty', () => {
+    const html = buildMatchCardHtml(makeViewModel({ advices: [] }));
+    expect(html).not.toContain('data-section="advices"');
+    expect(html).not.toContain('advice-section');
+  });
+
+  it('renders subtle telemetry degraded notice when telemetryDegraded is true (even when highlights is empty)', () => {
+    const degradedHtml = buildMatchCardHtml(
+      makeViewModel({ highlights: [], telemetryDegraded: true }),
+    );
+    expect(degradedHtml).toContain('本局遥测暂不可用');
+    expect(degradedHtml).not.toContain('data-section="highlights"');
+
+    const normalHtml = buildMatchCardHtml(makeViewModel({ telemetryDegraded: false }));
+    expect(normalHtml).not.toContain('本局遥测暂不可用');
+  });
+
+  it('is 100% offline with zero external http:// or https:// URLs', () => {
+    const html = buildMatchCardHtml(makeViewModel());
+    expect(html).not.toMatch(/https?:\/\//i);
+    expect(html).not.toMatch(/<link\b/i);
+    expect(html).not.toMatch(/<img\b/i);
+    expect(html).not.toMatch(/@import\b/i);
+    expect(html).toContain('Noto Sans CJK SC');
+    expect(html).toContain('tabular-nums');
+  });
+
+  it('HTML-escapes malicious payloads in all dynamic text fields and enforces ellipsis layout rules', () => {
+    const xssPayload = '<script>alert("x")</script>&"\'';
+    const expectedEscaped = '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;&quot;&#39;';
+
+    const html = buildMatchCardHtml(
+      makeViewModel({
+        matchId: `id-${xssPayload}`,
+        mapZh: `地图${xssPayload}`,
+        mapEn: `Map${xssPayload}`,
+        modeLabel: `模式${xssPayload}`,
+        finishedAtText: `2026${xssPayload}`,
+        members: [
+          makeMember({
+            pubgName: xssPayload,
+            displayName: `昵称${xssPayload}`,
+          }),
+        ],
+        highlights: [
+          {
+            category: 'throwable',
+            title: `高光${xssPayload}`,
+            description: `描述${xssPayload}`,
+            playerName: xssPayload,
+          },
+        ],
+        advices: [
+          {
+            accountId: 'account.xss',
+            playerName: xssPayload,
+            tags: [`标签${xssPayload}`],
+            summary: `建议${xssPayload}`,
+          },
+        ],
+      }),
+    );
+
+    expect(html).not.toContain('<script>');
+    expect(html).not.toContain('alert("x")');
+    expect(html).toContain(expectedEscaped);
+    expect(html).toContain('text-overflow: ellipsis');
+    expect(html).toContain('overflow: hidden');
+    expect(html).toContain('white-space: nowrap');
+  });
+});
+
+describe('PlaywrightCardRenderer (unit lifecycle & serialization)', () => {
+  const renderersToClose: PlaywrightCardRenderer[] = [];
+
+  afterEach(async () => {
+    while (renderersToClose.length > 0) {
+      const r = renderersToClose.pop();
+      await r?.close();
+    }
+  });
+
+  function createMockBrowserFactory(opts?: {
+    renderDelayMs?: number;
+    cardHeight?: number;
+    failOnRenderCall?: number;
+  }) {
+    const renderDelayMs = opts?.renderDelayMs ?? 15;
+    const cardHeight = opts?.cardHeight ?? 950;
+    let launchCount = 0;
+    let browserCloseCount = 0;
+    let pageCloseCount = 0;
+    let contextCloseCount = 0;
+    let activeRenders = 0;
+    let maxActiveRenders = 0;
+    let renderAttempts = 0;
+    const viewportResizes: Array<{ width: number; height: number }> = [];
+    const routeHandlers: Array<(route: RouteLike) => Promise<void> | void> = [];
+    const disconnectListeners: Array<() => void> = [];
+
+    const launchBrowser = vi.fn(async (): Promise<BrowserLike> => {
+      launchCount += 1;
+      let connected = true;
+
+      const makePage = (): PageLike => ({
+        async route(_url, handler) {
+          routeHandlers.push(handler);
+        },
+        async setContent(_html) {
+          renderAttempts += 1;
+          activeRenders += 1;
+          maxActiveRenders = Math.max(maxActiveRenders, activeRenders);
+          try {
+            await delay(renderDelayMs);
+            if (opts?.failOnRenderCall === renderAttempts) {
+              connected = false;
+              throw new Error('Target page crashed');
+            }
+          } finally {
+            activeRenders -= 1;
+          }
+        },
+        async setViewportSize(size) {
+          viewportResizes.push(size);
+        },
+        async $(selector): Promise<ElementHandleLike | null> {
+          if (selector !== '#card-root') {
+            return null;
+          }
+          return {
+            async boundingBox() {
+              return { x: 0, y: 0, width: 960, height: cardHeight };
+            },
+            async screenshot() {
+              return Buffer.concat([PNG_SIGNATURE, Buffer.from(`render-${renderAttempts}`)]);
+            },
+          };
+        },
+        async screenshot() {
+          return PNG_SIGNATURE;
+        },
+        async close() {
+          pageCloseCount += 1;
+        },
+      });
+
+      return {
+        async newContext(): Promise<BrowserContextLike> {
+          return {
+            async newPage() {
+              return makePage();
+            },
+            async close() {
+              contextCloseCount += 1;
+            },
+          };
+        },
+        isConnected() {
+          return connected;
+        },
+        on(event, listener) {
+          if (event === 'disconnected') {
+            disconnectListeners.push(listener);
+          }
+        },
+        async close() {
+          connected = false;
+          browserCloseCount += 1;
+        },
+      };
+    });
+
+    return {
+      launchBrowser,
+      getMetrics: () => ({
+        launchCount,
+        browserCloseCount,
+        pageCloseCount,
+        contextCloseCount,
+        maxActiveRenders,
+        viewportResizes,
+        routeHandlers,
+        triggerDisconnect: () => {
+          for (const listener of disconnectListeners) {
+            listener();
+          }
+        },
+      }),
+    };
+  }
+
+  it('serializes 3 concurrent render() calls (max active === 1) and launches browser only once', async () => {
+    const mock = createMockBrowserFactory({ renderDelayMs: 25, cardHeight: 1120.4 });
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      launchBrowser: mock.launchBrowser,
+    });
+    renderersToClose.push(renderer);
+
+    const vm = makeViewModel();
+    const results = await Promise.all([
+      renderer.render(vm),
+      renderer.render(vm),
+      renderer.render(vm),
+    ]);
+
+    expect(results).toHaveLength(3);
+    for (const buf of results) {
+      expect(buf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+    }
+
+    const metrics = mock.getMetrics();
+    expect(metrics.launchCount).toBe(1);
+    expect(metrics.maxActiveRenders).toBe(1);
+    expect(metrics.pageCloseCount).toBe(3);
+    expect(metrics.contextCloseCount).toBe(3);
+    expect(metrics.viewportResizes).toContainEqual({ width: 960, height: 1121 });
+
+    // Verify offline route allowlist blocks non-about:/data: schemes and allows about:/data:
+    expect(metrics.routeHandlers.length).toBeGreaterThan(0);
+    const routeHandler = metrics.routeHandlers[0]!;
+    const abortMock = vi.fn(async () => undefined);
+    const continueMock = vi.fn(async () => undefined);
+
+    for (const blockedUrl of [
+      'https://cdn.example.com/font.woff2',
+      'http://127.0.0.1:8080/internal',
+      'file:///etc/passwd',
+      'ws://evil.example/socket',
+    ]) {
+      await routeHandler({
+        request: () => ({ url: () => blockedUrl }),
+        abort: abortMock,
+        continue: continueMock,
+      });
+    }
+    expect(abortMock).toHaveBeenCalledTimes(4);
+    expect(continueMock).not.toHaveBeenCalled();
+
+    for (const allowedUrl of ['about:blank', 'data:text/plain;base64,SGVsbG8=']) {
+      await routeHandler({
+        request: () => ({ url: () => allowedUrl }),
+        abort: abortMock,
+        continue: continueMock,
+      });
+    }
+    expect(continueMock).toHaveBeenCalledTimes(2);
+
+    // Swallows abort rejections cleanly if the page closes mid-route
+    const rejectingAbort = vi.fn(async () => {
+      throw new Error('Target page closed');
+    });
+    await expect(
+      routeHandler({
+        request: () => ({ url: () => 'https://late.example.com/a.png' }),
+        abort: rejectingAbort,
+        continue: continueMock,
+      }),
+    ).resolves.toBeUndefined();
+    expect(rejectingAbort).toHaveBeenCalledTimes(1);
+  });
+
+  it('auto-closes browser after idleTimeoutMs and transparently relaunches on subsequent render()', async () => {
+    const mock = createMockBrowserFactory({ renderDelayMs: 5 });
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 40,
+      launchBrowser: mock.launchBrowser,
+    });
+    renderersToClose.push(renderer);
+
+    await renderer.render(makeViewModel());
+    expect(mock.getMetrics().launchCount).toBe(1);
+    expect(mock.getMetrics().browserCloseCount).toBe(0);
+
+    // Wait for idle timeout to trigger auto-close
+    await delay(90);
+    expect(mock.getMetrics().browserCloseCount).toBe(1);
+
+    // Subsequent render transparently relaunches Chromium
+    const secondBuf = await renderer.render(makeViewModel());
+    expect(secondBuf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+    expect(mock.getMetrics().launchCount).toBe(2);
+  });
+
+  it('recovers cleanly if cached browser disconnects or throws mid-render', async () => {
+    const mock = createMockBrowserFactory({ renderDelayMs: 5, failOnRenderCall: 2 });
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      launchBrowser: mock.launchBrowser,
+    });
+    renderersToClose.push(renderer);
+
+    await renderer.render(makeViewModel());
+    expect(mock.getMetrics().launchCount).toBe(1);
+
+    // Second call crashes mid-render
+    await expect(renderer.render(makeViewModel())).rejects.toThrow('Target page crashed');
+
+    // Third call should relaunch a fresh browser and succeed
+    const recoveredBuf = await renderer.render(makeViewModel());
+    expect(recoveredBuf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+    expect(mock.getMetrics().launchCount).toBe(2);
+
+    // Simulate out-of-band disconnect event
+    mock.getMetrics().triggerDisconnect();
+    const afterDisconnectBuf = await renderer.render(makeViewModel());
+    expect(afterDisconnectBuf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+    expect(mock.getMetrics().launchCount).toBe(3);
+  });
+
+  it('waits for in-flight render before closing on explicit close()', async () => {
+    const mock = createMockBrowserFactory({ renderDelayMs: 40 });
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      launchBrowser: mock.launchBrowser,
+    });
+    renderersToClose.push(renderer);
+
+    const renderPromise = renderer.render(makeViewModel());
+    const closePromise = renderer.close();
+
+    const buf = await renderPromise;
+    await closePromise;
+
+    expect(buf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+    expect(mock.getMetrics().browserCloseCount).toBe(1);
+
+    // Idempotent second close
+    await renderer.close();
+    expect(mock.getMetrics().browserCloseCount).toBe(1);
+  });
+});
+
+const chromiumBinaryPath = detectAvailableChromiumPath();
+const describeRealChromium =
+  chromiumBinaryPath && existsSync(chromiumBinaryPath) ? describe : describe.skip;
+
+describeRealChromium('PlaywrightCardRenderer (real Chromium PNG smoke test)', () => {
+  it('renders valid 1920px-wide PNG with auto-sized height and handles super-long nicknames without breaking width', async () => {
+    const renderer = new PlaywrightCardRenderer({ idleTimeoutMs: 10_000 });
+    try {
+      const vm = makeViewModel({
+        members: [
+          makeMember({
+            pubgName: 'SuperUltraExtremelyLongPlayerNicknameThatMustTruncateGracefully_2026_PUBG',
+            displayName: '这是一个非常非常长的自定义好友备注名称用来测试省略号截断',
+          }),
+          makeMember({
+            accountId: 'account.bravo',
+            pubgName: 'BravoMedic',
+            displayName: '老王',
+            isMvp: false,
+            kills: 3,
+            damageDealt: 412,
+            revives: 2,
+          }),
+          makeMember({
+            accountId: 'account.charlie',
+            pubgName: 'CharlieScout',
+            displayName: '小陈',
+            isMvp: false,
+            kills: 2,
+            damageDealt: 295,
+            revives: 1,
+          }),
+          makeMember({
+            accountId: 'account.random',
+            pubgName: 'RandomSquadMate_8848',
+            displayName: undefined,
+            isTracked: false,
+            isMvp: false,
+            kills: 1,
+            damageDealt: 142,
+            revives: 0,
+            headshotKills: 0,
+            longestKill: 0,
+          }),
+        ],
+      });
+
+      const pngBuffer = await renderer.render(vm);
+
+      // Verify PNG magic signature (89 50 4E 47 0D 0A 1A 0A)
+      expect(pngBuffer.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+      expect(pngBuffer.length).toBeGreaterThan(10_000);
+
+      // Verify PNG IHDR physical dimensions (bytes 16..20 width, 20..24 height)
+      const fullWidth = pngBuffer.readUInt32BE(16);
+      const fullHeight = pngBuffer.readUInt32BE(20);
+      expect(fullWidth).toBe(1920);
+      expect(fullHeight).toBeGreaterThan(1600);
+
+      // Render a compact card (no highlights, no advices, single member) reusing the same browser
+      const compactBuffer = await renderer.render(
+        makeViewModel({
+          rank: 15,
+          members: [makeMember({ headshotKills: 0, longestKill: 0 })],
+          highlights: [],
+          advices: [],
+          telemetryDegraded: true,
+        }),
+      );
+      expect(compactBuffer.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+      const compactWidth = compactBuffer.readUInt32BE(16);
+      const compactHeight = compactBuffer.readUInt32BE(20);
+      expect(compactWidth).toBe(1920);
+      expect(compactHeight).toBeGreaterThan(300);
+      expect(compactHeight).toBeLessThan(fullHeight);
+    } finally {
+      await renderer.close();
+    }
+  }, 30_000);
+});

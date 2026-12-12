@@ -1,0 +1,1223 @@
+import type { DatabaseSync } from 'node:sqlite';
+import pino from 'pino';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { AppConfig } from '../../src/config/env.js';
+import {
+  KookCommandHandler,
+  type KookCommandHandlerConfig,
+  type KookCommandHandlerOptions,
+} from '../../src/kook/command-handler.js';
+import { KookApiError, type KookRestClient } from '../../src/kook/rest-client.js';
+import type {
+  KookEventPayload,
+  KookWsClientOptions,
+  LoggerLike,
+} from '../../src/kook/ws-client.js';
+import type { MatchProcessor, ProcessMatchResult } from '../../src/pipeline/match-processor.js';
+import type { MatchPoller } from '../../src/pipeline/poller.js';
+import { PubgApiError, PubgNotFoundError, type PubgClient } from '../../src/pubg/client.js';
+import type { PubgPlatform, PubgPlayerSummary } from '../../src/pubg/types.js';
+import { openDatabase } from '../../src/storage/db.js';
+import { MatchStore } from '../../src/storage/match-store.js';
+import { RosterStore } from '../../src/storage/roster-store.js';
+
+const CHANNEL_ID = 'chan-pubg-1';
+
+function createSilentLogger(): LoggerLike & {
+  info: ReturnType<typeof vi.fn>;
+  warn: ReturnType<typeof vi.fn>;
+  error: ReturnType<typeof vi.fn>;
+  debug: ReturnType<typeof vi.fn>;
+} {
+  return {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+  };
+}
+
+function makeEvent(overrides: Partial<KookEventPayload> = {}): KookEventPayload {
+  return {
+    channel_type: 'GROUP',
+    type: 9,
+    target_id: CHANNEL_ID,
+    author_id: 'user-1',
+    content: '!pubg help',
+    msg_id: 'msg-100',
+    msg_timestamp: 1_765_540_000_000,
+    extra: {
+      type: 9,
+      author: {
+        id: 'user-1',
+        username: 'Tester',
+        bot: false,
+      },
+    },
+    ...overrides,
+  };
+}
+
+function makeSummary(overrides: Partial<PubgPlayerSummary> = {}): PubgPlayerSummary {
+  return {
+    accountId: 'account.alice',
+    name: 'Alice',
+    platform: 'steam',
+    matchIds: ['match-old-1', 'match-old-2'],
+    ...overrides,
+  };
+}
+
+interface TestHarness {
+  db: DatabaseSync;
+  rosterStore: RosterStore;
+  matchStore: MatchStore;
+  pubgClient: {
+    fetchPlayersByNames: ReturnType<typeof vi.fn>;
+    fetchPlayersByIds: ReturnType<typeof vi.fn>;
+  };
+  kookClient: {
+    sendChannelMessage: ReturnType<typeof vi.fn>;
+  };
+  matchProcessor: {
+    processMatch: ReturnType<typeof vi.fn>;
+  };
+  poller: {
+    bootstrapPlayerMatches: ReturnType<typeof vi.fn>;
+  };
+  logger: ReturnType<typeof createSilentLogger>;
+  handler: KookCommandHandler;
+  config: KookCommandHandlerConfig;
+}
+
+describe('KookCommandHandler', () => {
+  const openDbs: DatabaseSync[] = [];
+
+  afterEach(() => {
+    while (openDbs.length > 0) {
+      openDbs.pop()!.close();
+    }
+  });
+
+  function createHarness(configOverrides: Partial<KookCommandHandlerConfig> = {}): TestHarness {
+    const db = openDatabase(':memory:');
+    openDbs.push(db);
+    const rosterStore = new RosterStore(db);
+    const matchStore = new MatchStore(db);
+
+    const pubgClient = {
+      fetchPlayersByNames: vi.fn(
+        async (_platform: PubgPlatform, _names: string[]): Promise<PubgPlayerSummary[]> => [],
+      ),
+      fetchPlayersByIds: vi.fn(
+        async (_platform: PubgPlatform, _ids: string[]): Promise<PubgPlayerSummary[]> => [],
+      ),
+    };
+
+    const kookClient = {
+      sendChannelMessage: vi.fn(
+        async (
+          _channelId: string,
+          _content: string,
+          _quoteMsgId?: string,
+        ): Promise<{ msgId: string }> => ({ msgId: 'reply-msg-1' }),
+      ),
+    };
+
+    const matchProcessor = {
+      processMatch: vi.fn(
+        async (
+          matchId: string,
+          _platform: PubgPlatform,
+          _options?: { force?: boolean; focusAccountId?: string },
+        ): Promise<ProcessMatchResult> => ({
+          matchId,
+          pushedRosters: 1,
+          failedRosters: 0,
+        }),
+      ),
+    };
+
+    const poller = {
+      bootstrapPlayerMatches: vi.fn((matchIds: string[]) => matchStore.baselineMatches(matchIds)),
+    };
+
+    const logger = createSilentLogger();
+
+    const config: KookCommandHandlerConfig = {
+      kookChannelId: CHANNEL_ID,
+      pubgPlatform: 'steam',
+      adminKookIds: [],
+      interactionMode: 'interactive',
+      adviceMode: 'rules',
+      timezone: 'Asia/Shanghai',
+      ...configOverrides,
+    };
+
+    const handler = new KookCommandHandler({
+      rosterStore,
+      matchStore,
+      pubgClient,
+      kookClient,
+      matchProcessor,
+      poller,
+      config,
+      logger,
+    });
+
+    return {
+      db,
+      rosterStore,
+      matchStore,
+      pubgClient,
+      kookClient,
+      matchProcessor,
+      poller,
+      logger,
+      handler,
+      config,
+    };
+  }
+
+  describe('event filtering & command parsing', () => {
+    it('ignores non-GROUP channels, bot authors, unsupported message types, other channels, empty author_id, and non-!pubg content', async () => {
+      const h = createHarness();
+
+      const ignoredEvents: KookEventPayload[] = [
+        makeEvent({ channel_type: 'PERSON', content: '!pubg help' }),
+        makeEvent({
+          content: '!pubg help',
+          extra: { type: 9, author: { id: 'bot-1', bot: true } },
+        }),
+        makeEvent({ type: 2, content: '!pubg help' }),
+        makeEvent({ type: 10, content: '!pubg help' }),
+        makeEvent({ type: 255, content: '!pubg help' }),
+        makeEvent({ target_id: 'other-channel', content: '!pubg help' }),
+        makeEvent({ author_id: '', content: '!pubg help' }),
+        makeEvent({ author_id: '   ', content: '!pubg help' }),
+        makeEvent({ content: 'hello world' }),
+        makeEvent({ content: 'say !pubg help' }),
+        makeEvent({ content: '!pubgfoo' }),
+        makeEvent({ content: '!pubg_help' }),
+        makeEvent({ content: '   ' }),
+      ];
+
+      for (const evt of ignoredEvents) {
+        await h.handler.handleEvent(evt);
+      }
+
+      expect(h.kookClient.sendChannelMessage).not.toHaveBeenCalled();
+      expect(h.pubgClient.fetchPlayersByNames).not.toHaveBeenCalled();
+    });
+
+    it('accepts type 1 plain text, type 9 KMarkdown, missing extra, case-insensitive prefix, and extra whitespace', async () => {
+      const h = createHarness();
+
+      await h.handler.handleEvent(
+        makeEvent({
+          type: 1,
+          msg_id: 'msg-plain',
+          content: '   !PUBG   HELP  ',
+          extra: undefined,
+        }),
+      );
+
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledTimes(1);
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        expect.stringContaining('!pubg add'),
+        'msg-plain',
+      );
+    });
+
+    it('treats bare !pubg as help and replies with guidance for unknown subcommands', async () => {
+      const h = createHarness();
+
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-bare', content: '!pubg' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-unk', content: '!pubg nonexistent' }));
+
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledTimes(2);
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('!pubg help');
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('!pubg help');
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[2]).toBe('msg-unk');
+    });
+  });
+
+  describe('!pubg add', () => {
+    it('looks up player, inserts with kookUserId=null, baselines matches, supports multi-word remark alias, and replies', async () => {
+      const h = createHarness();
+      h.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.alice',
+          name: 'Alice',
+          platform: 'steam',
+          matchIds: ['m-1', 'm-2'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({
+          author_id: 'user-owner',
+          msg_id: 'msg-add-1',
+          content: '!pubg   add   Alice   阿丽   队长  ',
+        }),
+      );
+
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Alice']);
+      expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-1', 'm-2']);
+
+      const stored = h.rosterStore.findByAccountId('account.alice');
+      expect(stored).not.toBeNull();
+      expect(stored?.pubgName).toBe('Alice');
+      expect(stored?.displayName).toBe('阿丽 队长');
+      expect(stored?.kookUserId).toBeNull();
+      expect(stored?.isActive).toBe(true);
+      expect(h.matchStore.isMatchFullyDone('m-1')).toBe(true);
+      expect(h.matchStore.isMatchFullyDone('m-2')).toBe(true);
+
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        expect.stringContaining('Alice'),
+        'msg-add-1',
+      );
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('阿丽 队长');
+    });
+
+    it('replies with clear Chinese not-found message on PubgNotFoundError or empty result', async () => {
+      const h = createHarness();
+      h.pubgClient.fetchPlayersByNames
+        .mockRejectedValueOnce(new PubgNotFoundError('not found', 'https://api.pubg.com/players'))
+        .mockResolvedValueOnce([]);
+
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-nf-1', content: '!pubg add Ghost404' }));
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-nf-2', content: '!pubg add GhostEmpty' }),
+      );
+
+      expect(h.rosterStore.listActive()).toHaveLength(0);
+      expect(h.poller.bootstrapPlayerMatches).not.toHaveBeenCalled();
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledTimes(2);
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('未');
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('Ghost404');
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('GhostEmpty');
+    });
+
+    it('updates remark alias for already-active player without binding sender or re-baselining matches', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+        displayName: '旧备注',
+      });
+      h.rosterStore.bindKookUser('account.alice', 'user-alice');
+
+      h.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.alice',
+          name: 'Alice',
+          matchIds: ['m-fresh-unpolled'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({
+          author_id: 'user-other',
+          msg_id: 'msg-add-dup',
+          content: '!pubg add Alice 新备注',
+        }),
+      );
+
+      const stored = h.rosterStore.findByAccountId('account.alice');
+      expect(stored?.displayName).toBe('新备注');
+      expect(stored?.kookUserId).toBe('user-alice');
+      expect(h.poller.bootstrapPlayerMatches).not.toHaveBeenCalled();
+      expect(h.matchStore.isMatchFullyDone('m-fresh-unpolled')).toBe(false);
+    });
+
+    it('reactivates a previously removed player and baselines matches on !pubg add', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+      });
+      h.rosterStore.deactivateByPubgName('Alice', 'steam');
+
+      h.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.alice',
+          name: 'Alice',
+          matchIds: ['m-while-removed'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-readd', content: '!pubg add Alice 回归' }),
+      );
+
+      const stored = h.rosterStore.findByAccountId('account.alice');
+      expect(stored?.isActive).toBe(true);
+      expect(stored?.displayName).toBe('回归');
+      expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-while-removed']);
+      expect(h.matchStore.isMatchFullyDone('m-while-removed')).toBe(true);
+    });
+
+    it('replies with usage hint when PUBG_ID is missing', async () => {
+      const h = createHarness();
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-add-empty', content: '!pubg add' }));
+      expect(h.pubgClient.fetchPlayersByNames).not.toHaveBeenCalled();
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        expect.stringContaining('!pubg add'),
+        'msg-add-empty',
+      );
+    });
+  });
+
+  describe('!pubg bind & !pubg unbind', () => {
+    it('claims existing unclaimed player, rejects second user without mutating row, and migrates sender binding to Bob', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+        displayName: '阿丽',
+      });
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.bob',
+        pubgName: 'Bob',
+        platform: 'steam',
+      });
+
+      // user-1 claims unclaimed Alice
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-1', msg_id: 'msg-b1', content: '!pubg bind Alice' }),
+      );
+      expect(h.pubgClient.fetchPlayersByNames).not.toHaveBeenCalled();
+      expect(h.rosterStore.findByAccountId('account.alice')?.kookUserId).toBe('user-1');
+      expect(h.rosterStore.findByAccountId('account.alice')?.displayName).toBe('阿丽');
+
+      // user-2 tries to hijack Alice with a new alias -> rejected, no mutation!
+      await h.handler.handleEvent(
+        makeEvent({
+          author_id: 'user-2',
+          msg_id: 'msg-b2',
+          content: '!pubg bind Alice 恶意备注',
+        }),
+      );
+      const aliceAfterHijack = h.rosterStore.findByAccountId('account.alice');
+      expect(aliceAfterHijack?.kookUserId).toBe('user-1');
+      expect(aliceAfterHijack?.displayName).toBe('阿丽');
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toMatch(/已被.*绑定/);
+
+      // user-1 migrates binding from Alice to Bob with alias
+      await h.handler.handleEvent(
+        makeEvent({
+          author_id: 'user-1',
+          msg_id: 'msg-b3',
+          content: '!pubg bind Bob 鲍勃',
+        }),
+      );
+      expect(h.rosterStore.findByAccountId('account.alice')?.kookUserId).toBeNull();
+      expect(h.rosterStore.findByAccountId('account.alice')?.isActive).toBe(true);
+      expect(h.rosterStore.findByAccountId('account.bob')?.kookUserId).toBe('user-1');
+      expect(h.rosterStore.findByAccountId('account.bob')?.displayName).toBe('鲍勃');
+      expect(h.kookClient.sendChannelMessage.mock.calls[2]?.[1]).toContain('Bob');
+    });
+
+    it('rejects claiming a deactivated player still bound to another user without reactivating or mutating displayName', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+        displayName: '原备注',
+      });
+      h.rosterStore.bindKookUser('account.alice', 'user-1');
+      h.rosterStore.deactivateByPubgName('Alice', 'steam');
+
+      // user-2 attempts to bind deactivated Alice with a new remark
+      await h.handler.handleEvent(
+        makeEvent({
+          author_id: 'user-2',
+          msg_id: 'msg-b-inactive',
+          content: '!pubg bind Alice 篡改备注',
+        }),
+      );
+
+      const alice = h.rosterStore.findByAccountId('account.alice');
+      expect(alice?.isActive).toBe(false);
+      expect(alice?.kookUserId).toBe('user-1');
+      expect(alice?.displayName).toBe('原备注');
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toMatch(/已被.*绑定/);
+    });
+
+    it('reactivates an unclaimed deactivated player on !pubg bind and allows original owner to unbind an inactive player', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+      });
+      h.rosterStore.bindKookUser('account.alice', 'user-1');
+      h.rosterStore.deactivateByPubgName('Alice', 'steam');
+
+      // user-1 unbinds even though Alice is inactive
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-1', msg_id: 'msg-u-inact', content: '!pubg unbind' }),
+      );
+      expect(h.rosterStore.findByAccountId('account.alice')?.kookUserId).toBeNull();
+      expect(h.rosterStore.findByAccountId('account.alice')?.isActive).toBe(false);
+
+      h.pubgClient.fetchPlayersByIds.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.alice',
+          name: 'Alice',
+          platform: 'steam',
+          matchIds: ['m-while-inactive-1'],
+        }),
+      ]);
+
+      // user-2 can now bind & reactivate Alice with alias
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-2', msg_id: 'msg-b-react', content: '!pubg bind Alice 新主' }),
+      );
+      const alice = h.rosterStore.findByAccountId('account.alice');
+      expect(alice?.isActive).toBe(true);
+      expect(alice?.kookUserId).toBe('user-2');
+      expect(alice?.displayName).toBe('新主');
+      expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-while-inactive-1']);
+      expect(h.matchStore.isMatchFullyDone('m-while-inactive-1')).toBe(true);
+    });
+
+    it('reactivates a deactivated unclaimed player via !pubg bind without alias, calling upsertPlayer and baselining matches played while removed', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'kakao',
+        displayName: '原备注',
+      });
+      h.rosterStore.deactivateByPubgName('Alice', 'kakao');
+
+      const upsertSpy = vi.spyOn(h.rosterStore, 'upsertPlayer');
+      h.pubgClient.fetchPlayersByIds.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.alice',
+          name: 'Alice',
+          platform: 'kakao',
+          matchIds: ['m-gap-1', 'm-gap-2'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-2', msg_id: 'msg-b-noalias', content: '!pubg bind Alice' }),
+      );
+
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('kakao', ['account.alice']);
+      expect(upsertSpy).toHaveBeenCalledWith({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'kakao',
+      });
+      expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-gap-1', 'm-gap-2']);
+      expect(h.matchStore.isMatchFullyDone('m-gap-1')).toBe(true);
+      expect(h.matchStore.isMatchFullyDone('m-gap-2')).toBe(true);
+
+      const alice = h.rosterStore.findByAccountId('account.alice');
+      expect(alice?.isActive).toBe(true);
+      expect(alice?.kookUserId).toBe('user-2');
+      expect(alice?.displayName).toBe('原备注');
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        expect.stringContaining('已基线化 2 场历史对局'),
+        'msg-b-noalias',
+      );
+    });
+
+    it('falls back to fetchPlayersByNames on existing platform when fetchPlayersByIds misses during deactivated player !pubg bind', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.bob-old',
+        pubgName: 'Bob',
+        platform: 'kakao',
+      });
+      h.rosterStore.deactivateByPubgName('Bob', 'kakao');
+
+      h.pubgClient.fetchPlayersByIds.mockRejectedValueOnce(
+        new PubgNotFoundError('not found by id', 'https://api.pubg.com/players'),
+      );
+      h.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.bob-new',
+          name: 'Bob',
+          platform: 'kakao',
+          matchIds: ['m-bob-gap'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-5', msg_id: 'msg-b-fb', content: '!pubg bind Bob' }),
+      );
+
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('kakao', ['account.bob-old']);
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['Bob']);
+      expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-bob-gap']);
+
+      const bob = h.rosterStore.findByAccountId('account.bob-new');
+      expect(bob?.isActive).toBe(true);
+      expect(bob?.kookUserId).toBe('user-5');
+    });
+
+    it('rejects claiming a renamed player whose resolved accountId belongs to another user without mutating row', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'OldAlice',
+        platform: 'steam',
+        displayName: '原备注',
+      });
+      h.rosterStore.bindKookUser('account.alice', 'user-1');
+      h.rosterStore.deactivateByPubgName('OldAlice', 'steam');
+
+      h.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.alice',
+          name: 'NewAlice',
+          matchIds: ['m-new'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({
+          author_id: 'user-2',
+          msg_id: 'msg-b-renamed',
+          content: '!pubg bind NewAlice 抢占',
+        }),
+      );
+
+      const alice = h.rosterStore.findByAccountId('account.alice');
+      expect(alice?.isActive).toBe(false);
+      expect(alice?.pubgName).toBe('OldAlice');
+      expect(alice?.displayName).toBe('原备注');
+      expect(alice?.kookUserId).toBe('user-1');
+      expect(h.poller.bootstrapPlayerMatches).not.toHaveBeenCalled();
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toMatch(/已被.*绑定/);
+    });
+
+    it('adds, baselines, and binds a brand-new player not yet in RosterStore', async () => {
+      const h = createHarness();
+      h.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.charlie',
+          name: 'Charlie',
+          platform: 'steam',
+          matchIds: ['m-c1', 'm-c2'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({
+          author_id: 'user-3',
+          msg_id: 'msg-b-new',
+          content: '!pubg bind Charlie 查理',
+        }),
+      );
+
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Charlie']);
+      expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-c1', 'm-c2']);
+
+      const charlie = h.rosterStore.findByAccountId('account.charlie');
+      expect(charlie?.kookUserId).toBe('user-3');
+      expect(charlie?.displayName).toBe('查理');
+      expect(charlie?.isActive).toBe(true);
+      expect(h.matchStore.isMatchFullyDone('m-c1')).toBe(true);
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        expect.stringContaining('Charlie'),
+        'msg-b-new',
+      );
+    });
+
+    it('replies with usage hint on missing PUBG_ID and not-found on PubgNotFoundError during !pubg bind', async () => {
+      const h = createHarness();
+      h.pubgClient.fetchPlayersByNames.mockRejectedValueOnce(
+        new PubgNotFoundError('not found', 'https://api.pubg.com/players'),
+      );
+
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-b-usage', content: '!pubg bind' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-b-404', content: '!pubg bind Nobody' }));
+
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('!pubg bind');
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('Nobody');
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('未');
+    });
+
+    it('unbinds sender while keeping player active in RosterStore, and handles unbound sender cleanly', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+      });
+      h.rosterStore.bindKookUser('account.alice', 'user-1');
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-1', msg_id: 'msg-u1', content: '!pubg unbind' }),
+      );
+
+      const alice = h.rosterStore.findByAccountId('account.alice');
+      expect(alice?.isActive).toBe(true);
+      expect(alice?.kookUserId).toBeNull();
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('Alice');
+
+      // Second unbind when already unbound
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-1', msg_id: 'msg-u2', content: '!pubg unbind' }),
+      );
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('尚未绑定');
+    });
+  });
+
+  describe('!pubg remove & admin guard', () => {
+    it('deactivates player when adminKookIds is empty and handles missing arg / non-existent player clearly', async () => {
+      const h = createHarness({ adminKookIds: [] });
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+      });
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'anyone', msg_id: 'msg-r0', content: '!pubg remove' }),
+      );
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('!pubg remove');
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'anyone', msg_id: 'msg-r1', content: '!pubg remove Alice' }),
+      );
+      expect(h.rosterStore.findByAccountId('account.alice')?.isActive).toBe(false);
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('Alice');
+
+      // Removing again reports not found
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'anyone', msg_id: 'msg-r2', content: '!pubg remove Alice' }),
+      );
+      expect(h.kookClient.sendChannelMessage.mock.calls[2]?.[1]).toContain('未找到');
+    });
+
+    it('restricts remove, pause, and resume to adminKookIds when configured, while allowing admins and non-admin commands', async () => {
+      const h = createHarness({ adminKookIds: ['admin-1'] });
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+      });
+
+      // Non-admin rejected for remove, pause, resume
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'member-1', msg_id: 'msg-deny-1', content: '!pubg remove Alice' }),
+      );
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'member-1', msg_id: 'msg-deny-2', content: '!pubg pause' }),
+      );
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'member-1', msg_id: 'msg-deny-3', content: '!pubg resume' }),
+      );
+
+      expect(h.rosterStore.findByAccountId('account.alice')?.isActive).toBe(true);
+      expect(h.matchStore.isAutoPushPaused()).toBe(false);
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('管理员');
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('管理员');
+      expect(h.kookClient.sendChannelMessage.mock.calls[2]?.[1]).toContain('管理员');
+
+      // Non-admin can still run list/status/help
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'member-1', msg_id: 'msg-allow-list', content: '!pubg list' }),
+      );
+      expect(h.kookClient.sendChannelMessage.mock.calls[3]?.[1]).toContain('Alice');
+
+      // Admin allowed for pause, resume, remove
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'admin-1', msg_id: 'msg-adm-1', content: '!pubg pause' }),
+      );
+      expect(h.matchStore.isAutoPushPaused()).toBe(true);
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'admin-1', msg_id: 'msg-adm-2', content: '!pubg resume' }),
+      );
+      expect(h.matchStore.isAutoPushPaused()).toBe(false);
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'admin-1', msg_id: 'msg-adm-3', content: '!pubg remove Alice' }),
+      );
+      expect(h.rosterStore.findByAccountId('account.alice')?.isActive).toBe(false);
+    });
+  });
+
+  describe('!pubg list', () => {
+    it('outputs active players with alias, platform, bound indicator, and pause state', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+        displayName: '阿丽',
+      });
+      h.rosterStore.bindKookUser('account.alice', 'user-1');
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.bob',
+        pubgName: 'Bob',
+        platform: 'kakao',
+      });
+      h.matchStore.setAutoPushPaused(true);
+
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-list-1', content: '!pubg list' }));
+
+      const reply = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      expect(reply).toContain('Alice');
+      expect(reply).toContain('阿丽');
+      expect(reply).toContain('steam');
+      expect(reply).toContain('已绑定');
+      expect(reply).toContain('Bob');
+      expect(reply).toContain('kakao');
+      expect(reply).toContain('未绑定');
+      expect(reply).toContain('已暂停');
+    });
+
+    it('outputs a friendly empty state message with pause state when no active players exist', async () => {
+      const h = createHarness();
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-list-empty', content: '!pubg list' }));
+
+      const reply = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      expect(reply).toContain('暂无');
+      expect(reply).toContain('运行中');
+    });
+  });
+
+  describe('!pubg last', () => {
+    it('uses sender 1:1 bound account when no arg given, refreshes renamed pubgName, and calls processMatch with force=true', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'AliceOld',
+        platform: 'steam',
+      });
+      h.rosterStore.bindKookUser('account.alice', 'user-1');
+
+      h.pubgClient.fetchPlayersByIds.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.alice',
+          name: 'AliceNew',
+          platform: 'steam',
+          matchIds: ['match-latest-1', 'match-older-2'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-1', msg_id: 'msg-last-self', content: '!pubg last' }),
+      );
+
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.alice']);
+      expect(h.rosterStore.findByAccountId('account.alice')?.pubgName).toBe('AliceNew');
+      expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-latest-1', 'steam', {
+        force: true,
+        focusAccountId: 'account.alice',
+      });
+    });
+
+    it('instructs unbound sender to pass PUBG_ID or run !pubg bind when no arg given', async () => {
+      const h = createHarness();
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-unbound', msg_id: 'msg-last-ub', content: '!pubg last' }),
+      );
+
+      expect(h.pubgClient.fetchPlayersByIds).not.toHaveBeenCalled();
+      expect(h.matchProcessor.processMatch).not.toHaveBeenCalled();
+      const reply = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      expect(reply).toContain('!pubg bind');
+      expect(reply).toContain('PUBG_ID');
+    });
+
+    it('fetches latest match for untracked player by name and pushes with force=true', async () => {
+      const h = createHarness();
+      h.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.bob',
+          name: 'Bob',
+          platform: 'steam',
+          matchIds: ['match-bob-99'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-9', msg_id: 'msg-last-bob', content: '!pubg last Bob' }),
+      );
+
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Bob']);
+      expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-bob-99', 'steam', {
+        force: true,
+        focusAccountId: 'account.bob',
+      });
+    });
+
+    it('uses fetchPlayersByIds for tracked player name, updates renamed pubgName, and falls back to fetchPlayersByNames if needed', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'AliceOld',
+        platform: 'steam',
+      });
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.bob',
+        pubgName: 'Bob',
+        platform: 'steam',
+      });
+
+      // Tracked player lookup by id succeeds and refreshes renamed pubgName
+      h.pubgClient.fetchPlayersByIds.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.alice',
+          name: 'AliceRenamed',
+          platform: 'steam',
+          matchIds: ['match-alice-1'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-last-tracked', content: '!pubg last AliceOld' }),
+      );
+
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.alice']);
+      expect(h.rosterStore.findByAccountId('account.alice')?.pubgName).toBe('AliceRenamed');
+      expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-alice-1', 'steam', {
+        force: true,
+        focusAccountId: 'account.alice',
+      });
+
+      // Tracked player lookup by id returns 404 -> falls back to fetchPlayersByNames
+      h.pubgClient.fetchPlayersByIds.mockRejectedValueOnce(
+        new PubgNotFoundError('not found by id', 'https://api.pubg.com/players'),
+      );
+      h.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.bob-v2',
+          name: 'Bob',
+          platform: 'steam',
+          matchIds: ['match-fallback-1'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-last-fb', content: '!pubg last Bob' }),
+      );
+
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.bob']);
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Bob']);
+      expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-fallback-1', 'steam', {
+        force: true,
+        focusAccountId: 'account.bob-v2',
+      });
+    });
+
+    it('replies clearly when player is not found, has no recent matches, no matching roster, or render/push fails', async () => {
+      const h = createHarness();
+      h.pubgClient.fetchPlayersByNames
+        .mockRejectedValueOnce(new PubgNotFoundError('404', 'https://api.pubg.com/players'))
+        .mockResolvedValueOnce([makeSummary({ accountId: 'account.empty', name: 'Empty', matchIds: [] })])
+        .mockResolvedValueOnce([
+          makeSummary({ accountId: 'account.noroster', name: 'NoRoster', matchIds: ['m-nr'] }),
+        ])
+        .mockResolvedValueOnce([
+          makeSummary({ accountId: 'account.fail', name: 'FailOne', matchIds: ['m-fail'] }),
+        ]);
+
+      h.matchProcessor.processMatch
+        .mockResolvedValueOnce({
+          matchId: 'm-nr',
+          pushedRosters: 0,
+          skippedReason: 'no_matching_roster',
+          failedRosters: 0,
+        })
+        .mockResolvedValueOnce({
+          matchId: 'm-fail',
+          pushedRosters: 0,
+          failedRosters: 1,
+        });
+
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-e0', content: '!pubg last Missing' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-e1', content: '!pubg last Empty' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-e2', content: '!pubg last NoRoster' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-e3', content: '!pubg last FailOne' }));
+
+      expect(h.matchProcessor.processMatch).toHaveBeenCalledTimes(2);
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledTimes(4);
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('Missing');
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('暂无');
+      expect(h.kookClient.sendChannelMessage.mock.calls[2]?.[1]).toContain('未在');
+      expect(h.kookClient.sendChannelMessage.mock.calls[3]?.[1]).toContain('失败');
+    });
+  });
+
+  describe('!pubg pause, resume, status, help', () => {
+    it('toggles persisted auto-push pause state and reports accurate status including unset and set lastPollAt', async () => {
+      const h = createHarness({
+        interactionMode: 'interactive',
+        adviceMode: 'rules',
+        timezone: 'Asia/Shanghai',
+      });
+      h.rosterStore.upsertPlayer({ accountId: 'acc-1', pubgName: 'Alice' });
+      h.rosterStore.upsertPlayer({ accountId: 'acc-2', pubgName: 'Bob' });
+      h.matchStore.markPushed('m-1', 'r-1');
+      h.matchStore.markPushed('m-2', 'r-2');
+      h.matchStore.markPushed('m-3', 'r-3');
+
+      // Initial status before any poll
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-st-1', content: '!pubg status' }));
+      const statusBefore = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      expect(statusBefore).toContain('interactive');
+      expect(statusBefore).toContain('尚未轮询');
+      expect(statusBefore).toContain('监控玩家：2 人');
+      expect(statusBefore).toContain('已推送战报：3 场');
+      expect(statusBefore).toContain('rules');
+      expect(statusBefore).toContain('运行中');
+
+      // Pause (twice to verify idempotent reply) and set lastPollAt
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-p1', content: '!pubg pause' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-p2', content: '!pubg pause' }));
+      expect(h.matchStore.isAutoPushPaused()).toBe(true);
+      h.matchStore.setLastPollAt('2026-12-12T12:00:00.000Z');
+
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-st-2', content: '!pubg status' }));
+      const statusPaused = h.kookClient.sendChannelMessage.mock.calls[3]?.[1] as string;
+      expect(statusPaused).toContain('已暂停');
+      expect(statusPaused).not.toContain('尚未轮询');
+      expect(statusPaused).toContain('2026-12-12 20:00:00');
+
+      // Resume (twice to verify idempotent reply)
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-res-1', content: '!pubg resume' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-res-2', content: '!pubg resume' }));
+      expect(h.matchStore.isAutoPushPaused()).toBe(false);
+    });
+
+    it('returns help listing all 10 subcommands', async () => {
+      const h = createHarness();
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-h1', content: '!pubg help' }));
+
+      const helpText = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      for (const cmd of [
+        'add',
+        'bind',
+        'unbind',
+        'remove',
+        'list',
+        'last',
+        'pause',
+        'resume',
+        'status',
+        'help',
+      ]) {
+        expect(helpText).toContain(`!pubg ${cmd}`);
+      }
+    });
+  });
+
+  describe('error isolation & real type compatibility', () => {
+    it('catches PUBG and MatchProcessor errors, sends concise Chinese error reply quoting msg_id, and never rejects', async () => {
+      const h = createHarness();
+      h.pubgClient.fetchPlayersByNames
+        .mockRejectedValueOnce(new PubgApiError('server error', 503, 'https://api.pubg.com/players'))
+        .mockResolvedValueOnce([
+          makeSummary({ accountId: 'account.bob', name: 'Bob', matchIds: ['m-crash'] }),
+        ]);
+      h.matchProcessor.processMatch.mockRejectedValueOnce(new Error('Playwright crashed'));
+
+      await expect(
+        h.handler.handleEvent(makeEvent({ msg_id: 'msg-err-1', content: '!pubg add Alice' })),
+      ).resolves.toBeUndefined();
+      await expect(
+        h.handler.handleEvent(makeEvent({ msg_id: 'msg-err-proc', content: '!pubg last Bob' })),
+      ).resolves.toBeUndefined();
+
+      expect(h.logger.error).toHaveBeenCalledTimes(2);
+      expect(h.kookClient.sendChannelMessage).toHaveBeenNthCalledWith(
+        1,
+        CHANNEL_ID,
+        expect.stringContaining('503'),
+        'msg-err-1',
+      );
+      expect(h.kookClient.sendChannelMessage).toHaveBeenNthCalledWith(
+        2,
+        CHANNEL_ID,
+        expect.stringContaining('指令执行失败'),
+        'msg-err-proc',
+      );
+    });
+
+    it('guards error-reply and normal-reply sending with try/catch so handleEvent never rejects even if KOOK REST fails', async () => {
+      const h = createHarness();
+      h.pubgClient.fetchPlayersByNames.mockRejectedValueOnce(new Error('unexpected failure'));
+      h.kookClient.sendChannelMessage
+        .mockRejectedValueOnce(
+          new KookApiError('KOOK down', { endpoint: '/api/v3/message/create', status: 500 }),
+        )
+        .mockRejectedValueOnce(
+          new KookApiError('KOOK down on help', { endpoint: '/api/v3/message/create', status: 500 }),
+        );
+
+      await expect(
+        h.handler.handleEvent(makeEvent({ msg_id: 'msg-err-2', content: '!pubg add Alice' })),
+      ).resolves.toBeUndefined();
+      await expect(
+        h.handler.handleEvent(makeEvent({ msg_id: 'msg-err-help', content: '!pubg help' })),
+      ).resolves.toBeUndefined();
+
+      // 2 error logs for failed add + failed error reply, and 1 error log for failed help reply (no duplicate retry)
+      expect(h.logger.error).toHaveBeenCalledTimes(3);
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledTimes(2);
+    });
+
+    it('type-checks cleanly with real AppConfig, pino logger, concrete class types, and KookWsClient onEvent without casts', async () => {
+      const db = openDatabase(':memory:');
+      openDbs.push(db);
+      const rosterStore = new RosterStore(db);
+      const matchStore = new MatchStore(db);
+      const pinoLogger = pino({ level: 'silent' });
+
+      const appConfig: AppConfig = {
+        kookBotToken: 'token',
+        kookChannelId: CHANNEL_ID,
+        pubgApiKey: 'key',
+        pubgPlatform: 'steam',
+        interactionMode: 'interactive',
+        adviceMode: 'rules',
+        pollIntervalSec: 120,
+        maxMatchAgeMinutes: 60,
+        includeArcade: false,
+        includeCustom: false,
+        adminKookIds: ['admin-1'],
+        dbPath: ':memory:',
+        playersFilePath: './data/players.json',
+        seedPlayers: [],
+        browserIdleTimeoutSec: 60,
+        timezone: 'Asia/Shanghai',
+        logLevel: 'silent',
+      };
+
+      const pubgClientStub: Pick<PubgClient, 'fetchPlayersByNames' | 'fetchPlayersByIds'> = {
+        fetchPlayersByNames: vi.fn(async () => []),
+        fetchPlayersByIds: vi.fn(async () => []),
+      };
+      const kookClientStub: Pick<KookRestClient, 'sendChannelMessage'> = {
+        sendChannelMessage: vi.fn(async () => ({ msgId: 'ok' })),
+      };
+      const matchProcessorStub: Pick<MatchProcessor, 'processMatch'> = {
+        processMatch: vi.fn(async (matchId) => ({
+          matchId,
+          pushedRosters: 1,
+          failedRosters: 0,
+        })),
+      };
+      const pollerStub: Pick<MatchPoller, 'bootstrapPlayerMatches'> = {
+        bootstrapPlayerMatches: vi.fn(() => 0),
+      };
+
+      const options: KookCommandHandlerOptions = {
+        rosterStore,
+        matchStore,
+        pubgClient: pubgClientStub,
+        kookClient: kookClientStub,
+        matchProcessor: matchProcessorStub,
+        poller: pollerStub,
+        config: appConfig,
+        logger: pinoLogger,
+      };
+      const handler = new KookCommandHandler(options);
+
+      const wsOnEvent: KookWsClientOptions['onEvent'] = (event) => handler.handleEvent(event);
+      await wsOnEvent(makeEvent({ content: '!pubg help' }));
+
+      expect(kookClientStub.sendChannelMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('strictly matches accountId in findSummaryByAccountId without falling back to unrelated summaries[0]', async () => {
+      const h = createHarness();
+      h.rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+      });
+      h.rosterStore.bindKookUser('account.alice', 'user-1');
+
+      // PUBG API returns a mismatched accountId summary -> must NOT fall back to summaries[0]
+      h.pubgClient.fetchPlayersByIds.mockResolvedValueOnce([
+        makeSummary({
+          accountId: 'account.stranger',
+          name: 'Stranger',
+          platform: 'steam',
+          matchIds: ['match-stranger-1'],
+        }),
+      ]);
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'user-1', msg_id: 'msg-mismatch-id', content: '!pubg last' }),
+      );
+
+      expect(h.matchProcessor.processMatch).not.toHaveBeenCalled();
+      expect(h.rosterStore.findByAccountId('account.alice')?.pubgName).toBe('Alice');
+      const reply = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      expect(reply).toContain('未能');
+    });
+
+    it('escapes KMarkdown control sequences like (met)all(met) in echoed tokens while preserving normal underscores', async () => {
+      const h = createHarness();
+      h.pubgClient.fetchPlayersByNames
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([
+          makeSummary({
+            accountId: 'account.ares',
+            name: 'Ares_Sniper98k',
+            platform: 'steam',
+            matchIds: [],
+          }),
+        ]);
+
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-kmd-1', content: '!pubg (met)all(met)' }),
+      );
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-kmd-2', content: '!pubg add (met)here(met)' }),
+      );
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-kmd-3', content: '!pubg remove [click](https://evil.test)' }),
+      );
+      await h.handler.handleEvent(
+        makeEvent({
+          msg_id: 'msg-kmd-4',
+          content: '!pubg add Ares_Sniper98k (met)all(met) **vip**',
+        }),
+      );
+
+      const replyUnknown = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      const replyAddNotFound = h.kookClient.sendChannelMessage.mock.calls[1]?.[1] as string;
+      const replyRemoveNotFound = h.kookClient.sendChannelMessage.mock.calls[2]?.[1] as string;
+      const replyAddOk = h.kookClient.sendChannelMessage.mock.calls[3]?.[1] as string;
+
+      expect(replyUnknown).not.toContain('(met)all(met)');
+      expect(replyUnknown).toContain('\\(met\\)all\\(met\\)');
+
+      expect(replyAddNotFound).not.toContain('(met)here(met)');
+      expect(replyAddNotFound).toContain('\\(met\\)here\\(met\\)');
+
+      expect(replyRemoveNotFound).not.toContain('[click](https://evil.test)');
+      expect(replyRemoveNotFound).toContain('\\[click\\]\\(https://evil.test\\)');
+
+      expect(replyAddOk).toContain('Ares_Sniper98k');
+      expect(replyAddOk).not.toContain('(met)all(met)');
+      expect(replyAddOk).toContain('\\(met\\)all\\(met\\)');
+      expect(replyAddOk).toContain('\\*\\*vip\\*\\*');
+    });
+  });
+});

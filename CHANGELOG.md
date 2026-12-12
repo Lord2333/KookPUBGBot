@@ -1,0 +1,26 @@
+# Changelog
+
+本项目的所有显著变更都将记录在此文件中。
+
+本文件格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，并且本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-12
+
+### Added
+
+- **自动战绩追踪与多平台支持**：定时轮询 PUBG Official API（支持 `steam`、`kakao`、`xbox`、`psn` 平台及按玩家独立配置平台），自动执行 10 人/批分批查询与 10 次/分钟限流控制，复用 SQLite 缓存的 `account_id` 避免重复名称查询；支持按对局结束时效（`MAX_MATCH_AGE_MINUTES`）与对局模式过滤（默认仅播报常规、排位、休闲与赛季大逃杀，可选开启街机 `INCLUDE_ARCADE` 与自定义房间 `INCLUDE_CUSTOM`）。
+- **开黑去重与防刷屏基线机制**：基于 Node.js 22 内置 `node:sqlite` 持久化存储监控名单、运行状态与对局记录，按 `(match_id, roster_id)` 原子去重，多名好友同局开黑仅推送一张战绩图；新玩家首次录入自动基线化近期历史对局以防刷屏，重启时自动恢复未完成的处理任务。
+- **双运行模式（纯推送 / 频道交互）**：通过 `INTERACTION_MODE` 支持部署期切换：
+  - **纯推送模式（`push_only`，默认）**：零 WebSocket 网关连接，仅通过 KOOK REST API 上传图片并发送至目标频道；以 `data/players.json`（优先）或 `SEED_PLAYERS` 作为声明式名单真源，启动时自动同步。
+  - **频道交互模式（`interactive`）**：建立 KOOK WebSocket 长连接（含心跳保活、断线重连与 `sn` 顺序消息去重），首次启动导入初始名单后由 SQLite 接管；提供 10 条 `!pubg` 频道指令（`add`、`bind`、`unbind`、`remove`、`list`、`last`、`pause`、`resume`、`status`、`help`），支持 KOOK 账号与 PUBG ID 一对一绑定及基于 `ADMIN_KOOK_IDS` 的管理权限控制。
+- **流式 Telemetry 遥测解析与趣味高光**：边解压边流式解析 gzip 遥测 JSON 数组（内置 80 MB 体积上限保护），遥测缺失或超限时优雅降级为基础战绩图；内置中文化地图、模式与武器词典，按需提炼 150m+ 超远狙杀、投掷/爆破物输出与淘汰、载具击杀、近战（含平底锅）击杀、十字弩击杀、友伤警告及离奇阵亡（自雷、蓝圈、摔落、轰炸区等）等 7 类趣味高光。
+- **高清离线中文战绩长图渲染**：使用 Playwright Chromium 串行离线渲染 `960px @ 2x DPR` 深色战术 HUD 中文战绩长图，包含吃鸡、前十突围与常规战局三套名次视觉主题，展示对局概览、小队数据明细（伤害、击杀/助攻、击倒、救援、存活时长、MVP 与好友高亮标识）、趣味高光与个人复盘板块；支持浏览器空闲自动关闭（`BROWSER_IDLE_TIMEOUT_SEC`）及 `npm run preview:card` 本地预览脚本。
+- **个人复盘建议引擎与可扩展 LLM 接口**：内置零外部成本的规则复盘引擎（`ADVICE_MODE=rules`），结合战斗统计与遥测信号生成个人风格标签与客观中文技战术建议；支持 `ADVICE_MODE=off` 关闭该板块，并预留标准 `AdviceProvider` 接口与 `ADVICE_MODE=llm` 占位回退机制（v1.0.0 不发起外部 LLM 请求，配置为 `llm` 时自动安全回退至规则引擎）。
+- **定向网络代理与自托管部署支持**：支持通过 `PUBG_HTTP_PROXY`（或备选 `HTTPS_PROXY`）仅对 PUBG API 与 Telemetry 流量走代理，保持 KOOK 接口直连；提供内置 `Noto Sans CJK` 中文字体与非 root 运行的 `Dockerfile`、带 `init: true` 与数据卷持久化的 `docker-compose.yml`、配置模板（`.env.example`、`data/players.example.json`）、项目文档（`README.md`）以及基于 TypeScript 与 Vitest 的自动化测试套件。
+
+<!-- 当项目关联 Git 仓库后，可在下方补充版本对比与发布标签链接：
+[Unreleased]: https://github.com/<owner>/<repo>/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/<owner>/<repo>/releases/tag/v1.0.0
+-->

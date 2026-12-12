@@ -1,0 +1,1027 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { AppConfig } from '../../src/config/env.js';
+import type {
+  KookWsClientOptions,
+  WsLike,
+  WsRawData,
+} from '../../src/kook/ws-client.js';
+import { MatchPoller } from '../../src/pipeline/poller.js';
+import { PubgNotFoundError } from '../../src/pubg/client.js';
+import type {
+  PubgMatchDetail,
+  PubgPlatform,
+  PubgPlayerSummary,
+} from '../../src/pubg/types.js';
+import type { MatchReportViewModel } from '../../src/render/card-html.js';
+import { openDatabase } from '../../src/storage/db.js';
+import { MatchStore } from '../../src/storage/match-store.js';
+import { RosterStore } from '../../src/storage/roster-store.js';
+import {
+  createApp,
+  type AppLogger,
+  type BotApp,
+} from '../../src/index.js';
+
+const BASE_NOW_MS = Date.parse('2026-12-12T12:00:00.000Z');
+
+class FakeWebSocket implements WsLike {
+  readyState = 1;
+  readonly sent: string[] = [];
+  readonly closeCalls: Array<{ code?: number; reason?: string }> = [];
+  terminated = false;
+  private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+
+  constructor(readonly url: string) {}
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.readyState = 3;
+    this.closeCalls.push({ code, reason });
+  }
+
+  terminate(): void {
+    this.readyState = 3;
+    this.terminated = true;
+  }
+
+  on(event: 'open', listener: () => void): this;
+  on(event: 'message', listener: (data: WsRawData) => void): this;
+  on(event: 'close', listener: (code: number, reason: Buffer | string) => void): this;
+  on(event: 'error', listener: (error: Error) => void): this;
+  on(event: string, listener: (...args: any[]) => void): this {
+    const existing = this.listeners.get(event) ?? [];
+    existing.push(listener);
+    this.listeners.set(event, existing);
+    return this;
+  }
+
+  emitOpen(): void {
+    for (const listener of this.listeners.get('open') ?? []) {
+      listener();
+    }
+  }
+
+  emitFrame(frame: Record<string, unknown>): void {
+    const raw = JSON.stringify(frame);
+    for (const listener of this.listeners.get('message') ?? []) {
+      listener(raw);
+    }
+  }
+}
+
+function createSilentLogger(): AppLogger & {
+  info: ReturnType<typeof vi.fn>;
+  warn: ReturnType<typeof vi.fn>;
+  error: ReturnType<typeof vi.fn>;
+  debug: ReturnType<typeof vi.fn>;
+} {
+  return {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+  };
+}
+
+function makeConfig(dbPath: string, overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    kookBotToken: 'test-kook-token',
+    kookChannelId: 'chan-pubg-1',
+    pubgApiKey: 'test-pubg-key',
+    pubgPlatform: 'steam',
+    interactionMode: 'push_only',
+    adviceMode: 'rules',
+    pollIntervalSec: 120,
+    maxMatchAgeMinutes: 60,
+    includeArcade: false,
+    includeCustom: false,
+    adminKookIds: [],
+    dbPath,
+    playersFilePath: './data/players.json',
+    seedPlayers: [],
+    browserIdleTimeoutSec: 60,
+    timezone: 'Asia/Shanghai',
+    logLevel: 'silent',
+    ...overrides,
+  };
+}
+
+function makeMockClients() {
+  const pubgClient = {
+    fetchPlayersByNames: vi.fn(
+      async (_platform: PubgPlatform, _names: string[]): Promise<PubgPlayerSummary[]> => [],
+    ),
+    fetchPlayersByIds: vi.fn(
+      async (_platform: PubgPlatform, _ids: string[]): Promise<PubgPlayerSummary[]> => [],
+    ),
+    fetchMatch: vi.fn(
+      async (_platform: PubgPlatform, _matchId: string): Promise<PubgMatchDetail> => {
+        throw new Error('Unexpected fetchMatch call');
+      },
+    ),
+    openTelemetryStream: vi.fn(async (_url: string): Promise<ReadableStream<Uint8Array>> => {
+      throw new Error('Unexpected openTelemetryStream call');
+    }),
+    close: vi.fn(async (): Promise<void> => {}),
+  };
+
+  const kookClient = {
+    uploadAsset: vi.fn(async (_png: Buffer, _filename: string): Promise<string> => {
+      return 'https://img.kookapp.cn/assets/test.png';
+    }),
+    sendChannelImage: vi.fn(async (_channelId: string, _url: string) => ({ msgId: 'img-1' })),
+    sendChannelMessage: vi.fn(
+      async (_channelId: string, _content: string, _quoteMsgId?: string) => ({ msgId: 'msg-1' }),
+    ),
+    getGatewayUrl: vi.fn(async (): Promise<string> => 'wss://gateway.kookapp.cn/ws?compress=0'),
+  };
+
+  const cardRenderer = {
+    render: vi.fn(async (_vm: MatchReportViewModel): Promise<Buffer> => Buffer.from('png-bytes')),
+    close: vi.fn(async (): Promise<void> => {}),
+  };
+
+  return { pubgClient, kookClient, cardRenderer };
+}
+
+describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)', () => {
+  const tempDirs: string[] = [];
+  const activeApps: BotApp[] = [];
+  const openDbs: DatabaseSync[] = [];
+
+  function createTempDbPath(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'kook-pubg-bot-test-'));
+    tempDirs.push(dir);
+    return join(dir, 'bot.sqlite');
+  }
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    while (activeApps.length > 0) {
+      await activeApps.pop()!.stop();
+    }
+    while (openDbs.length > 0) {
+      try {
+        openDbs.pop()!.close();
+      } catch {
+        // Ignore already-closed test DB handles
+      }
+    }
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  describe('Mode A (INTERACTION_MODE=push_only)', () => {
+    it('resolves uncached seeds, reuses cached accountIds, syncs declaratively, baselines newly added players, recovers stale processing, starts poller, and never starts KookWsClient', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_NOW_MS);
+
+      const dbPath = createTempDbPath();
+
+      // Pre-seed SQLite with cached Alice (stays in config), Bob (removed from config),
+      // and a crashed 'processing' match row from a previous run.
+      const setupDb = openDatabase(dbPath);
+      const setupRoster = new RosterStore(setupDb, () => new Date(BASE_NOW_MS - 60_000).toISOString());
+      const setupMatches = new MatchStore(setupDb, () => BASE_NOW_MS - 60_000);
+      setupRoster.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+        displayName: '旧阿丽',
+      });
+      setupRoster.upsertPlayer({
+        accountId: 'account.bob',
+        pubgName: 'Bob',
+        platform: 'steam',
+        displayName: '老王',
+      });
+      expect(setupMatches.claimRosterMatch('match-crashed', 'roster-1')).toBe(true);
+      setupDb.close();
+
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        {
+          accountId: 'account.charlie',
+          name: 'Charlie',
+          platform: 'steam',
+          matchIds: ['match-charlie-old-1', 'match-charlie-old-2'],
+        },
+      ]);
+      pubgClient.fetchPlayersByIds.mockResolvedValue([
+        {
+          accountId: 'account.alice',
+          name: 'Alice',
+          platform: 'steam',
+          matchIds: ['match-charlie-old-1'],
+        },
+        {
+          accountId: 'account.charlie',
+          name: 'Charlie',
+          platform: 'steam',
+          matchIds: ['match-charlie-old-1', 'match-charlie-old-2'],
+        },
+      ]);
+
+      const createKookWsClient = vi.fn((_options: KookWsClientOptions) => ({
+        start: vi.fn(async () => {}),
+        stop: vi.fn(async () => {}),
+      }));
+      const logger = createSilentLogger();
+
+      const config = makeConfig(dbPath, {
+        interactionMode: 'push_only',
+        pollIntervalSec: 60,
+        seedPlayers: [
+          { pubgName: 'Alice', displayName: '新阿丽' },
+          { pubgName: 'Charlie', displayName: '查理' },
+        ],
+      });
+
+      const app = await createApp(config, {
+        logger,
+        pubgClient,
+        kookClient,
+        cardRenderer,
+        createKookWsClient,
+        nowMs: () => Date.now(),
+      });
+      activeApps.push(app);
+
+      await app.start();
+      // Let the immediate startup poll cycle flush
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 1. Only uncached Charlie was looked up by name; cached Alice was reused without API call
+      expect(pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
+      expect(pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Charlie']);
+
+      // 2. Poller started and ran an immediate poll with Alice + Charlie (Bob deactivated)
+      expect(pubgClient.fetchPlayersByIds).toHaveBeenCalledTimes(1);
+      const [polledPlatform, polledIds] = pubgClient.fetchPlayersByIds.mock.calls[0]!;
+      expect(polledPlatform).toBe('steam');
+      expect(new Set(polledIds)).toEqual(new Set(['account.alice', 'account.charlie']));
+      // Baselined Charlie matches were NOT fetched or pushed
+      expect(pubgClient.fetchMatch).not.toHaveBeenCalled();
+
+      // Advance one poll interval -> poller fires again
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(pubgClient.fetchPlayersByIds).toHaveBeenCalledTimes(2);
+
+      // 3. Mode A must NEVER construct KookWsClient or call gateway API
+      expect(createKookWsClient).not.toHaveBeenCalled();
+      expect(kookClient.getGatewayUrl).not.toHaveBeenCalled();
+
+      await app.stop();
+
+      // 4. Verify persisted SQLite state: declarative sync, baselining, crash recovery
+      const verifyDb = openDatabase(dbPath);
+      openDbs.push(verifyDb);
+      const verifyRoster = new RosterStore(verifyDb);
+      const verifyMatches = new MatchStore(verifyDb);
+
+      const active = verifyRoster.listActive();
+      expect(active.map((p) => p.pubgName)).toEqual(['Alice', 'Charlie']);
+      expect(verifyRoster.findByAccountId('account.alice')?.displayName).toBe('新阿丽');
+      expect(verifyRoster.findByAccountId('account.bob')?.isActive).toBe(false);
+      expect(verifyRoster.findByAccountId('account.charlie')?.displayName).toBe('查理');
+
+      expect(verifyMatches.isMatchFullyDone('match-charlie-old-1')).toBe(true);
+      expect(verifyMatches.isMatchFullyDone('match-charlie-old-2')).toBe(true);
+
+      // Crashed 'processing' row was recovered to 'retry_pending' (so claimRosterMatch now succeeds!)
+      const crashedRow = verifyDb
+        .prepare("SELECT status FROM processed_matches WHERE match_id = 'match-crashed' AND roster_id = 'roster-1'")
+        .get() as { status: string } | undefined;
+      expect(crashedRow?.status).toBe('retry_pending');
+      expect(verifyMatches.getStats().lastPollAt).not.toBeNull();
+    });
+
+    it('gracefully skips non-existent seed players on PubgNotFoundError without crashing startup', async () => {
+      const dbPath = createTempDbPath();
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      pubgClient.fetchPlayersByNames.mockRejectedValueOnce(
+        new PubgNotFoundError('Not found', 'https://api.pubg.com/shards/steam/players'),
+      );
+      const logger = createSilentLogger();
+
+      const app = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'push_only',
+          seedPlayers: [{ pubgName: 'GhostPlayer404' }],
+        }),
+        {
+          logger,
+          pubgClient,
+          kookClient,
+          cardRenderer,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(app);
+
+      await expect(app.start()).resolves.toBeUndefined();
+      expect(logger.warn).toHaveBeenCalled();
+      expect(kookClient.getGatewayUrl).not.toHaveBeenCalled();
+    });
+
+    it('preserves existing active players, upserts/baselines resolved seeds, rejects start() on transient PUBG error, and syncs cleanly on subsequent boot', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_NOW_MS);
+
+      const dbPath = createTempDbPath();
+      const setupDb = openDatabase(dbPath);
+      const setupRoster = new RosterStore(setupDb, () => new Date(BASE_NOW_MS - 60_000).toISOString());
+      setupRoster.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+        displayName: '阿丽',
+      });
+      setupRoster.upsertPlayer({
+        accountId: 'account.bob',
+        pubgName: 'Bob',
+        platform: 'steam',
+        displayName: '老王',
+      });
+      setupDb.close();
+
+      // Boot 1: steam lookup succeeds for Charlie, kakao lookup hits transient 503 -> must NOT deactivate Bob
+      const boot1 = makeMockClients();
+      boot1.pubgClient.fetchPlayersByNames
+        .mockResolvedValueOnce([
+          {
+            accountId: 'account.charlie',
+            name: 'Charlie',
+            platform: 'steam',
+            matchIds: ['match-charlie-baseline-1'],
+          },
+        ])
+        .mockRejectedValueOnce(new Error('HTTP 503 Service Unavailable'));
+      const logger1 = createSilentLogger();
+
+      const seedPlayers = [
+        { pubgName: 'Alice', displayName: '阿丽', platform: 'steam' as const },
+        { pubgName: 'Charlie', displayName: '查理', platform: 'steam' as const },
+        { pubgName: 'KakaoFriend', displayName: '韩服好友', platform: 'kakao' as const },
+      ];
+
+      const app1 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'push_only',
+          seedPlayers,
+        }),
+        {
+          logger: logger1,
+          pubgClient: boot1.pubgClient,
+          kookClient: boot1.kookClient,
+          cardRenderer: boot1.cardRenderer,
+          nowMs: () => Date.now(),
+        },
+      );
+      activeApps.push(app1);
+
+      await expect(app1.start()).rejects.toThrow(/transient PUBG API error/i);
+      expect(logger1.error).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: 'push_only', hadTransientError: true }),
+        expect.any(String),
+      );
+      expect(vi.getTimerCount()).toBe(0);
+      await app1.stop();
+      activeApps.pop();
+
+      // Verify existing active player Bob was NOT deactivated and Charlie WAS cached & baselined
+      const midDb = openDatabase(dbPath);
+      const midRoster = new RosterStore(midDb);
+      const midMatches = new MatchStore(midDb);
+      expect(midRoster.findByAccountId('account.bob')?.isActive).toBe(true);
+      expect(midRoster.findByAccountId('account.alice')?.isActive).toBe(true);
+      expect(midRoster.findByAccountId('account.charlie')?.isActive).toBe(true);
+      expect(midMatches.isMatchFullyDone('match-charlie-baseline-1')).toBe(true);
+      midDb.close();
+
+      // Boot 2: PUBG recovers -> reuses cached Alice & Charlie, looks up only KakaoFriend, completes Mode A sync
+      const boot2 = makeMockClients();
+      boot2.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        {
+          accountId: 'account.kakao',
+          name: 'KakaoFriend',
+          platform: 'kakao',
+          matchIds: ['match-kakao-baseline-1'],
+        },
+      ]);
+
+      const app2 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'push_only',
+          seedPlayers,
+        }),
+        {
+          logger: createSilentLogger(),
+          pubgClient: boot2.pubgClient,
+          kookClient: boot2.kookClient,
+          cardRenderer: boot2.cardRenderer,
+          runPollerImmediatelyOnStart: false,
+          nowMs: () => Date.now(),
+        },
+      );
+      activeApps.push(app2);
+
+      await expect(app2.start()).resolves.toBeUndefined();
+      expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
+      expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend']);
+
+      await app2.stop();
+      activeApps.pop();
+
+      const finalDb = openDatabase(dbPath);
+      openDbs.push(finalDb);
+      const finalRoster = new RosterStore(finalDb);
+      const finalMatches = new MatchStore(finalDb);
+      expect(finalRoster.findByAccountId('account.bob')?.isActive).toBe(false);
+      expect(new Set(finalRoster.listActive().map((p) => p.pubgName))).toEqual(
+        new Set(['Alice', 'Charlie', 'KakaoFriend']),
+      );
+      expect(finalMatches.isMatchFullyDone('match-kakao-baseline-1')).toBe(true);
+    });
+  });
+
+  describe('Mode B (INTERACTION_MODE=interactive)', () => {
+    it('seeds once on fresh DB, skips seed resolution on subsequent boot, baselines seeded players, starts poller and KookWsClient wired to KookCommandHandler', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_NOW_MS);
+
+      const dbPath = createTempDbPath();
+
+      // === First Boot (fresh DB) ===
+      const boot1Mocks = makeMockClients();
+      boot1Mocks.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        {
+          accountId: 'account.alice',
+          name: 'Alice',
+          platform: 'steam',
+          matchIds: ['match-seed-1', 'match-seed-2'],
+        },
+        {
+          accountId: 'account.bob',
+          name: 'Bob',
+          platform: 'steam',
+          matchIds: ['match-seed-3'],
+        },
+      ]);
+      boot1Mocks.pubgClient.fetchPlayersByIds.mockResolvedValue([]);
+
+      const createdSockets1: FakeWebSocket[] = [];
+      const logger1 = createSilentLogger();
+
+      const app1 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'interactive',
+          pollIntervalSec: 120,
+          seedPlayers: [
+            { pubgName: 'Alice', displayName: '阿丽' },
+            { pubgName: 'Bob', displayName: '老王' },
+          ],
+        }),
+        {
+          logger: logger1,
+          pubgClient: boot1Mocks.pubgClient,
+          kookClient: boot1Mocks.kookClient,
+          cardRenderer: boot1Mocks.cardRenderer,
+          createWebSocket: (url) => {
+            const ws = new FakeWebSocket(url);
+            createdSockets1.push(ws);
+            return ws;
+          },
+          nowMs: () => Date.now(),
+        },
+      );
+      activeApps.push(app1);
+
+      await app1.start();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Seeded via fetchPlayersByNames once on fresh DB
+      expect(boot1Mocks.pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
+      expect(boot1Mocks.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Alice', 'Bob']);
+
+      // Poller started and ran immediately
+      expect(boot1Mocks.pubgClient.fetchPlayersByIds).toHaveBeenCalledTimes(1);
+
+      // KookWsClient started and connected to gateway
+      expect(boot1Mocks.kookClient.getGatewayUrl).toHaveBeenCalledTimes(1);
+      expect(createdSockets1).toHaveLength(1);
+
+      // Complete HELLO handshake and exercise wired KookCommandHandler through live WS frames
+      const ws1 = createdSockets1[0]!;
+      ws1.emitOpen();
+      ws1.emitFrame({ s: 1, d: { code: 0, session_id: 'sess-boot-1' } });
+
+      // Send `!pubg remove Bob` via WebSocket event to verify real command handler wiring
+      ws1.emitFrame({
+        s: 0,
+        sn: 1,
+        d: {
+          channel_type: 'GROUP',
+          type: 9,
+          target_id: 'chan-pubg-1',
+          author_id: 'kook-admin-1',
+          content: '!pubg remove Bob',
+          msg_id: 'msg-remove-bob',
+          msg_timestamp: BASE_NOW_MS,
+          extra: {
+            type: 9,
+            author: { id: 'kook-admin-1', username: 'Admin', bot: false },
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(boot1Mocks.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        'chan-pubg-1',
+        expect.stringContaining('已将玩家「Bob」移出监控名单'),
+        'msg-remove-bob',
+      );
+
+      // Send `!pubg list` via WebSocket event -> confirms only Alice remains active
+      ws1.emitFrame({
+        s: 0,
+        sn: 2,
+        d: {
+          channel_type: 'GROUP',
+          type: 9,
+          target_id: 'chan-pubg-1',
+          author_id: 'kook-user-2',
+          content: '!pubg list',
+          msg_id: 'msg-list-1',
+          msg_timestamp: BASE_NOW_MS + 1000,
+          extra: {
+            type: 9,
+            author: { id: 'kook-user-2', username: 'Member', bot: false },
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(boot1Mocks.kookClient.sendChannelMessage).toHaveBeenLastCalledWith(
+        'chan-pubg-1',
+        expect.stringContaining('Alice（备注：阿丽）'),
+        'msg-list-1',
+      );
+      const listReplyText = boot1Mocks.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
+      expect(listReplyText).not.toContain('Bob');
+
+      await app1.stop();
+      activeApps.pop();
+
+      // Confirm seeded matches were baselined and initial_seed_completed='1'
+      const checkDb1 = openDatabase(dbPath);
+      const checkMatches1 = new MatchStore(checkDb1);
+      const checkRoster1 = new RosterStore(checkDb1);
+      expect(checkRoster1.isInitialSeedCompleted()).toBe(true);
+      expect(checkMatches1.isMatchFullyDone('match-seed-1')).toBe(true);
+      expect(checkMatches1.isMatchFullyDone('match-seed-2')).toBe(true);
+      expect(checkMatches1.isMatchFullyDone('match-seed-3')).toBe(true);
+      checkDb1.close();
+
+      // === Second Boot (same SQLite DB, config still has Bob and even adds Charlie) ===
+      const boot2Mocks = makeMockClients();
+      boot2Mocks.pubgClient.fetchPlayersByIds.mockResolvedValue([]);
+      const createdSockets2: FakeWebSocket[] = [];
+      const logger2 = createSilentLogger();
+
+      const app2 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'interactive',
+          pollIntervalSec: 120,
+          seedPlayers: [
+            { pubgName: 'Alice', displayName: '阿丽' },
+            { pubgName: 'Bob', displayName: '老王' },
+            { pubgName: 'Charlie', displayName: '新人' },
+          ],
+        }),
+        {
+          logger: logger2,
+          pubgClient: boot2Mocks.pubgClient,
+          kookClient: boot2Mocks.kookClient,
+          cardRenderer: boot2Mocks.cardRenderer,
+          createWebSocket: (url) => {
+            const ws = new FakeWebSocket(url);
+            createdSockets2.push(ws);
+            return ws;
+          },
+          nowMs: () => Date.now(),
+        },
+      );
+      activeApps.push(app2);
+
+      await app2.start();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // MUST skip seed resolution completely on subsequent boot (ZERO fetchPlayersByNames calls!)
+      expect(boot2Mocks.pubgClient.fetchPlayersByNames).not.toHaveBeenCalled();
+
+      // Poller only polls Alice (Bob stays deactivated; Charlie was not imported)
+      expect(boot2Mocks.pubgClient.fetchPlayersByIds).toHaveBeenCalledTimes(1);
+      expect(boot2Mocks.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.alice']);
+
+      // WebSocket still started on subsequent boot
+      expect(boot2Mocks.kookClient.getGatewayUrl).toHaveBeenCalledTimes(1);
+      expect(createdSockets2).toHaveLength(1);
+
+      await app2.stop();
+    });
+  });
+
+  describe('Graceful shutdown (stop())', () => {
+    it('cleanly stops WebSocket, stops poller, closes renderer, closes PubgClient, closes SQLite DB, and leaves zero hanging timers (idempotently)', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_NOW_MS);
+
+      const db = openDatabase(':memory:');
+      openDbs.push(db);
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      const sockets: FakeWebSocket[] = [];
+      const logger = createSilentLogger();
+
+      const app = await createApp(
+        makeConfig(':memory:', {
+          interactionMode: 'interactive',
+          adviceMode: 'llm', // also verifies llm warning + fallback works cleanly at bootstrap
+          pollIntervalSec: 30,
+          seedPlayers: [],
+        }),
+        {
+          db,
+          logger,
+          pubgClient,
+          kookClient,
+          cardRenderer,
+          createWebSocket: (url) => {
+            const ws = new FakeWebSocket(url);
+            sockets.push(ws);
+            return ws;
+          },
+          nowMs: () => Date.now(),
+        },
+      );
+      activeApps.push(app);
+
+      await app.start();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Complete HELLO so heartbeat timers are also armed in KookWsClient
+      const ws = sockets[0]!;
+      ws.emitOpen();
+      ws.emitFrame({ s: 1, d: { code: 0, session_id: 'sess-shutdown' } });
+
+      // Both poller interval timer and WS ping timer are active
+      expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('ADVICE_MODE=llm'));
+
+      // Stop twice (concurrent + sequential) to confirm full idempotency
+      await Promise.all([app.stop(), app.stop()]);
+      await app.stop();
+
+      // WebSocket closed, renderer closed, PubgClient closed exactly once
+      expect(ws.closeCalls).toHaveLength(1);
+      expect(cardRenderer.close).toHaveBeenCalledTimes(1);
+      expect(pubgClient.close).toHaveBeenCalledTimes(1);
+
+      // SQLite DB is closed (attempting to query throws)
+      expect(() => db.prepare('SELECT 1').get()).toThrow();
+
+      // Zero hanging timers remain
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Advancing timers triggers zero additional polls or gateway calls
+      const prevPollCalls = pubgClient.fetchPlayersByIds.mock.calls.length;
+      const prevGatewayCalls = kookClient.getGatewayUrl.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(pubgClient.fetchPlayersByIds).toHaveBeenCalledTimes(prevPollCalls);
+      expect(kookClient.getGatewayUrl).toHaveBeenCalledTimes(prevGatewayCalls);
+    });
+
+    it('stops cleanly in Mode A even when overridden PubgClient does not expose close()', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_NOW_MS);
+
+      const db = openDatabase(':memory:');
+      openDbs.push(db);
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      const { close: _omittedClose, ...pubgClientWithoutClose } = pubgClient;
+
+      const app = await createApp(
+        makeConfig(':memory:', {
+          interactionMode: 'push_only',
+          pollIntervalSec: 45,
+        }),
+        {
+          db,
+          logger: createSilentLogger(),
+          pubgClient: pubgClientWithoutClose,
+          kookClient,
+          cardRenderer,
+        },
+      );
+      activeApps.push(app);
+
+      await app.start();
+      expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
+
+      await app.stop();
+      expect(cardRenderer.close).toHaveBeenCalledTimes(1);
+      expect(() => db.prepare('SELECT 1').get()).toThrow();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('handles stop() safely while start() is awaiting seed resolution without leaking timers or throwing DB errors', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_NOW_MS);
+
+      const db = openDatabase(':memory:');
+      openDbs.push(db);
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+
+      let resolveLookup!: (value: PubgPlayerSummary[]) => void;
+      pubgClient.fetchPlayersByNames.mockImplementationOnce(
+        () =>
+          new Promise<PubgPlayerSummary[]>((resolve) => {
+            resolveLookup = resolve;
+          }),
+      );
+
+      const createKookWsClient = vi.fn((_options: KookWsClientOptions) => ({
+        start: vi.fn(async () => {}),
+        stop: vi.fn(async () => {}),
+      }));
+
+      const app = await createApp(
+        makeConfig(':memory:', {
+          interactionMode: 'interactive',
+          seedPlayers: [{ pubgName: 'SlowPlayer' }],
+        }),
+        {
+          db,
+          logger: createSilentLogger(),
+          pubgClient,
+          kookClient,
+          cardRenderer,
+          createKookWsClient,
+        },
+      );
+      activeApps.push(app);
+
+      const startPromise = app.start();
+      const stopPromise = app.stop();
+
+      resolveLookup([
+        {
+          accountId: 'account.slow',
+          name: 'SlowPlayer',
+          platform: 'steam',
+          matchIds: ['m-slow-1'],
+        },
+      ]);
+
+      await expect(startPromise).resolves.toBeUndefined();
+      await expect(stopPromise).resolves.toBeUndefined();
+
+      const wsMock = createKookWsClient.mock.results[0]?.value as
+        | { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }
+        | undefined;
+      expect(wsMock?.start).not.toHaveBeenCalled();
+      expect(wsMock?.stop).toHaveBeenCalledTimes(1);
+      expect(pubgClient.fetchPlayersByIds).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('stops MatchPoller and leaves zero dangling timers when wsClient.start() rejects during start()', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_NOW_MS);
+
+      const db = openDatabase(':memory:');
+      openDbs.push(db);
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      const wsStop = vi.fn(async () => {});
+      const wsStart = vi.fn(async () => {
+        throw new Error('WS gateway boot failure');
+      });
+
+      const pollerStopSpy = vi.spyOn(MatchPoller.prototype, 'stop');
+
+      try {
+        const app = await createApp(
+          makeConfig(':memory:', {
+            interactionMode: 'interactive',
+            pollIntervalSec: 30,
+            seedPlayers: [],
+          }),
+          {
+            db,
+            logger: createSilentLogger(),
+            pubgClient,
+            kookClient,
+            cardRenderer,
+            createKookWsClient: () => ({ start: wsStart, stop: wsStop }),
+            runPollerImmediatelyOnStart: false,
+            nowMs: () => Date.now(),
+          },
+        );
+        activeApps.push(app);
+
+        await expect(app.start()).rejects.toThrow('WS gateway boot failure');
+
+        // Poller and WS client must already be stopped before caller ever calls app.stop()
+        expect(pollerStopSpy).toHaveBeenCalledTimes(1);
+        expect(wsStop).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
+
+        // Advancing timers must not trigger any leaked poll intervals
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect(pubgClient.fetchPlayersByIds).not.toHaveBeenCalled();
+      } finally {
+        pollerStopSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('Seed edge cases & concrete wiring smoke tests', () => {
+    it('reuses cached accountId and baselines missed matches when reactivating a previously deactivated Mode A player', async () => {
+      const dbPath = createTempDbPath();
+      const setupDb = openDatabase(dbPath);
+      const setupRoster = new RosterStore(setupDb);
+      setupRoster.upsertPlayer({
+        accountId: 'account.bob',
+        pubgName: 'Bob',
+        platform: 'steam',
+        displayName: '老王',
+      });
+      setupRoster.deactivateByPubgName('Bob', 'steam');
+      setupDb.close();
+
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      pubgClient.fetchPlayersByIds.mockResolvedValueOnce([
+        {
+          accountId: 'account.bob',
+          name: 'Bob',
+          platform: 'steam',
+          matchIds: ['match-missed-while-inactive'],
+        },
+      ]);
+
+      const app = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'push_only',
+          seedPlayers: [{ pubgName: 'bob', displayName: '回归老王' }],
+        }),
+        {
+          logger: createSilentLogger(),
+          pubgClient,
+          kookClient,
+          cardRenderer,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(app);
+
+      await app.start();
+      await app.stop();
+
+      expect(pubgClient.fetchPlayersByNames).not.toHaveBeenCalled();
+      expect(pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.bob']);
+
+      const verifyDb = openDatabase(dbPath);
+      openDbs.push(verifyDb);
+      expect(new RosterStore(verifyDb).findByAccountId('account.bob')).toMatchObject({
+        isActive: true,
+        displayName: '回归老王',
+      });
+      expect(new MatchStore(verifyDb).isMatchFullyDone('match-missed-while-inactive')).toBe(true);
+    });
+
+    it('groups uncached seed lookups by platform and retries Mode B initial seed after a transient API failure', async () => {
+      const dbPath = createTempDbPath();
+
+      // First boot hits transient error -> initial_seed_completed stays false
+      const boot1 = makeMockClients();
+      boot1.pubgClient.fetchPlayersByNames
+        .mockResolvedValueOnce([
+          {
+            accountId: 'account.alice',
+            name: 'Alice',
+            platform: 'steam',
+            matchIds: ['m-steam-1'],
+          },
+        ])
+        .mockRejectedValueOnce(new Error('HTTP 503 Service Unavailable'));
+
+      const wsStub1 = { start: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
+      const app1 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'interactive',
+          seedPlayers: [
+            { pubgName: 'Alice', platform: 'steam' },
+            { pubgName: 'KakaoFriend', platform: 'kakao' },
+          ],
+        }),
+        {
+          logger: createSilentLogger(),
+          pubgClient: boot1.pubgClient,
+          kookClient: boot1.kookClient,
+          cardRenderer: boot1.cardRenderer,
+          createKookWsClient: () => wsStub1,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(app1);
+
+      await app1.start();
+      await app1.stop();
+      activeApps.pop();
+
+      expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Alice']);
+      expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend']);
+
+      const midDb = openDatabase(dbPath);
+      const midRoster = new RosterStore(midDb);
+      expect(midRoster.isInitialSeedCompleted()).toBe(false);
+      expect(midRoster.listActive().map((p) => p.pubgName)).toEqual(['Alice']);
+      midDb.close();
+
+      // Second boot reuses cached Alice and resolves only KakaoFriend, then marks initial_seed_completed='1'
+      const boot2 = makeMockClients();
+      boot2.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        {
+          accountId: 'account.kakao',
+          name: 'KakaoFriend',
+          platform: 'kakao',
+          matchIds: ['m-kakao-1'],
+        },
+      ]);
+
+      const wsStub2 = { start: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
+      const app2 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'interactive',
+          seedPlayers: [
+            { pubgName: 'Alice', platform: 'steam' },
+            { pubgName: 'KakaoFriend', platform: 'kakao' },
+          ],
+        }),
+        {
+          logger: createSilentLogger(),
+          pubgClient: boot2.pubgClient,
+          kookClient: boot2.kookClient,
+          cardRenderer: boot2.cardRenderer,
+          createKookWsClient: () => wsStub2,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(app2);
+
+      await app2.start();
+      await app2.stop();
+
+      expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
+      expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend']);
+
+      const finalDb = openDatabase(dbPath);
+      openDbs.push(finalDb);
+      const finalRoster = new RosterStore(finalDb);
+      const finalMatches = new MatchStore(finalDb);
+      expect(finalRoster.isInitialSeedCompleted()).toBe(true);
+      expect(finalRoster.listActive().map((p) => p.pubgName)).toEqual(['Alice', 'KakaoFriend']);
+      expect(finalMatches.isMatchFullyDone('m-steam-1')).toBe(true);
+      expect(finalMatches.isMatchFullyDone('m-kakao-1')).toBe(true);
+    });
+
+    it('constructs and tears down all default concrete dependencies cleanly in Mode A and Mode B (including PubgClient proxy)', async () => {
+      const modeAApp = await createApp(
+        makeConfig(':memory:', {
+          interactionMode: 'push_only',
+          pubgHttpProxy: 'http://127.0.0.1:7890',
+          logLevel: 'silent',
+        }),
+      );
+      await expect(modeAApp.stop()).resolves.toBeUndefined();
+
+      const modeBApp = await createApp(
+        makeConfig(':memory:', {
+          interactionMode: 'interactive',
+          adviceMode: 'off',
+          pubgHttpProxy: 'http://127.0.0.1:7890',
+          logLevel: 'silent',
+        }),
+      );
+      await expect(modeBApp.stop()).resolves.toBeUndefined();
+    });
+  });
+});

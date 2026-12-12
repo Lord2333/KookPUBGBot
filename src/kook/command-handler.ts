@@ -1,0 +1,825 @@
+import type { AppConfig } from '../config/env.js';
+import type { MatchProcessor } from '../pipeline/match-processor.js';
+import type { MatchPoller } from '../pipeline/poller.js';
+import { PubgApiError, PubgNotFoundError, type PubgClient } from '../pubg/client.js';
+import type { PubgPlatform, PubgPlayerSummary } from '../pubg/types.js';
+import type { MatchStore } from '../storage/match-store.js';
+import type { RosterStore, TrackedPlayer } from '../storage/roster-store.js';
+import { KookApiError, type KookRestClient } from './rest-client.js';
+import type { KookEventPayload, LoggerLike } from './ws-client.js';
+
+export type KookCommandHandlerConfig = Pick<
+  AppConfig,
+  'kookChannelId' | 'pubgPlatform' | 'adminKookIds' | 'interactionMode' | 'adviceMode'
+> & {
+  timezone?: string;
+};
+
+export interface KookCommandHandlerOptions {
+  rosterStore: Pick<
+    RosterStore,
+    | 'listActive'
+    | 'findByPubgName'
+    | 'findByAccountId'
+    | 'findByKookUserId'
+    | 'upsertPlayer'
+    | 'bindKookUser'
+    | 'unbindKookUser'
+    | 'deactivateByPubgName'
+    | 'updatePubgName'
+  >;
+  matchStore: Pick<MatchStore, 'isAutoPushPaused' | 'setAutoPushPaused' | 'getStats'>;
+  pubgClient: Pick<PubgClient, 'fetchPlayersByNames' | 'fetchPlayersByIds'>;
+  kookClient: Pick<KookRestClient, 'sendChannelMessage'>;
+  matchProcessor: Pick<MatchProcessor, 'processMatch'>;
+  poller: Pick<MatchPoller, 'bootstrapPlayerMatches'>;
+  config: KookCommandHandlerConfig;
+  logger?: LoggerLike;
+}
+
+interface ParsedCommand {
+  subcommand: string;
+  argsRaw: string;
+}
+
+const DEFAULT_TIMEZONE = 'Asia/Shanghai';
+
+const NOOP_LOGGER: LoggerLike = {
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  debug: () => {},
+};
+
+function parseCommand(content: string): ParsedCommand | null {
+  const trimmed = content.trim();
+  const prefixMatch = /^!pubg(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (!prefixMatch) {
+    return null;
+  }
+
+  const rest = (prefixMatch[1] ?? '').trim();
+  if (rest.length === 0) {
+    return { subcommand: 'help', argsRaw: '' };
+  }
+
+  const subMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+  if (!subMatch) {
+    return { subcommand: 'help', argsRaw: '' };
+  }
+
+  return {
+    subcommand: subMatch[1]!.toLowerCase(),
+    argsRaw: (subMatch[2] ?? '').trim(),
+  };
+}
+
+function parseNameAndAlias(argsRaw: string): { pubgName: string; alias?: string } | null {
+  const trimmed = argsRaw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+
+  const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+
+  const pubgName = match[1]!;
+  const rawAlias = (match[2] ?? '').replace(/\s+/g, ' ').trim();
+  return rawAlias.length > 0 ? { pubgName, alias: rawAlias } : { pubgName };
+}
+
+function parseFirstToken(argsRaw: string): string | null {
+  const trimmed = argsRaw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const match = /^(\S+)/.exec(trimmed);
+  return match ? match[1]! : null;
+}
+
+function findSummaryByName(
+  summaries: PubgPlayerSummary[],
+  targetName: string,
+): PubgPlayerSummary | null {
+  const lower = targetName.toLowerCase();
+  return summaries.find((s) => s.name.toLowerCase() === lower) ?? summaries[0] ?? null;
+}
+
+function findSummaryByAccountId(
+  summaries: PubgPlayerSummary[],
+  accountId: string,
+): PubgPlayerSummary | null {
+  return summaries.find((s) => s.accountId === accountId) ?? null;
+}
+
+function escapeKMarkdown(text: string): string {
+  return text.replace(/[\\*~`[\]()>]/g, '\\$&');
+}
+
+function formatAliasSuffix(displayName: string | null | undefined): string {
+  const trimmed = displayName?.trim();
+  return trimmed ? `（备注：${escapeKMarkdown(trimmed)}）` : '';
+}
+
+function formatTimestamp(iso: string, timezone: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+
+  try {
+    const formatter = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: timezone,
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    const parts = formatter.formatToParts(date);
+    const year = parts.find((p) => p.type === 'year')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    const day = parts.find((p) => p.type === 'day')?.value;
+    const rawHour = parts.find((p) => p.type === 'hour')?.value;
+    const minute = parts.find((p) => p.type === 'minute')?.value;
+    const second = parts.find((p) => p.type === 'second')?.value;
+
+    if (year && month && day && rawHour && minute && second) {
+      const hour = rawHour === '24' ? '00' : rawHour;
+      return `${year}-${month}-${day} ${hour}:${minute}:${second}`;
+    }
+    return formatter.format(date);
+  } catch {
+    return iso;
+  }
+}
+
+function formatUserFacingError(err: unknown): string {
+  if (err instanceof PubgApiError) {
+    return `指令执行失败：PUBG API 请求异常（HTTP ${err.status}），请稍后重试。`;
+  }
+  if (err instanceof PubgNotFoundError) {
+    return '指令执行失败：未找到对应的 PUBG 数据。';
+  }
+  if (err instanceof KookApiError) {
+    return '指令执行失败：KOOK 接口请求异常，请稍后重试。';
+  }
+  return '指令执行失败：内部处理出现异常，请稍后重试。';
+}
+
+export class KookCommandHandler {
+  private readonly rosterStore: KookCommandHandlerOptions['rosterStore'];
+  private readonly matchStore: KookCommandHandlerOptions['matchStore'];
+  private readonly pubgClient: KookCommandHandlerOptions['pubgClient'];
+  private readonly kookClient: KookCommandHandlerOptions['kookClient'];
+  private readonly matchProcessor: KookCommandHandlerOptions['matchProcessor'];
+  private readonly poller: KookCommandHandlerOptions['poller'];
+  private readonly config: KookCommandHandlerConfig;
+  private readonly logger: LoggerLike;
+
+  constructor(options: KookCommandHandlerOptions) {
+    this.rosterStore = options.rosterStore;
+    this.matchStore = options.matchStore;
+    this.pubgClient = options.pubgClient;
+    this.kookClient = options.kookClient;
+    this.matchProcessor = options.matchProcessor;
+    this.poller = options.poller;
+    this.config = options.config;
+    this.logger = options.logger ?? NOOP_LOGGER;
+  }
+
+  async handleEvent(event: KookEventPayload): Promise<void> {
+    if (!this.shouldHandleEvent(event)) {
+      return;
+    }
+
+    const parsed = parseCommand(event.content);
+    if (!parsed) {
+      return;
+    }
+
+    const authorId = event.author_id.trim();
+
+    try {
+      await this.dispatchCommand(event, authorId, parsed);
+    } catch (err) {
+      this.logger.error(
+        {
+          err,
+          subcommand: parsed.subcommand,
+          authorId,
+          msgId: event.msg_id,
+        },
+        'Failed to handle KOOK !pubg command',
+      );
+      await this.replySafely(event, formatUserFacingError(err), 'error_reply');
+    }
+  }
+
+  private shouldHandleEvent(event: KookEventPayload): boolean {
+    if (event.channel_type !== 'GROUP') {
+      return false;
+    }
+    if (event.extra?.author?.bot === true) {
+      return false;
+    }
+    if (event.type !== 1 && event.type !== 9) {
+      return false;
+    }
+    if (event.target_id !== this.config.kookChannelId) {
+      return false;
+    }
+    if (typeof event.author_id !== 'string' || event.author_id.trim().length === 0) {
+      return false;
+    }
+    if (typeof event.content !== 'string') {
+      return false;
+    }
+    return true;
+  }
+
+  private isAdminAllowed(authorId: string): boolean {
+    if (this.config.adminKookIds.length === 0) {
+      return true;
+    }
+    return this.config.adminKookIds.includes(authorId);
+  }
+
+  private async dispatchCommand(
+    event: KookEventPayload,
+    authorId: string,
+    parsed: ParsedCommand,
+  ): Promise<void> {
+    switch (parsed.subcommand) {
+      case 'add':
+        await this.handleAdd(event, parsed.argsRaw);
+        return;
+      case 'bind':
+        await this.handleBind(event, authorId, parsed.argsRaw);
+        return;
+      case 'unbind':
+        await this.handleUnbind(event, authorId);
+        return;
+      case 'remove':
+        await this.handleRemove(event, authorId, parsed.argsRaw);
+        return;
+      case 'list':
+        await this.handleList(event);
+        return;
+      case 'last':
+        await this.handleLast(event, authorId, parsed.argsRaw);
+        return;
+      case 'pause':
+        await this.handlePause(event, authorId);
+        return;
+      case 'resume':
+        await this.handleResume(event, authorId);
+        return;
+      case 'status':
+        await this.handleStatus(event);
+        return;
+      case 'help':
+        await this.handleHelp(event);
+        return;
+      default:
+        await this.replySafely(
+          event,
+          `未知指令「${escapeKMarkdown(parsed.subcommand)}」，请使用 \`!pubg help\` 查看可用指令。`,
+          'unknown_command',
+        );
+    }
+  }
+
+  private async handleAdd(event: KookEventPayload, argsRaw: string): Promise<void> {
+    const parsedArgs = parseNameAndAlias(argsRaw);
+    if (!parsedArgs) {
+      await this.replySafely(event, '用法：`!pubg add <PUBG_ID> [备注名]`', 'add_usage');
+      return;
+    }
+
+    const platform = this.config.pubgPlatform;
+    const summary = await this.fetchPlayerSummaryByName(platform, parsedArgs.pubgName);
+    if (!summary) {
+      await this.replySafely(
+        event,
+        `未在 ${platform} 平台找到玩家「${escapeKMarkdown(parsedArgs.pubgName)}」，请检查 PUBG ID 拼写（区分大小写）后重试。`,
+        'add_not_found',
+      );
+      return;
+    }
+
+    const { player, isNew } = this.rosterStore.upsertPlayer({
+      accountId: summary.accountId,
+      pubgName: summary.name || parsedArgs.pubgName,
+      platform: summary.platform,
+      ...(parsedArgs.alias !== undefined ? { displayName: parsedArgs.alias } : {}),
+    });
+
+    const aliasText = formatAliasSuffix(player.displayName);
+    const safePlayerName = escapeKMarkdown(player.pubgName);
+    if (isNew) {
+      const baselined = this.poller.bootstrapPlayerMatches(summary.matchIds);
+      await this.replySafely(
+        event,
+        `已添加监控玩家：${safePlayerName}${aliasText}（平台：${player.platform}），已基线化 ${baselined} 场历史对局，后续新对局将自动播报。`,
+        'add_created',
+      );
+      return;
+    }
+
+    const aliasUpdatedNote = parsedArgs.alias !== undefined ? '，已更新备注名' : '';
+    await this.replySafely(
+      event,
+      `玩家 ${safePlayerName}${aliasText}（平台：${player.platform}）已在监控名单中${aliasUpdatedNote}。`,
+      'add_existing',
+    );
+  }
+
+  private async handleBind(
+    event: KookEventPayload,
+    authorId: string,
+    argsRaw: string,
+  ): Promise<void> {
+    const parsedArgs = parseNameAndAlias(argsRaw);
+    if (!parsedArgs) {
+      await this.replySafely(event, '用法：`!pubg bind <PUBG_ID> [备注名]`', 'bind_usage');
+      return;
+    }
+
+    const platform = this.config.pubgPlatform;
+    const prevBound = this.rosterStore.findByKookUserId(authorId);
+
+    const existing =
+      this.rosterStore.findByPubgName(parsedArgs.pubgName, platform, true) ??
+      this.rosterStore.findByPubgName(parsedArgs.pubgName, undefined, true);
+
+    if (existing) {
+      if (existing.kookUserId !== null && existing.kookUserId !== authorId) {
+        await this.replySafely(
+          event,
+          `绑定失败：玩家「${escapeKMarkdown(existing.pubgName)}」已被其他 KOOK 用户绑定，无法抢占（如需转移请先由原用户执行 \`!pubg unbind\`）。`,
+          'bind_claimed_by_other',
+        );
+        return;
+      }
+
+      if (existing.isActive) {
+        const bindResult = this.rosterStore.bindKookUser(existing.accountId, authorId);
+        if (!bindResult.ok) {
+          await this.replySafely(
+            event,
+            `绑定失败：玩家「${escapeKMarkdown(existing.pubgName)}」已被其他 KOOK 用户绑定，无法抢占。`,
+            'bind_claimed_by_other',
+          );
+          return;
+        }
+
+        let finalPlayer: TrackedPlayer = bindResult.player;
+        if (parsedArgs.alias !== undefined) {
+          finalPlayer = this.rosterStore.upsertPlayer({
+            accountId: finalPlayer.accountId,
+            pubgName: finalPlayer.pubgName,
+            platform: finalPlayer.platform,
+            displayName: parsedArgs.alias,
+          }).player;
+        }
+
+        await this.replyBindSuccess(event, finalPlayer, prevBound, {
+          aliasProvided: parsedArgs.alias !== undefined,
+          baselinedCount: null,
+        });
+        return;
+      }
+    }
+
+    const lookupPlatform = existing?.platform ?? platform;
+    const summary = existing
+      ? ((await this.fetchPlayerSummaryById(existing.platform, existing.accountId)) ??
+        (await this.fetchPlayerSummaryByName(existing.platform, parsedArgs.pubgName)))
+      : await this.fetchPlayerSummaryByName(platform, parsedArgs.pubgName);
+    if (!summary) {
+      await this.replySafely(
+        event,
+        `未在 ${lookupPlatform} 平台找到玩家「${escapeKMarkdown(parsedArgs.pubgName)}」，请检查 PUBG ID 拼写（区分大小写）后重试。`,
+        'bind_not_found',
+      );
+      return;
+    }
+
+    // Check by accountId before mutating to prevent hijacking a renamed/reassigned player's row
+    const existingById = this.rosterStore.findByAccountId(summary.accountId);
+    if (existingById && existingById.kookUserId !== null && existingById.kookUserId !== authorId) {
+      await this.replySafely(
+        event,
+        `绑定失败：玩家「${escapeKMarkdown(summary.name || parsedArgs.pubgName)}」已被其他 KOOK 用户绑定，无法抢占（如需转移请先由原用户执行 \`!pubg unbind\`）。`,
+        'bind_claimed_by_other',
+      );
+      return;
+    }
+
+    const { player, isNew } = this.rosterStore.upsertPlayer({
+      accountId: summary.accountId,
+      pubgName: summary.name || parsedArgs.pubgName,
+      platform: summary.platform,
+      ...(parsedArgs.alias !== undefined ? { displayName: parsedArgs.alias } : {}),
+    });
+
+    let baselinedCount: number | null = null;
+    if (isNew) {
+      baselinedCount = this.poller.bootstrapPlayerMatches(summary.matchIds);
+    }
+
+    const bindResult = this.rosterStore.bindKookUser(player.accountId, authorId);
+    if (!bindResult.ok) {
+      await this.replySafely(
+        event,
+        `绑定失败：玩家「${escapeKMarkdown(player.pubgName)}」已被其他 KOOK 用户绑定，无法抢占。`,
+        'bind_claimed_by_other',
+      );
+      return;
+    }
+
+    await this.replyBindSuccess(event, bindResult.player, prevBound, {
+      aliasProvided: parsedArgs.alias !== undefined,
+      baselinedCount,
+    });
+  }
+
+  private async replyBindSuccess(
+    event: KookEventPayload,
+    player: TrackedPlayer,
+    prevBound: TrackedPlayer | null,
+    details: { aliasProvided: boolean; baselinedCount: number | null },
+  ): Promise<void> {
+    const aliasText = formatAliasSuffix(player.displayName);
+    const safePlayerName = escapeKMarkdown(player.pubgName);
+    const baselineNote =
+      details.baselinedCount !== null ? `，已基线化 ${details.baselinedCount} 场历史对局` : '';
+
+    if (prevBound && prevBound.accountId !== player.accountId) {
+      await this.replySafely(
+        event,
+        `已将你的 KOOK 账号绑定从「${escapeKMarkdown(prevBound.pubgName)}」迁移至「${safePlayerName}」${aliasText}（平台：${player.platform}${baselineNote}）。`,
+        'bind_migrated',
+      );
+      return;
+    }
+
+    if (prevBound && prevBound.accountId === player.accountId) {
+      const aliasUpdated = details.aliasProvided ? '，已更新备注名' : '';
+      await this.replySafely(
+        event,
+        `你的 KOOK 账号已绑定至「${safePlayerName}」${aliasText}（平台：${player.platform}）${aliasUpdated}。`,
+        'bind_unchanged',
+      );
+      return;
+    }
+
+    await this.replySafely(
+      event,
+      `绑定成功：你的 KOOK 账号已绑定至 PUBG 玩家「${safePlayerName}」${aliasText}（平台：${player.platform}${baselineNote}）。`,
+      'bind_created',
+    );
+  }
+
+  private async handleUnbind(event: KookEventPayload, authorId: string): Promise<void> {
+    const bound = this.rosterStore.findByKookUserId(authorId);
+    const unbound = this.rosterStore.unbindKookUser(authorId);
+
+    if (!unbound) {
+      await this.replySafely(event, '你当前尚未绑定任何 PUBG 账号。', 'unbind_none');
+      return;
+    }
+
+    if (bound) {
+      await this.replySafely(
+        event,
+        `已解除你与 PUBG 玩家「${escapeKMarkdown(bound.pubgName)}」的绑定（该玩家仍保留在监控名单中）。`,
+        'unbind_ok',
+      );
+      return;
+    }
+
+    await this.replySafely(event, '已解除你的 KOOK 账号绑定。', 'unbind_ok');
+  }
+
+  private async handleRemove(
+    event: KookEventPayload,
+    authorId: string,
+    argsRaw: string,
+  ): Promise<void> {
+    if (!this.isAdminAllowed(authorId)) {
+      await this.replySafely(event, '权限不足：`!pubg remove` 仅限管理员使用。', 'remove_denied');
+      return;
+    }
+
+    const pubgName = parseFirstToken(argsRaw);
+    if (!pubgName) {
+      await this.replySafely(event, '用法：`!pubg remove <PUBG_ID>`', 'remove_usage');
+      return;
+    }
+
+    const existing =
+      this.rosterStore.findByPubgName(pubgName, this.config.pubgPlatform) ??
+      this.rosterStore.findByPubgName(pubgName);
+    const removed = existing
+      ? this.rosterStore.deactivateByPubgName(existing.pubgName, existing.platform)
+      : this.rosterStore.deactivateByPubgName(pubgName, this.config.pubgPlatform);
+
+    if (!removed) {
+      await this.replySafely(
+        event,
+        `监控名单中未找到活跃玩家「${escapeKMarkdown(pubgName)}」。`,
+        'remove_not_found',
+      );
+      return;
+    }
+
+    const removedName = existing?.pubgName ?? pubgName;
+    await this.replySafely(
+      event,
+      `已将玩家「${escapeKMarkdown(removedName)}」移出监控名单。`,
+      'remove_ok',
+    );
+  }
+
+  private async handleList(event: KookEventPayload): Promise<void> {
+    const players = this.rosterStore.listActive();
+    const paused = this.matchStore.isAutoPushPaused();
+    const pushState = paused ? '已暂停' : '运行中';
+
+    if (players.length === 0) {
+      await this.replySafely(
+        event,
+        [
+          '当前暂无监控中的 PUBG 玩家。',
+          `自动推送状态：${pushState}`,
+          '可使用 `!pubg add <PUBG_ID> [备注名]` 或 `!pubg bind <PUBG_ID> [备注名]` 添加玩家。',
+        ].join('\n'),
+        'list_empty',
+      );
+      return;
+    }
+
+    const lines = [
+      `当前监控玩家（共 ${players.length} 人）｜自动推送：${pushState}`,
+      ...players.map((player, index) => {
+        const aliasText = formatAliasSuffix(player.displayName);
+        const bindLabel = player.kookUserId ? '已绑定' : '未绑定';
+        return `${index + 1}. ${escapeKMarkdown(player.pubgName)}${aliasText} [${player.platform}] · ${bindLabel}`;
+      }),
+    ];
+
+    await this.replySafely(event, lines.join('\n'), 'list_ok');
+  }
+
+  private async handleLast(
+    event: KookEventPayload,
+    authorId: string,
+    argsRaw: string,
+  ): Promise<void> {
+    const pubgNameArg = parseFirstToken(argsRaw);
+    let targetAccountId: string;
+    let targetName: string;
+    let targetPlatform: PubgPlatform;
+    let matchIds: string[];
+
+    if (!pubgNameArg) {
+      const bound = this.rosterStore.findByKookUserId(authorId);
+      if (!bound) {
+        await this.replySafely(
+          event,
+          '你尚未绑定 PUBG 账号，请使用 `!pubg last <PUBG_ID>` 指定玩家，或先执行 `!pubg bind <PUBG_ID>` 绑定自己的账号。',
+          'last_unbound',
+        );
+        return;
+      }
+
+      const summary = await this.fetchPlayerSummaryById(bound.platform, bound.accountId);
+      if (!summary) {
+        await this.replySafely(
+          event,
+          `未能在 ${bound.platform} 平台查询到玩家「${escapeKMarkdown(bound.pubgName)}」的数据，请稍后重试。`,
+          'last_bound_not_found',
+        );
+        return;
+      }
+
+      if (summary.name && summary.name !== bound.pubgName) {
+        this.rosterStore.updatePubgName(bound.accountId, summary.name);
+      }
+
+      targetAccountId = summary.accountId;
+      targetName = summary.name || bound.pubgName;
+      targetPlatform = bound.platform;
+      matchIds = summary.matchIds;
+    } else {
+      const tracked =
+        this.rosterStore.findByPubgName(pubgNameArg, this.config.pubgPlatform) ??
+        this.rosterStore.findByPubgName(pubgNameArg);
+
+      let summary: PubgPlayerSummary | null;
+      if (tracked) {
+        targetPlatform = tracked.platform;
+        summary = await this.fetchPlayerSummaryById(tracked.platform, tracked.accountId);
+        if (!summary) {
+          summary = await this.fetchPlayerSummaryByName(tracked.platform, pubgNameArg);
+        }
+        if (
+          summary &&
+          summary.accountId === tracked.accountId &&
+          summary.name &&
+          summary.name !== tracked.pubgName
+        ) {
+          this.rosterStore.updatePubgName(tracked.accountId, summary.name);
+        }
+      } else {
+        targetPlatform = this.config.pubgPlatform;
+        summary = await this.fetchPlayerSummaryByName(targetPlatform, pubgNameArg);
+      }
+
+      if (!summary) {
+        await this.replySafely(
+          event,
+          `未在 ${targetPlatform} 平台找到玩家「${escapeKMarkdown(pubgNameArg)}」，请检查 PUBG ID 拼写（区分大小写）后重试。`,
+          'last_not_found',
+        );
+        return;
+      }
+
+      targetAccountId = summary.accountId;
+      targetName = summary.name || pubgNameArg;
+      matchIds = summary.matchIds;
+    }
+
+    const safeTargetName = escapeKMarkdown(targetName);
+    const latestMatchId = matchIds.map((id) => id.trim()).find((id) => id.length > 0);
+    if (!latestMatchId) {
+      await this.replySafely(
+        event,
+        `玩家「${safeTargetName}」近期暂无可查询的对局记录（PUBG API 仅保留近 14 天对局）。`,
+        'last_no_matches',
+      );
+      return;
+    }
+
+    const result = await this.matchProcessor.processMatch(latestMatchId, targetPlatform, {
+      force: true,
+      focusAccountId: targetAccountId,
+    });
+
+    if (result.pushedRosters > 0) {
+      return;
+    }
+
+    if (result.skippedReason === 'no_matching_roster') {
+      await this.replySafely(
+        event,
+        `未在最近一局（${escapeKMarkdown(latestMatchId)}）中找到玩家「${safeTargetName}」的小队数据。`,
+        'last_no_roster',
+      );
+      return;
+    }
+
+    if (result.failedRosters > 0) {
+      await this.replySafely(
+        event,
+        `生成或发送玩家「${safeTargetName}」最近一局战绩图失败，请稍后重试。`,
+        'last_failed',
+      );
+      return;
+    }
+
+    await this.replySafely(
+      event,
+      `未能推送玩家「${safeTargetName}」的最近一局战绩（原因：${result.skippedReason ?? '未知'}）。`,
+      'last_skipped',
+    );
+  }
+
+  private async handlePause(event: KookEventPayload, authorId: string): Promise<void> {
+    if (!this.isAdminAllowed(authorId)) {
+      await this.replySafely(event, '权限不足：`!pubg pause` 仅限管理员使用。', 'pause_denied');
+      return;
+    }
+
+    const alreadyPaused = this.matchStore.isAutoPushPaused();
+    this.matchStore.setAutoPushPaused(true);
+
+    const text = alreadyPaused
+      ? '自动推送已处于暂停状态（使用 `!pubg resume` 可恢复）。'
+      : '已暂停自动战绩推送（使用 `!pubg resume` 可恢复，手动 `!pubg last` 仍可正常使用）。';
+    await this.replySafely(event, text, 'pause_ok');
+  }
+
+  private async handleResume(event: KookEventPayload, authorId: string): Promise<void> {
+    if (!this.isAdminAllowed(authorId)) {
+      await this.replySafely(event, '权限不足：`!pubg resume` 仅限管理员使用。', 'resume_denied');
+      return;
+    }
+
+    const wasPaused = this.matchStore.isAutoPushPaused();
+    this.matchStore.setAutoPushPaused(false);
+
+    const text = wasPaused ? '已恢复自动战绩推送。' : '自动推送已在运行中，无需重复恢复。';
+    await this.replySafely(event, text, 'resume_ok');
+  }
+
+  private async handleStatus(event: KookEventPayload): Promise<void> {
+    const stats = this.matchStore.getStats();
+    const activeCount = this.rosterStore.listActive().length;
+    const paused = this.matchStore.isAutoPushPaused();
+    const timezone = this.config.timezone ?? DEFAULT_TIMEZONE;
+    const lastPollText = stats.lastPollAt ? formatTimestamp(stats.lastPollAt, timezone) : '尚未轮询';
+
+    const lines = [
+      'PUBG 战绩机器人运行状态',
+      `- 交互模式：${this.config.interactionMode}`,
+      `- 自动推送：${paused ? '已暂停' : '运行中'}`,
+      `- 监控玩家：${activeCount} 人`,
+      `- 已推送战报：${stats.pushedCount} 场`,
+      `- 复盘建议模式：${this.config.adviceMode}`,
+      `- 上次轮询：${lastPollText}`,
+    ];
+
+    await this.replySafely(event, lines.join('\n'), 'status_ok');
+  }
+
+  private async handleHelp(event: KookEventPayload): Promise<void> {
+    const lines = [
+      'PUBG 战绩机器人指令说明：',
+      '- `!pubg add <PUBG_ID> [备注名]`：添加玩家到监控名单（不绑定发送者）',
+      '- `!pubg bind <PUBG_ID> [备注名]`：绑定你的 KOOK 账号到该 PUBG 玩家（1:1）',
+      '- `!pubg unbind`：解除你的 KOOK 账号绑定（保留监控）',
+      '- `!pubg remove <PUBG_ID>`：将玩家移出监控名单',
+      '- `!pubg list`：查看当前监控名单与推送状态',
+      '- `!pubg last [PUBG_ID]`：手动查询并推送最新一局战绩图（不填 ID 使用已绑定账号）',
+      '- `!pubg pause`：暂停定时自动推送',
+      '- `!pubg resume`：恢复定时自动推送',
+      '- `!pubg status`：查看机器人运行状态',
+      '- `!pubg help`：显示本帮助信息',
+    ];
+    if (this.config.adminKookIds.length > 0) {
+      lines.push('注：`remove` / `pause` / `resume` 仅限管理员执行。');
+    }
+
+    await this.replySafely(event, lines.join('\n'), 'help_ok');
+  }
+
+  private async fetchPlayerSummaryByName(
+    platform: PubgPlatform,
+    pubgName: string,
+  ): Promise<PubgPlayerSummary | null> {
+    try {
+      const summaries = await this.pubgClient.fetchPlayersByNames(platform, [pubgName]);
+      return findSummaryByName(summaries, pubgName);
+    } catch (err) {
+      if (err instanceof PubgNotFoundError) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  private async fetchPlayerSummaryById(
+    platform: PubgPlatform,
+    accountId: string,
+  ): Promise<PubgPlayerSummary | null> {
+    try {
+      const summaries = await this.pubgClient.fetchPlayersByIds(platform, [accountId]);
+      return findSummaryByAccountId(summaries, accountId);
+    } catch (err) {
+      if (err instanceof PubgNotFoundError) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  private async replySafely(
+    event: KookEventPayload,
+    content: string,
+    context: string,
+  ): Promise<boolean> {
+    const quoteMsgId = event.msg_id && event.msg_id.trim().length > 0 ? event.msg_id : undefined;
+    try {
+      await this.kookClient.sendChannelMessage(this.config.kookChannelId, content, quoteMsgId);
+      return true;
+    } catch (err) {
+      this.logger.error(
+        {
+          err,
+          msgId: event.msg_id,
+          authorId: event.author_id,
+          context,
+        },
+        'Failed to send KOOK command reply',
+      );
+      return false;
+    }
+  }
+}

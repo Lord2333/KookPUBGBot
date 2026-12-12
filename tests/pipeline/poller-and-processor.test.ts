@@ -1,0 +1,1342 @@
+import { gzipSync } from 'node:zlib';
+import type { DatabaseSync } from 'node:sqlite';
+import pino from 'pino';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RuleBasedAdviceProvider } from '../../src/advice/rule-provider.js';
+import type { AppConfig } from '../../src/config/env.js';
+import type { KookRestClient } from '../../src/kook/rest-client.js';
+import type { PubgClient } from '../../src/pubg/client.js';
+import type {
+  PubgMatchDetail,
+  PubgParticipant,
+  PubgPlatform,
+  PubgPlayerSummary,
+  PubgRoster,
+} from '../../src/pubg/types.js';
+import type { MatchReportViewModel } from '../../src/render/card-html.js';
+import type { PlaywrightCardRenderer } from '../../src/render/card-renderer.js';
+import { openDatabase } from '../../src/storage/db.js';
+import { MatchStore } from '../../src/storage/match-store.js';
+import { RosterStore } from '../../src/storage/roster-store.js';
+import { shouldProcessMatch } from '../../src/pipeline/match-filter.js';
+import {
+  MatchProcessor,
+  type MatchProcessorConfig,
+  type MatchProcessorOptions,
+  type PipelineLogger,
+} from '../../src/pipeline/match-processor.js';
+import { MatchPoller, type MatchPollerOptions } from '../../src/pipeline/poller.js';
+
+const BASE_NOW_MS = Date.parse('2026-12-12T12:00:00.000Z');
+
+function createSilentLogger(): PipelineLogger {
+  return {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+  };
+}
+
+function makeParticipant(overrides: Partial<PubgParticipant> = {}): PubgParticipant {
+  return {
+    accountId: 'account.alice',
+    name: 'Alice',
+    kills: 3,
+    assists: 1,
+    dbnos: 2,
+    damageDealt: 350,
+    revives: 1,
+    survivalTimeSec: 1200,
+    headshotKills: 1,
+    longestKill: 95,
+    winPlace: 1,
+    ...overrides,
+  };
+}
+
+function makeRoster(overrides: Partial<PubgRoster> = {}): PubgRoster {
+  return {
+    rosterId: 'roster-1',
+    rank: 1,
+    teamId: 1,
+    won: true,
+    participants: [makeParticipant()],
+    ...overrides,
+  };
+}
+
+function makeMatchDetail(overrides: Partial<PubgMatchDetail> = {}): PubgMatchDetail {
+  return {
+    matchId: 'match-001',
+    platform: 'steam',
+    mapName: 'Baltic_Main',
+    gameMode: 'squad-fpp',
+    matchType: 'official',
+    isCustomMatch: false,
+    // Started 40 min before BASE_NOW_MS, lasted 30 min => finished 10 min ago
+    createdAt: new Date(BASE_NOW_MS - 40 * 60_000).toISOString(),
+    durationSec: 30 * 60,
+    telemetryUrl: 'https://telemetry-cdn.pubg.com/match-001.json',
+    rosters: [makeRoster()],
+    ...overrides,
+  };
+}
+
+function makeGzipTelemetryStream(events: Array<Record<string, unknown>>): ReadableStream<Uint8Array> {
+  const compressed = gzipSync(Buffer.from(JSON.stringify(events), 'utf8'));
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(compressed));
+      controller.close();
+    },
+  });
+}
+
+function makeRawStream(text: string): ReadableStream<Uint8Array> {
+  const bytes = new TextEncoder().encode(text);
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
+
+function createDeferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('shouldProcessMatch', () => {
+  const defaultOpts = {
+    includeArcade: false,
+    includeCustom: false,
+    maxMatchAgeMinutes: 60,
+    nowMs: BASE_NOW_MS,
+  };
+
+  it('accepts standard battle royale modes with official, competitive, airoyale, and seasonal match types', () => {
+    const modes = ['squad', 'squad-fpp', 'duo', 'duo-fpp', 'solo', 'solo-fpp'];
+    const types = ['official', 'competitive', 'airoyale', 'seasonal'];
+
+    for (const gameMode of modes) {
+      for (const matchType of types) {
+        const match = makeMatchDetail({ gameMode, matchType, isCustomMatch: false });
+        expect(shouldProcessMatch(match, defaultOpts), `${gameMode}/${matchType}`).toEqual({
+          ok: true,
+        });
+      }
+    }
+  });
+
+  it('rejects tdm, ibr, training, and arcade as skipped_mode when includeArcade is false and accepts when true', () => {
+    const arcadeCases: Array<Partial<PubgMatchDetail>> = [
+      { gameMode: 'tdm', matchType: 'arcade' },
+      { gameMode: 'ibr', matchType: 'arcade' },
+      { gameMode: 'training', matchType: 'training' },
+      { gameMode: 'arcade', matchType: 'arcade' },
+      { gameMode: 'squad-fpp', matchType: 'arcade' },
+    ];
+
+    for (const patch of arcadeCases) {
+      const match = makeMatchDetail(patch);
+      expect(
+        shouldProcessMatch(match, { ...defaultOpts, includeArcade: false }),
+        `reject ${patch.gameMode}/${patch.matchType}`,
+      ).toEqual({ ok: false, reason: 'skipped_mode' });
+
+      expect(
+        shouldProcessMatch(match, { ...defaultOpts, includeArcade: true }),
+        `accept ${patch.gameMode}/${patch.matchType}`,
+      ).toEqual({ ok: true });
+    }
+  });
+
+  it('rejects custom matches as skipped_mode when includeCustom is false and accepts when true', () => {
+    const customFlagMatch = makeMatchDetail({
+      gameMode: 'squad-fpp',
+      matchType: 'official',
+      isCustomMatch: true,
+    });
+    const customNormalModeMatch = makeMatchDetail({
+      gameMode: 'normal-squad-fpp',
+      matchType: 'custom',
+      isCustomMatch: true,
+    });
+
+    expect(shouldProcessMatch(customFlagMatch, { ...defaultOpts, includeCustom: false })).toEqual({
+      ok: false,
+      reason: 'skipped_mode',
+    });
+    expect(shouldProcessMatch(customFlagMatch, { ...defaultOpts, includeCustom: true })).toEqual({
+      ok: true,
+    });
+
+    expect(
+      shouldProcessMatch(customNormalModeMatch, { ...defaultOpts, includeCustom: false }),
+    ).toEqual({
+      ok: false,
+      reason: 'skipped_mode',
+    });
+    expect(
+      shouldProcessMatch(customNormalModeMatch, { ...defaultOpts, includeCustom: true }),
+    ).toEqual({
+      ok: true,
+    });
+  });
+
+  it('uses createdAt + durationSec as match finish timestamp when evaluating maxMatchAgeMinutes', () => {
+    // Started 75 min ago, lasted 30 min => finished 45 min ago (within 60 min) => accepted
+    const recentlyFinished = makeMatchDetail({
+      createdAt: new Date(BASE_NOW_MS - 75 * 60_000).toISOString(),
+      durationSec: 30 * 60,
+    });
+    expect(shouldProcessMatch(recentlyFinished, defaultOpts)).toEqual({ ok: true });
+
+    // Started 95 min ago, lasted 30 min => finished 65 min ago (> 60 min) => skipped_old
+    const tooOld = makeMatchDetail({
+      createdAt: new Date(BASE_NOW_MS - 95 * 60_000).toISOString(),
+      durationSec: 30 * 60,
+    });
+    expect(shouldProcessMatch(tooOld, defaultOpts)).toEqual({
+      ok: false,
+      reason: 'skipped_old',
+    });
+  });
+});
+
+describe('MatchProcessor & MatchPoller', () => {
+  const openDbs: DatabaseSync[] = [];
+  const activePollers: MatchPoller[] = [];
+
+  function createStores(nowMs: () => number = () => BASE_NOW_MS): {
+    db: DatabaseSync;
+    rosterStore: RosterStore;
+    matchStore: MatchStore;
+  } {
+    const db = openDatabase(':memory:');
+    openDbs.push(db);
+    const rosterStore = new RosterStore(db, () => new Date(nowMs()).toISOString());
+    const matchStore = new MatchStore(db, nowMs);
+    return { db, rosterStore, matchStore };
+  }
+
+  function createHarness(overrides?: {
+    config?: Partial<MatchProcessorConfig>;
+    nowMs?: () => number;
+    pollIntervalSec?: number;
+    runImmediatelyOnStart?: boolean;
+  }) {
+    const nowMs = overrides?.nowMs ?? (() => BASE_NOW_MS);
+    const { db, rosterStore, matchStore } = createStores(nowMs);
+    const logger = createSilentLogger();
+
+    const fetchPlayersByIds = vi.fn<
+      (platform: PubgPlatform, accountIds: string[]) => Promise<PubgPlayerSummary[]>
+    >(async () => []);
+    const fetchMatch = vi.fn<(platform: PubgPlatform, matchId: string) => Promise<PubgMatchDetail>>();
+    const openTelemetryStream = vi.fn<(url: string) => Promise<ReadableStream<Uint8Array>>>(
+      async () => makeGzipTelemetryStream([]),
+    );
+    const render = vi.fn<(vm: MatchReportViewModel) => Promise<Buffer>>(async () =>
+      Buffer.from('fake-png-bytes'),
+    );
+    const uploadAsset = vi.fn<(png: Buffer, filename: string) => Promise<string>>(
+      async (_png, filename) => `https://img.kookapp.cn/assets/${filename}`,
+    );
+    const sendChannelImage = vi.fn<
+      (channelId: string, imageUrl: string) => Promise<{ msgId: string }>
+    >(async () => ({ msgId: 'msg-1' }));
+
+    const config: MatchProcessorConfig = {
+      kookChannelId: 'channel-999',
+      includeArcade: false,
+      includeCustom: false,
+      maxMatchAgeMinutes: 60,
+      timezone: 'Asia/Shanghai',
+      ...overrides?.config,
+    };
+
+    const processorOpts: MatchProcessorOptions = {
+      rosterStore,
+      matchStore,
+      pubgClient: { fetchMatch, openTelemetryStream },
+      adviceProvider: new RuleBasedAdviceProvider(),
+      cardRenderer: { render },
+      kookClient: { uploadAsset, sendChannelImage },
+      config,
+      logger,
+      nowMs,
+    };
+
+    const processor = new MatchProcessor(processorOpts);
+
+    const pollerOpts: MatchPollerOptions = {
+      rosterStore,
+      matchStore,
+      pubgClient: { fetchPlayersByIds },
+      matchProcessor: processor,
+      pollIntervalSec: overrides?.pollIntervalSec ?? 120,
+      logger,
+      nowMs,
+      runImmediatelyOnStart: overrides?.runImmediatelyOnStart ?? false,
+    };
+
+    const poller = new MatchPoller(pollerOpts);
+    activePollers.push(poller);
+
+    return {
+      db,
+      rosterStore,
+      matchStore,
+      logger,
+      processor,
+      poller,
+      mocks: {
+        fetchPlayersByIds,
+        fetchMatch,
+        openTelemetryStream,
+        render,
+        uploadAsset,
+        sendChannelImage,
+      },
+    };
+  }
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    while (activePollers.length > 0) {
+      const poller = activePollers.pop()!;
+      await poller.stop();
+    }
+    while (openDbs.length > 0) {
+      const db = openDbs.pop()!;
+      db.close();
+    }
+  });
+
+  it('deduplicates 3 tracked friends in the same squad roster into strictly 1 card with sorted members, MVP, telemetry highlights, and zh-CN time', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({
+      accountId: 'account.alice',
+      pubgName: 'Alice',
+      platform: 'steam',
+      displayName: '阿丽',
+    });
+    h.rosterStore.upsertPlayer({
+      accountId: 'account.bob',
+      pubgName: 'Bob',
+      platform: 'steam',
+      displayName: '老鲍',
+    });
+    h.rosterStore.upsertPlayer({
+      accountId: 'account.charlie',
+      pubgName: 'Charlie',
+      platform: 'steam',
+    });
+
+    // Finish time: 2026-12-12T11:50:00Z => Asia/Shanghai 12-12 19:50
+    const createdAt = '2026-12-12T11:20:00.000Z';
+    const durationSec = 1800;
+
+    const squadRoster = makeRoster({
+      rosterId: 'roster-squad-1',
+      rank: 1,
+      won: true,
+      participants: [
+        makeParticipant({
+          accountId: 'account.random',
+          name: 'RandomGuy',
+          kills: 1,
+          damageDealt: 180,
+          survivalTimeSec: 1200,
+        }),
+        makeParticipant({
+          accountId: 'account.charlie',
+          name: 'Charlie',
+          kills: 2,
+          damageDealt: 290,
+          revives: 2,
+          survivalTimeSec: 1800,
+        }),
+        makeParticipant({
+          accountId: 'account.alice',
+          name: 'Alice',
+          kills: 6,
+          damageDealt: 780,
+          revives: 0,
+          survivalTimeSec: 1800,
+        }),
+        makeParticipant({
+          accountId: 'account.bob',
+          name: 'Bob',
+          kills: 4,
+          damageDealt: 510,
+          revives: 1,
+          survivalTimeSec: 1750,
+        }),
+      ],
+    });
+
+    const match = makeMatchDetail({
+      matchId: 'match-squad-dedup',
+      mapName: 'Baltic_Main',
+      gameMode: 'squad-fpp',
+      matchType: 'official',
+      createdAt,
+      durationSec,
+      rosters: [
+        squadRoster,
+        makeRoster({ rosterId: 'roster-enemy-1', rank: 2, won: false, participants: [] }),
+      ],
+    });
+
+    const telemetryEvents: Array<Record<string, unknown>> = [
+      { _T: 'LogMatchStart', _D: createdAt },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-12T11:45:00.000Z',
+        killer: { accountId: 'account.alice', name: 'Alice' },
+        victim: { accountId: 'account.enemy1', name: 'Enemy1' },
+        killerDamageInfo: {
+          damageCauserName: 'WeapKar98k_C',
+          damageTypeCategory: 'Damage_Gun',
+          distance: 23_400, // 234m
+        },
+      },
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-12T11:46:00.000Z',
+        attacker: { accountId: 'account.bob', name: 'Bob' },
+        victim: { accountId: 'account.enemy2', name: 'Enemy2' },
+        damage: 95,
+        damageCauserName: 'ProjGrenade_C',
+        damageTypeCategory: 'Damage_Explosion_Grenade',
+      },
+    ];
+
+    h.mocks.fetchPlayersByIds.mockResolvedValue([
+      { accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: ['match-squad-dedup'] },
+      { accountId: 'account.bob', name: 'Bob', platform: 'steam', matchIds: ['match-squad-dedup'] },
+      { accountId: 'account.charlie', name: 'Charlie', platform: 'steam', matchIds: ['match-squad-dedup'] },
+    ]);
+    h.mocks.fetchMatch.mockResolvedValue(match);
+    h.mocks.openTelemetryStream.mockResolvedValue(makeGzipTelemetryStream(telemetryEvents));
+
+    const summary = await h.poller.pollOnce();
+    expect(summary).toEqual({
+      polledPlayers: 3,
+      candidateMatches: 1,
+      pushedReports: 1,
+    });
+
+    expect(h.mocks.fetchMatch).toHaveBeenCalledTimes(1);
+    expect(h.mocks.render).toHaveBeenCalledTimes(1);
+    expect(h.mocks.uploadAsset).toHaveBeenCalledTimes(1);
+    expect(h.mocks.sendChannelImage).toHaveBeenCalledTimes(1);
+    expect(h.mocks.sendChannelImage).toHaveBeenCalledWith(
+      'channel-999',
+      expect.stringContaining('https://img.kookapp.cn/assets/'),
+    );
+
+    const vm = h.mocks.render.mock.calls[0]![0];
+    expect(vm.matchId).toBe('match-squad-dedup');
+    expect(vm.rank).toBe(1);
+    expect(vm.totalTeams).toBe(2);
+    expect(vm.mapZh).toBe('艾伦格');
+    expect(vm.mapEn).toBe('Erangel');
+    expect(vm.modeLabel).toBe('四排 FPP');
+    expect(vm.durationSec).toBe(1800);
+    expect(vm.finishedAtText).toBe('12-12 19:50');
+    expect(vm.telemetryDegraded).toBe(false);
+
+    // Tracked friends first (damage desc), random teammate last
+    expect(vm.members.map((m) => m.accountId)).toEqual([
+      'account.alice',
+      'account.bob',
+      'account.charlie',
+      'account.random',
+    ]);
+    expect(vm.members[0]).toMatchObject({
+      pubgName: 'Alice',
+      displayName: '阿丽',
+      isTracked: true,
+      isMvp: true,
+    });
+    expect(vm.members[1]).toMatchObject({
+      pubgName: 'Bob',
+      displayName: '老鲍',
+      isTracked: true,
+      isMvp: false,
+    });
+    expect(vm.members[2]).toMatchObject({
+      pubgName: 'Charlie',
+      isTracked: true,
+      isMvp: false,
+    });
+    expect(vm.members[2]!.displayName).toBeUndefined();
+    expect(vm.members[3]).toMatchObject({
+      pubgName: 'RandomGuy',
+      isTracked: false,
+      isMvp: false,
+    });
+
+    // Highlights extracted from telemetry
+    expect(vm.highlights.map((hl) => hl.category)).toContain('longest_kill');
+    expect(vm.highlights.map((hl) => hl.category)).toContain('throwable');
+
+    // Advice generated only for tracked friends
+    expect(vm.advices.map((a) => a.accountId)).toEqual([
+      'account.alice',
+      'account.bob',
+      'account.charlie',
+    ]);
+
+    // Subsequent poll must not re-fetch or re-push
+    const secondSummary = await h.poller.pollOnce();
+    expect(secondSummary).toEqual({
+      polledPlayers: 3,
+      candidateMatches: 0,
+      pushedReports: 0,
+    });
+    expect(h.mocks.fetchMatch).toHaveBeenCalledTimes(1);
+    expect(h.mocks.sendChannelImage).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks highest-damage random teammate as MVP while keeping tracked friends pinned first, and sets no MVP when all damage is 0', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    // Match 1: random teammate has highest damage
+    const match1 = makeMatchDetail({
+      matchId: 'match-random-mvp',
+      telemetryUrl: null,
+      rosters: [
+        makeRoster({
+          rosterId: 'roster-r1',
+          participants: [
+            makeParticipant({ accountId: 'account.alice', name: 'Alice', damageDealt: 120 }),
+            makeParticipant({ accountId: 'account.rand1', name: 'CarryRand', damageDealt: 650 }),
+            makeParticipant({ accountId: 'account.rand2', name: 'OtherRand', damageDealt: 200 }),
+          ],
+        }),
+      ],
+    });
+    h.mocks.fetchMatch.mockResolvedValueOnce(match1);
+
+    await h.processor.processMatch('match-random-mvp', 'steam');
+    const vm1 = h.mocks.render.mock.calls[0]![0];
+    expect(vm1.members.map((m) => m.accountId)).toEqual([
+      'account.alice',
+      'account.rand1',
+      'account.rand2',
+    ]);
+    expect(vm1.members.map((m) => m.isMvp)).toEqual([false, true, false]);
+
+    // Match 2: all members have 0 damage => nobody gets MVP
+    const match2 = makeMatchDetail({
+      matchId: 'match-zero-dmg',
+      telemetryUrl: null,
+      rosters: [
+        makeRoster({
+          rosterId: 'roster-z1',
+          participants: [
+            makeParticipant({ accountId: 'account.alice', name: 'Alice', damageDealt: 0, kills: 0 }),
+            makeParticipant({ accountId: 'account.rand1', name: 'Rand0', damageDealt: 0, kills: 0 }),
+          ],
+        }),
+      ],
+    });
+    h.mocks.fetchMatch.mockResolvedValueOnce(match2);
+
+    await h.processor.processMatch('match-zero-dmg', 'steam');
+    const vm2 = h.mocks.render.mock.calls[1]![0];
+    expect(vm2.members.every((m) => m.isMvp === false)).toBe(true);
+  });
+
+  it('sends 2 separate cards when 2 tracked friends are on 2 different rosters in the same match', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+    h.rosterStore.upsertPlayer({ accountId: 'account.bob', pubgName: 'Bob', platform: 'steam' });
+
+    const match = makeMatchDetail({
+      matchId: 'match-multi-roster',
+      rosters: [
+        makeRoster({
+          rosterId: 'roster-A',
+          rank: 2,
+          won: false,
+          participants: [
+            makeParticipant({ accountId: 'account.alice', name: 'Alice', damageDealt: 410 }),
+            makeParticipant({ accountId: 'account.randA', name: 'RandA', damageDealt: 100 }),
+          ],
+        }),
+        makeRoster({
+          rosterId: 'roster-B',
+          rank: 7,
+          won: false,
+          participants: [
+            makeParticipant({ accountId: 'account.bob', name: 'Bob', damageDealt: 320 }),
+            makeParticipant({ accountId: 'account.randB', name: 'RandB', damageDealt: 90 }),
+          ],
+        }),
+        makeRoster({
+          rosterId: 'roster-C',
+          rank: 1,
+          won: true,
+          participants: [
+            makeParticipant({ accountId: 'account.stranger', name: 'Stranger', damageDealt: 900 }),
+          ],
+        }),
+      ],
+    });
+
+    h.mocks.fetchPlayersByIds.mockResolvedValue([
+      { accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: ['match-multi-roster'] },
+      { accountId: 'account.bob', name: 'Bob', platform: 'steam', matchIds: ['match-multi-roster'] },
+    ]);
+    h.mocks.fetchMatch.mockResolvedValue(match);
+    h.mocks.openTelemetryStream.mockImplementation(async () => makeGzipTelemetryStream([]));
+
+    const result = await h.poller.pollOnce();
+    expect(result).toEqual({
+      polledPlayers: 2,
+      candidateMatches: 1,
+      pushedReports: 2,
+    });
+    expect(h.mocks.render).toHaveBeenCalledTimes(2);
+    expect(h.mocks.sendChannelImage).toHaveBeenCalledTimes(2);
+    expect(h.mocks.render.mock.calls[0]![0].rank).toBe(2);
+    expect(h.mocks.render.mock.calls[0]![0].members.map((m) => m.accountId)).toEqual([
+      'account.alice',
+      'account.randA',
+    ]);
+    expect(h.mocks.render.mock.calls[1]![0].rank).toBe(7);
+    expect(h.mocks.render.mock.calls[1]![0].members.map((m) => m.accountId)).toEqual([
+      'account.bob',
+      'account.randB',
+    ]);
+
+    expect(h.matchStore.isMatchFullyDone('match-multi-roster')).toBe(true);
+    expect(h.matchStore.getStats().pushedCount).toBe(2);
+  });
+
+  it('gracefully degrades and still renders, sends, and marks pushed when telemetry fails (network error, corrupt JSON, or missing URL)', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    // 1) Network rejection on openTelemetryStream
+    h.mocks.fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-tel-err',
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-tel-1',
+            participants: [
+              makeParticipant({
+                accountId: 'account.alice',
+                name: 'Alice',
+                kills: 4,
+                damageDealt: 500,
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+    h.mocks.openTelemetryStream.mockRejectedValueOnce(new Error('Telemetry exceeds size limit (83886080 bytes)'));
+
+    const res1 = await h.processor.processMatch('match-tel-err', 'steam');
+    expect(res1).toEqual({ matchId: 'match-tel-err', pushedRosters: 1, failedRosters: 0 });
+    expect(h.mocks.sendChannelImage).toHaveBeenCalledTimes(1);
+    const vm1 = h.mocks.render.mock.calls[0]![0];
+    expect(vm1.telemetryDegraded).toBe(true);
+    expect(vm1.highlights).toEqual([]);
+    expect(vm1.advices.length).toBe(1);
+    expect(h.matchStore.isMatchFullyDone('match-tel-err')).toBe(true);
+    expect(h.logger.warn).toHaveBeenCalled();
+
+    // 2) Corrupt JSON stream causes readTelemetryArrayFromStream to throw
+    h.mocks.fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-tel-corrupt',
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-tel-2',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+    h.mocks.openTelemetryStream.mockResolvedValueOnce(makeRawStream('{not-a-json-array'));
+
+    const res2 = await h.processor.processMatch('match-tel-corrupt', 'steam');
+    expect(res2).toEqual({ matchId: 'match-tel-corrupt', pushedRosters: 1, failedRosters: 0 });
+    expect(h.mocks.render.mock.calls[1]![0].telemetryDegraded).toBe(true);
+    expect(h.matchStore.isMatchFullyDone('match-tel-corrupt')).toBe(true);
+
+    // 3) Null telemetryUrl skips openTelemetryStream completely
+    h.mocks.openTelemetryStream.mockClear();
+    h.mocks.fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-tel-null',
+        telemetryUrl: null,
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-tel-3',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+
+    const res3 = await h.processor.processMatch('match-tel-null', 'steam');
+    expect(res3).toEqual({ matchId: 'match-tel-null', pushedRosters: 1, failedRosters: 0 });
+    expect(h.mocks.openTelemetryStream).not.toHaveBeenCalled();
+    expect(h.mocks.render.mock.calls[2]![0].telemetryDegraded).toBe(true);
+    expect(h.matchStore.isMatchFullyDone('match-tel-null')).toBe(true);
+  });
+
+  it('baselines existing matches via bootstrapPlayerMatches and suppresses spam until a brand-new match appears', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    const baselined = h.poller.bootstrapPlayerMatches(['match-old-1', 'match-old-2']);
+    expect(baselined).toBe(2);
+
+    h.mocks.fetchPlayersByIds.mockResolvedValueOnce([
+      {
+        accountId: 'account.alice',
+        name: 'Alice',
+        platform: 'steam',
+        matchIds: ['match-old-1', 'match-old-2'],
+      },
+    ]);
+
+    const firstPoll = await h.poller.pollOnce();
+    expect(firstPoll).toEqual({ polledPlayers: 1, candidateMatches: 0, pushedReports: 0 });
+    expect(h.mocks.fetchMatch).not.toHaveBeenCalled();
+    expect(h.mocks.sendChannelImage).not.toHaveBeenCalled();
+
+    // Now a brand-new match appears alongside the baselined ones
+    h.mocks.fetchPlayersByIds.mockResolvedValueOnce([
+      {
+        accountId: 'account.alice',
+        name: 'Alice',
+        platform: 'steam',
+        matchIds: ['match-brand-new', 'match-old-1', 'match-old-2'],
+      },
+    ]);
+    h.mocks.fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-brand-new',
+        telemetryUrl: null,
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-new',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+
+    const secondPoll = await h.poller.pollOnce();
+    expect(secondPoll).toEqual({ polledPlayers: 1, candidateMatches: 1, pushedReports: 1 });
+    expect(h.mocks.fetchMatch).toHaveBeenCalledTimes(1);
+    expect(h.mocks.fetchMatch).toHaveBeenCalledWith('steam', 'match-brand-new');
+    expect(h.mocks.sendChannelImage).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes renamed players in RosterStore when pollOnce receives an updated pubgName', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({
+      accountId: 'account.alice',
+      pubgName: 'OldAliceName',
+      platform: 'steam',
+    });
+
+    h.mocks.fetchPlayersByIds.mockResolvedValueOnce([
+      {
+        accountId: 'account.alice',
+        name: 'NewAliceName',
+        platform: 'steam',
+        matchIds: [],
+      },
+    ]);
+
+    await h.poller.pollOnce();
+
+    expect(h.rosterStore.findByAccountId('account.alice')?.pubgName).toBe('NewAliceName');
+    expect(h.matchStore.getStats().lastPollAt).toBe(new Date(BASE_NOW_MS).toISOString());
+  });
+
+  it('skips polling when auto-push is paused and guards against overlapping concurrent pollOnce calls', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    // 1) Pause guard
+    h.matchStore.setAutoPushPaused(true);
+    const pausedResult = await h.poller.pollOnce();
+    expect(pausedResult).toEqual({ polledPlayers: 0, candidateMatches: 0, pushedReports: 0 });
+    expect(h.mocks.fetchPlayersByIds).not.toHaveBeenCalled();
+
+    // 2) Overlap guard after resuming
+    h.matchStore.setAutoPushPaused(false);
+    const gate = createDeferred<PubgPlayerSummary[]>();
+    h.mocks.fetchPlayersByIds.mockImplementationOnce(() => gate.promise);
+
+    const firstCall = h.poller.pollOnce();
+    const overlappingCall = await h.poller.pollOnce();
+    expect(overlappingCall).toEqual({ polledPlayers: 0, candidateMatches: 0, pushedReports: 0 });
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(1);
+
+    gate.resolve([{ accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: [] }]);
+    const firstResult = await firstCall;
+    expect(firstResult).toEqual({ polledPlayers: 1, candidateMatches: 0, pushedReports: 0 });
+  });
+
+  it('supports force re-send (!pubg last) bypassing age, mode, pushed, and baselined state without mutating MatchStore, and respects focusAccountId even for untracked players', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({
+      accountId: 'account.alice',
+      pubgName: 'Alice',
+      platform: 'steam',
+      displayName: '阿丽',
+    });
+    h.rosterStore.upsertPlayer({
+      accountId: 'account.other',
+      pubgName: 'OtherFriend',
+      platform: 'steam',
+    });
+
+    // Old TDM match that is BOTH >60 min old AND arcade AND already pushed & baselined
+    const oldTdmMatch = makeMatchDetail({
+      matchId: 'match-force-old',
+      gameMode: 'tdm',
+      matchType: 'arcade',
+      createdAt: new Date(BASE_NOW_MS - 180 * 60_000).toISOString(),
+      durationSec: 600,
+      telemetryUrl: null,
+      rosters: [
+        makeRoster({
+          rosterId: 'roster-other',
+          rank: 1,
+          participants: [makeParticipant({ accountId: 'account.other', name: 'OtherFriend' })],
+        }),
+        makeRoster({
+          rosterId: 'roster-focus',
+          rank: 2,
+          won: false,
+          participants: [
+            makeParticipant({ accountId: 'account.untracked', name: 'GuestBob', damageDealt: 420 }),
+            makeParticipant({ accountId: 'account.alice', name: 'Alice', damageDealt: 280 }),
+          ],
+        }),
+      ],
+    });
+
+    // Pre-mark as baselined
+    h.matchStore.baselineMatches(['match-force-old']);
+    h.mocks.fetchMatch.mockResolvedValue(oldTdmMatch);
+
+    // Normal call skips because old/mode
+    const normalRes = await h.processor.processMatch('match-force-old', 'steam');
+    expect(normalRes.pushedRosters).toBe(0);
+    expect(h.mocks.sendChannelImage).not.toHaveBeenCalled();
+
+    // Force call with untracked focusAccountId selects ONLY roster-focus, keeps Alice tracked with displayName
+    const forceRes = await h.processor.processMatch('match-force-old', 'steam', {
+      force: true,
+      focusAccountId: 'account.untracked',
+    });
+    expect(forceRes).toEqual({
+      matchId: 'match-force-old',
+      pushedRosters: 1,
+      failedRosters: 0,
+    });
+    expect(h.mocks.render).toHaveBeenCalledTimes(1);
+    expect(h.mocks.sendChannelImage).toHaveBeenCalledTimes(1);
+
+    const vm = h.mocks.render.mock.calls[0]![0];
+    expect(vm.rank).toBe(2);
+    expect(vm.members.map((m) => m.accountId)).toEqual(['account.alice', 'account.untracked']);
+    expect(vm.members[0]).toMatchObject({
+      isTracked: true,
+      displayName: '阿丽',
+      isMvp: false,
+    });
+    expect(vm.members[1]).toMatchObject({
+      isTracked: false,
+      isMvp: true,
+    });
+
+    // Deduplication store was NOT altered (still 0 pushedCount, no roster-focus row added)
+    expect(h.matchStore.getStats().pushedCount).toBe(0);
+
+    // Also works when a roster is already 'pushed'
+    h.matchStore.markPushed('match-already-pushed', 'roster-p1');
+    h.mocks.fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-already-pushed',
+        telemetryUrl: null,
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-p1',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+    const resendRes = await h.processor.processMatch('match-already-pushed', 'steam', {
+      force: true,
+      focusAccountId: 'account.alice',
+    });
+    expect(resendRes).toEqual({
+      matchId: 'match-already-pushed',
+      pushedRosters: 1,
+      failedRosters: 0,
+    });
+    expect(h.mocks.sendChannelImage).toHaveBeenCalledTimes(2);
+
+    // focusAccountId not present in any roster returns no_matching_roster
+    const missingRes = await h.processor.processMatch('match-force-old', 'steam', {
+      force: true,
+      focusAccountId: 'account.nobody',
+    });
+    expect(missingRes).toEqual({
+      matchId: 'match-force-old',
+      pushedRosters: 0,
+      skippedReason: 'no_matching_roster',
+      failedRosters: 0,
+    });
+  });
+
+  it('retries failed sendChannelImage attempts up to 3 times, recovers on retry, and stops retrying after 3 failures', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    const recoverableMatch = makeMatchDetail({
+      matchId: 'match-retry-ok',
+      telemetryUrl: null,
+      rosters: [
+        makeRoster({
+          rosterId: 'roster-retry-1',
+          participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+        }),
+      ],
+    });
+
+    h.mocks.fetchPlayersByIds.mockResolvedValue([
+      { accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: ['match-retry-ok'] },
+    ]);
+    h.mocks.fetchMatch.mockResolvedValue(recoverableMatch);
+
+    // Attempt 1 fails -> retry_pending -> isMatchFullyDone is false
+    h.mocks.sendChannelImage.mockRejectedValueOnce(new Error('KOOK 502 temporary outage'));
+    const poll1 = await h.poller.pollOnce();
+    expect(poll1).toEqual({ polledPlayers: 1, candidateMatches: 1, pushedReports: 0 });
+    expect(h.matchStore.isMatchFullyDone('match-retry-ok')).toBe(false);
+
+    // Attempt 2 succeeds -> pushed -> isMatchFullyDone is true
+    h.mocks.sendChannelImage.mockResolvedValueOnce({ msgId: 'msg-ok' });
+    const poll2 = await h.poller.pollOnce();
+    expect(poll2).toEqual({ polledPlayers: 1, candidateMatches: 1, pushedReports: 1 });
+    expect(h.matchStore.isMatchFullyDone('match-retry-ok')).toBe(true);
+
+    // Attempt 3 sees done -> skips
+    const poll3 = await h.poller.pollOnce();
+    expect(poll3).toEqual({ polledPlayers: 1, candidateMatches: 0, pushedReports: 0 });
+
+    // Now test terminal failure after 3 consecutive errors
+    const permanentFailMatch = makeMatchDetail({
+      matchId: 'match-retry-exhausted',
+      telemetryUrl: null,
+      rosters: [
+        makeRoster({
+          rosterId: 'roster-fail-1',
+          participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+        }),
+      ],
+    });
+    h.mocks.fetchPlayersByIds.mockResolvedValue([
+      {
+        accountId: 'account.alice',
+        name: 'Alice',
+        platform: 'steam',
+        matchIds: ['match-retry-exhausted'],
+      },
+    ]);
+    h.mocks.fetchMatch.mockClear();
+    h.mocks.fetchMatch.mockResolvedValue(permanentFailMatch);
+    h.mocks.sendChannelImage.mockRejectedValue(new Error('Persistent KOOK error'));
+
+    await h.poller.pollOnce(); // fail #1 -> retry_pending
+    expect(h.matchStore.isMatchFullyDone('match-retry-exhausted')).toBe(false);
+    await h.poller.pollOnce(); // fail #2 -> retry_pending
+    expect(h.matchStore.isMatchFullyDone('match-retry-exhausted')).toBe(false);
+    await h.poller.pollOnce(); // fail #3 -> failed (terminal)
+    expect(h.matchStore.isMatchFullyDone('match-retry-exhausted')).toBe(true);
+    expect(h.mocks.fetchMatch).toHaveBeenCalledTimes(3);
+
+    // Poll #4 must NOT retry anymore
+    const poll4 = await h.poller.pollOnce();
+    expect(poll4).toEqual({ polledPlayers: 1, candidateMatches: 0, pushedReports: 0 });
+    expect(h.mocks.fetchMatch).toHaveBeenCalledTimes(3);
+  });
+
+  it('persists skipped_old / skipped_mode matches, isolates per-match errors, groups players by platform, and formats midnight zh-CN time cleanly', async () => {
+    // 2026-12-12T16:15:00Z => Asia/Shanghai 12-13 00:15 (tests midnight hour 00, not 24)
+    const midnightNowMs = Date.parse('2026-12-12T16:20:00.000Z');
+    const h = createHarness({ nowMs: () => midnightNowMs });
+
+    h.rosterStore.upsertPlayer({ accountId: 'account.steam1', pubgName: 'SteamOne', platform: 'steam' });
+    h.rosterStore.upsertPlayer({ accountId: 'account.kakao1', pubgName: 'KakaoOne', platform: 'kakao' });
+
+    h.mocks.fetchPlayersByIds.mockImplementation(async (platform) => {
+      if (platform === 'steam') {
+        return [
+          {
+            accountId: 'account.steam1',
+            name: 'SteamOne',
+            platform: 'steam',
+            matchIds: ['match-bad-fetch', 'match-tdm-skip', 'match-midnight-ok'],
+          },
+        ];
+      }
+      return [
+        {
+          accountId: 'account.kakao1',
+          name: 'KakaoOne',
+          platform: 'kakao',
+          matchIds: [],
+        },
+      ];
+    });
+
+    h.mocks.fetchMatch.mockImplementation(async (_platform, matchId) => {
+      if (matchId === 'match-bad-fetch') {
+        throw new Error('PUBG 503 temporary');
+      }
+      if (matchId === 'match-tdm-skip') {
+        return makeMatchDetail({
+          matchId: 'match-tdm-skip',
+          gameMode: 'tdm',
+          matchType: 'arcade',
+          createdAt: new Date(midnightNowMs - 15 * 60_000).toISOString(),
+          durationSec: 600,
+          telemetryUrl: null,
+        });
+      }
+      return makeMatchDetail({
+        matchId: 'match-midnight-ok',
+        createdAt: '2026-12-12T15:45:00.000Z',
+        durationSec: 30 * 60, // finishes at 16:15Z => 12-13 00:15 CST
+        telemetryUrl: null,
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-midnight',
+            participants: [makeParticipant({ accountId: 'account.steam1', name: 'SteamOne' })],
+          }),
+        ],
+      });
+    });
+
+    const summary = await h.poller.pollOnce();
+    expect(summary).toEqual({
+      polledPlayers: 2,
+      candidateMatches: 3,
+      pushedReports: 1,
+    });
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.steam1']);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledWith('kakao', ['account.kakao1']);
+    expect(h.matchStore.isMatchFullyDone('match-tdm-skip')).toBe(true);
+    expect(h.matchStore.isMatchFullyDone('match-bad-fetch')).toBe(false);
+    expect(h.matchStore.isMatchFullyDone('match-midnight-ok')).toBe(true);
+
+    const vm = h.mocks.render.mock.calls[0]![0];
+    expect(vm.finishedAtText).toBe('12-13 00:15');
+  });
+
+  it('schedules periodic polling via start() and cleanly cancels timers & awaits in-flight polls on stop()', async () => {
+    vi.useFakeTimers();
+    const h = createHarness({ pollIntervalSec: 30, runImmediatelyOnStart: false });
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    const gate = createDeferred<PubgPlayerSummary[]>();
+    let callCount = 0;
+    h.mocks.fetchPlayersByIds.mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return gate.promise;
+      }
+      return Promise.resolve([]);
+    });
+
+    h.poller.start();
+    // Idempotent second start() must not register a duplicate timer
+    h.poller.start();
+
+    expect(callCount).toBe(0);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(callCount).toBe(1);
+
+    // Call stop() while poll #1 is still in flight; stop() must wait for it
+    let stopResolved = false;
+    const stopPromise = h.poller.stop().then(() => {
+      stopResolved = true;
+    });
+    await Promise.resolve();
+    expect(stopResolved).toBe(false);
+
+    gate.resolve([]);
+    await stopPromise;
+    expect(stopResolved).toBe(true);
+
+    // Advancing time after stop() must NOT trigger additional polls
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(callCount).toBe(1);
+  });
+
+  it('retries only the failed roster in a multi-roster match without resending the already-pushed roster, and returns already_processed on direct re-calls', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+    h.rosterStore.upsertPlayer({ accountId: 'account.bob', pubgName: 'Bob', platform: 'steam' });
+
+    const match = makeMatchDetail({
+      matchId: 'match-partial-retry',
+      telemetryUrl: null,
+      rosters: [
+        makeRoster({
+          rosterId: 'roster-ok',
+          rank: 1,
+          participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+        }),
+        makeRoster({
+          rosterId: 'roster-flaky',
+          rank: 4,
+          won: false,
+          participants: [makeParticipant({ accountId: 'account.bob', name: 'Bob' })],
+        }),
+      ],
+    });
+
+    h.mocks.fetchMatch.mockResolvedValue(match);
+    h.mocks.sendChannelImage
+      .mockResolvedValueOnce({ msgId: 'msg-r1' })
+      .mockRejectedValueOnce(new Error('transient error on roster 2'))
+      .mockResolvedValueOnce({ msgId: 'msg-r2-retry' });
+
+    const first = await h.processor.processMatch('match-partial-retry', 'steam');
+    expect(first).toEqual({
+      matchId: 'match-partial-retry',
+      pushedRosters: 1,
+      failedRosters: 1,
+    });
+    expect(h.matchStore.isMatchFullyDone('match-partial-retry')).toBe(false);
+
+    // Retry pushes ONLY roster-flaky (roster-ok is already pushed)
+    const second = await h.processor.processMatch('match-partial-retry', 'steam');
+    expect(second).toEqual({
+      matchId: 'match-partial-retry',
+      pushedRosters: 1,
+      failedRosters: 0,
+    });
+    expect(h.mocks.render).toHaveBeenCalledTimes(3);
+    expect(h.mocks.render.mock.calls[2]![0].rank).toBe(4);
+    expect(h.matchStore.isMatchFullyDone('match-partial-retry')).toBe(true);
+
+    // Direct call after both rosters pushed returns already_processed
+    const third = await h.processor.processMatch('match-partial-retry', 'steam');
+    expect(third).toEqual({
+      matchId: 'match-partial-retry',
+      pushedRosters: 0,
+      skippedReason: 'already_processed',
+      failedRosters: 0,
+    });
+  });
+
+  it('degrades cleanly on mid-stream telemetry I/O error and handles immediate start() safely even when polling throws', async () => {
+    const h = createHarness({ pollIntervalSec: 60, runImmediatelyOnStart: true });
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    // Mid-stream I/O error on telemetry stream
+    const failingStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('[{"_T":"LogMatchStart"}'));
+      },
+      pull(controller) {
+        controller.error(new Error('ECONNRESET mid-stream'));
+      },
+    });
+    h.mocks.fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-stream-reset',
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-sr',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+    h.mocks.openTelemetryStream.mockResolvedValueOnce(failingStream);
+
+    const res = await h.processor.processMatch('match-stream-reset', 'steam');
+    expect(res).toEqual({ matchId: 'match-stream-reset', pushedRosters: 1, failedRosters: 0 });
+    expect(h.mocks.render.mock.calls[0]![0].telemetryDegraded).toBe(true);
+
+    // start() with runImmediatelyOnStart: true and failing fetchPlayersByIds produces zero unhandled rejections
+    h.mocks.fetchPlayersByIds.mockRejectedValueOnce(new Error('PUBG API down'));
+    h.poller.start();
+    await h.poller.stop();
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(1);
+    expect(h.logger.error).toHaveBeenCalled();
+  });
+
+  it('handles empty active roster cleanly and accepts pino logger and real AppConfig/client types without casts', async () => {
+    const { rosterStore, matchStore } = createStores();
+    const pinoLogger = pino({ level: 'silent' });
+
+    const sampleAppConfig: AppConfig = {
+      kookBotToken: 'token',
+      kookChannelId: 'channel-1',
+      pubgApiKey: 'key',
+      pubgPlatform: 'steam',
+      interactionMode: 'push_only',
+      adviceMode: 'rules',
+      pollIntervalSec: 120,
+      maxMatchAgeMinutes: 60,
+      includeArcade: false,
+      includeCustom: false,
+      adminKookIds: [],
+      dbPath: ':memory:',
+      playersFilePath: './data/players.json',
+      seedPlayers: [],
+      browserIdleTimeoutSec: 60,
+      timezone: 'Asia/Shanghai',
+      logLevel: 'silent',
+    };
+
+    const pubgClientStub: Pick<
+      PubgClient,
+      'fetchMatch' | 'openTelemetryStream' | 'fetchPlayersByIds'
+    > = {
+      fetchMatch: vi.fn(),
+      openTelemetryStream: vi.fn(),
+      fetchPlayersByIds: vi.fn(async () => []),
+    };
+    const rendererStub: Pick<PlaywrightCardRenderer, 'render'> = {
+      render: vi.fn(async () => Buffer.from('png')),
+    };
+    const kookStub: Pick<KookRestClient, 'uploadAsset' | 'sendChannelImage'> = {
+      uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+      sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+    };
+
+    const processor = new MatchProcessor({
+      rosterStore,
+      matchStore,
+      pubgClient: pubgClientStub,
+      adviceProvider: new RuleBasedAdviceProvider(),
+      cardRenderer: rendererStub,
+      kookClient: kookStub,
+      config: sampleAppConfig,
+      logger: pinoLogger,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const poller = new MatchPoller({
+      rosterStore,
+      matchStore,
+      pubgClient: pubgClientStub,
+      matchProcessor: processor,
+      pollIntervalSec: sampleAppConfig.pollIntervalSec,
+      logger: pinoLogger,
+      nowMs: () => BASE_NOW_MS,
+      runImmediatelyOnStart: false,
+    });
+    activePollers.push(poller);
+
+    expect(poller.bootstrapPlayerMatches(['  m-1  ', '', '   '])).toBe(1);
+    const result = await poller.pollOnce();
+    expect(result).toEqual({ polledPlayers: 0, candidateMatches: 0, pushedReports: 0 });
+    expect(pubgClientStub.fetchPlayersByIds).not.toHaveBeenCalled();
+    expect(matchStore.getStats().lastPollAt).toBe(new Date(BASE_NOW_MS).toISOString());
+  });
+
+  it('keeps the polling interval ref\'d while running so push_only mode stays alive, and clears it cleanly on stop()', async () => {
+    const h = createHarness({ pollIntervalSec: 60, runImmediatelyOnStart: false });
+    const capturedTimers: ReturnType<typeof setInterval>[] = [];
+    const realSetInterval = globalThis.setInterval;
+    const realClearInterval = globalThis.clearInterval;
+
+    const setIntervalSpy = vi
+      .spyOn(globalThis, 'setInterval')
+      .mockImplementation(((...args: Parameters<typeof setInterval>) => {
+        const handle = realSetInterval(...args);
+        capturedTimers.push(handle);
+        return handle;
+      }) as typeof setInterval);
+    const clearIntervalSpy = vi
+      .spyOn(globalThis, 'clearInterval')
+      .mockImplementation((handle) => realClearInterval(handle));
+
+    try {
+      h.poller.start();
+
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+      expect(capturedTimers).toHaveLength(1);
+      const timer = capturedTimers[0]!;
+      expect(timer.hasRef()).toBe(true);
+
+      await h.poller.stop();
+      expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+    } finally {
+      for (const timer of capturedTimers) {
+        realClearInterval(timer);
+      }
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
+  });
+
+  it('does not set or overwrite lastPollAt when all platform player lookups fail in a poll cycle', async () => {
+    let now = BASE_NOW_MS;
+    const h = createHarness({ nowMs: () => now });
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    // Initial poll fails completely -> lastPollAt remains null
+    h.mocks.fetchPlayersByIds.mockRejectedValueOnce(new Error('PUBG 503 outage'));
+    const failedFirst = await h.poller.pollOnce();
+    expect(failedFirst).toEqual({ polledPlayers: 0, candidateMatches: 0, pushedReports: 0 });
+    expect(h.matchStore.getStats().lastPollAt).toBeNull();
+
+    // Next poll succeeds -> records lastPollAt at T1
+    now = BASE_NOW_MS + 60_000;
+    h.mocks.fetchPlayersByIds.mockResolvedValueOnce([
+      { accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: [] },
+    ]);
+    await h.poller.pollOnce();
+    const t1Iso = new Date(now).toISOString();
+    expect(h.matchStore.getStats().lastPollAt).toBe(t1Iso);
+
+    // Subsequent poll fails completely at T2 -> must NOT overwrite T1
+    now = BASE_NOW_MS + 120_000;
+    h.mocks.fetchPlayersByIds.mockRejectedValueOnce(new Error('PUBG timeout'));
+    const failedLater = await h.poller.pollOnce();
+    expect(failedLater).toEqual({ polledPlayers: 0, candidateMatches: 0, pushedReports: 0 });
+    expect(h.matchStore.getStats().lastPollAt).toBe(t1Iso);
+  });
+});
+
+
