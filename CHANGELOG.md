@@ -6,6 +6,26 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-12
+
+### Added
+
+- **战绩卡片顶部三级头鸡氛围背景与特效**：内置三套完全离线嵌入（WebP Data URI + 内联 SVG 特效，零外部网络请求）的战绩卡片顶部横幅主题：
+  - **吃鸡（`#1`）**：金光庆祝特效与戴三级头的霸气公鸡横幅；
+  - **惜败第二（`#2`）**：冷灰微光遗憾氛围与仰天叹息三级头鸡横幅；
+  - **落地成盒（速死）**：忧郁雨滴特效与抱枪哭泣三级头鸡横幅（常规大局全员监控好友存活 `<= 300s`、小局 `<= 150s` 触发）。
+- **GitHub 版本自动更新检测**：新增 `UpdateChecker` 模块，定时拉取目标 GitHub 仓库（默认 `Lord2333/KookPUBGBot`、`main` 分支）的 `package.json` 版本号并与本地对比；检测到更高版本时在 KOOK 频道推送更新提示并附上最新版 Release 链接，通过 SQLite `last_notified_version` 去重避免重复刷屏；新增 `UPDATE_CHECK_ENABLED`、`UPDATE_CHECK_REPO`、`UPDATE_CHECK_BRANCH`、`UPDATE_CHECK_INTERVAL_HOURS` 环境变量。
+- **街机「激战模式」（IBR）专属支持**：新增独立配置项 `INCLUDE_IBR`（默认 `true`），无需开启 `INCLUDE_ARCADE` 即可自动识别并播报 `ibr` / `ibr-fpp` / `intense` / `intense-fpp` 对局，同时继续拦截团队淘汰赛（TDM）、训练场与自定义房间。
+
+### Changed
+
+- **激战模式文案与小局视觉适配**：模式标签优化为简洁的 `激战模式 · TPP` / `激战模式 · FPP`（省略 `matchType=event` 时的冗余「活动」前缀）；对总队数 `<= 10` 的小局（如 5 队激战模式）不再将 `#3–#5` 误标为「前十突围」，并将「落地成盒」判定阈值自适应缩短为 150 秒。
+- **连续速开多局按时间先后推送**：`MatchPoller` 改为逆序遍历 PUBG `/players` 返回的 `matchIds`，确保同一轮询间隔内连续结束的多场快节奏对局按先旧后新的时间顺序依次出图。
+
+### Fixed
+
+- **实战遥测词典与召回状态修复**：补充现代 PUBG 遥测中的燃烧瓶火焰实体、汽油桶、`TslGameMode*BattleRoyale` 蓝圈、RPD、连发十字弩（`WeapRevo7_C`）、投掷镐与召回空投映射；兼容 `killerDamageInfo` 为 `None`/`Damage_None` 时回退至 `finishDamageInfo`，并在蓝色晶片召回恢复存活状态时同步更新小队存活定位。
+
 ## [1.0.0] - 2026-12-12
 
 ### Added
@@ -20,7 +40,6 @@
 - **个人复盘建议引擎与可扩展 LLM 接口**：内置零外部成本的规则复盘引擎（`ADVICE_MODE=rules`），结合战斗统计与遥测信号生成个人风格标签与客观中文技战术建议；支持 `ADVICE_MODE=off` 关闭该板块，并预留标准 `AdviceProvider` 接口与 `ADVICE_MODE=llm` 占位回退机制（v1.0.0 不发起外部 LLM 请求，配置为 `llm` 时自动安全回退至规则引擎）。
 - **定向网络代理与自托管部署支持**：支持通过 `PUBG_HTTP_PROXY`（或备选 `HTTPS_PROXY`）仅对 PUBG API 与 Telemetry 流量走代理，保持 KOOK 接口直连；提供内置 `Noto Sans CJK` 中文字体与非 root 运行的 `Dockerfile`、带 `init: true` 与数据卷持久化的 `docker-compose.yml`、配置模板（`.env.example`、`data/players.example.json`）、项目文档（`README.md`）以及基于 TypeScript 与 Vitest 的自动化测试套件。
 
-<!-- 当项目关联 Git 仓库后，可在下方补充版本对比与发布标签链接：
-[Unreleased]: https://github.com/<owner>/<repo>/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/<owner>/<repo>/releases/tag/v1.0.0
--->
+[Unreleased]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/Lord2333/KookPUBGBot/releases/tag/v1.0.0
