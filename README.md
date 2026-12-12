@@ -1,299 +1,81 @@
 # KookPUBGBot
 
-自托管、面向好友开黑频道的 **KOOK PUBG 战绩图片播报机器人**。
+一个面向好友开黑频道的自托管 **KOOK PUBG 战绩播报机器人**。
 
-每局 PUBG 对局结束后自动拉取结算数据与 Telemetry 遥测流，离线渲染高清深色战术 HUD 中文战绩长图（`960px @ 2x DPR`），并自动推送至指定 KOOK 文字频道。
+每局 PUBG 结束后，机器人会自动生成一张高清中文战绩长图并发送到指定的 KOOK 文字频道，开黑间隙不用切出去查战绩网页，就能一起复盘、互相调侃。
 
-## 核心特性
+## 主要功能
 
-- **自动发现与开黑去重**：定时批量查询监控名单（遵守 PUBG `/players` 10 人/批、10 次/分钟限流），SQLite 按 `(match_id, roster_id)` 原子去重，多名好友同局开黑**严格只发一张战绩图**；首次录入自动基线化历史对局，不刷屏。
-- **双模式部署期解耦**：通过 `INTERACTION_MODE` 自由切换纯推送模式（Mode A `push_only`）或 WebSocket 频道指令模式（Mode B `interactive`）。
-- **流式 Telemetry 彩蛋提取**：边解压边解析 gzip 遥测 JSON 数组（80 MB 体积保护），按需展示投掷/爆破物、载具击杀、近战、弩箭、友伤警告、150m+ 超远狙杀及离奇阵亡；遥测缺失或异常时自动降级为仅基础战绩图。
-- **个人复盘建议（预留 LLM 接口）**：默认内置零费用规则引擎（`rules`），支持关闭（`off`），并在架构层完整预留 `AdviceProvider` 接口供未来接入 LLM（v1 不发起任何外部 LLM HTTP 请求）。
-- **低资源单容器自托管**：Node.js 22 内置 `node:sqlite` + 串行 Playwright Chromium（并发度 1 + 空闲自动关闭）+ 容器内置 `Noto Sans CJK` 离线中文字体，适合 1–2 GB 内存 Linux VPS 或家庭 NAS 长期运行。
+- **自动播报，开黑不刷屏**：自动追踪名单内好友的对局，结束后发图；多位好友同局开黑只会发送一张战报，新加入的好友也不会把历史旧战绩刷到频道里。
+- **一目了然的战绩长图**：
+  - **对局概览**：最终名次、吃鸡 / 惜败第二 / 落地成盒专属氛围横幅、地图、模式、对局时长与结束时间。
+  - **小队数据**：伤害、击杀/助攻、击倒、救援、存活时长，高亮标注频道好友并区分路人队友。
+  - **趣味高光**：按需展示手雷/爆破物、载具、平底锅等近战、弩箭击杀，以及超远狙杀、友伤和离奇阵亡（本局没触发则自动隐藏）。
+  - **个人复盘建议**：结合本局表现为每位好友附上简短的风格标签与实用复盘建议（可按需关闭）。
+- **两种使用模式**：
+  - **纯推送模式（默认）**：配好名单即可自动发图，省心免维护。
+  - **频道交互模式**：额外支持在 KOOK 频道内通过 `!pubg` 指令管理名单、绑定个人账号、手动查上一局或暂停/恢复播报。
+- **轻量自托管 & 更新提醒**：支持 Docker 一键启动，普通云服务器或家用 NAS 均可长期稳定运行；检测到仓库新版本时自动在频道提醒。
 
----
+## 快速开始
 
-## 运行模式对比：Mode A vs Mode B
+开始前先准备好三项信息：
 
-通过 `.env` 中的 `INTERACTION_MODE` 控制：
+1. 在 [KOOK 开发者平台](https://developer.kookapp.cn/) 创建机器人，获取 **Bot Token**，并将机器人拉入你的服务器与目标文字频道（如使用频道交互模式，请在后台开启 WebSocket 连接与读取消息权限）。
+2. 在 KOOK 客户端开启开发者模式，复制目标文字频道的 **频道 ID**。
+3. 在 [PUBG Developer Portal](https://developer.pubg.com/) 申请免费的 **PUBG API Key**。
 
-| 对比项 | Mode A：`push_only`（默认） | Mode B：`interactive` |
-|---|---|---|
-| 定时轮询 + 自动发图 | 开启 | 开启 |
-| KOOK WebSocket 长连接 | **不建立**（零网关请求） | 开启（含心跳、断线重连、`sn` 顺序去重） |
-| 频道 `!pubg` 指令交互 | 不支持 | 支持全部 10 条 `!pubg` 指令 |
-| 玩家名单真源 | **声明式配置**（`data/players.json` 或 `SEED_PLAYERS`） | **SQLite 运行时真源**（通过频道指令增删改） |
-| 重启时的名单同步行为 | 每次启动按配置文件同步：新增并基线化、移除则停用 | 配置文件**仅首次启动导入一次**（写入 `initial_seed_completed='1'`），后续重启不再覆盖 |
-| KOOK 开发者后台设置 | 仅需 Bot Token 与频道发言/上传权限 | 需在后台将连接模式设为 **WebSocket**，并授予频道消息读取权限 |
+克隆仓库后，在项目根目录三步启动：
 
-> **模式切换说明**：若前期使用 Mode A，后续切换到 Mode B，SQLite 中已缓存的玩家与历史去重记录会自动沿用。
-
----
-
-## 准备工作
-
-### 1. KOOK 开发者平台配置
-
-1. 打开 [KOOK 开发者平台](https://developer.kookapp.cn/)，创建一个应用并启用 **机器人（Bot）**。
-2. 在「机器人」页面复制 **Token**，填入 `.env` 的 `KOOK_BOT_TOKEN`。
-3. **连接模式**：
-   - 使用 **Mode B（`interactive`）** 时，务必将机器人连接模式设置为 **WebSocket**；
-   - 使用 **Mode A（`push_only`）** 时，机器人仅主动调用 KOOK HTTP REST 接口，不建立 WebSocket 连接。
-4. 通过邀请链接将机器人拉入你的开黑服务器，并在目标文字频道确保机器人拥有以下权限：
-   - 查看频道
-   - 发送消息
-   - 上传文件（发送战绩 PNG 必须）
-   - 读取消息历史 / 接收消息（Mode B 必需）
-5. 获取 **频道 ID（`KOOK_CHANNEL_ID`）**：在 KOOK 客户端「设置 → 高级设置」中开启**开发者模式**，右键目标文字频道 → **复制 ID**。
-6. （可选，仅 Mode B 限制管理员指令时）右键管理员头像 → **复制 ID**，填入 `ADMIN_KOOK_IDS`（多个用英文逗号分隔）。
-
-### 2. 获取 PUBG Developer API Key
-
-1. 访问 [PUBG Developer Portal](https://developer.pubg.com/) 注册账号并创建应用，即可获得免费个人开发者 API Key。
-2. 将 Key 填入 `.env` 的 `PUBG_API_KEY`。
-3. 确认平台 `PUBG_PLATFORM`（默认 `steam`，支持 `steam` / `kakao` / `xbox` / `psn`）。
-   - 免费 Key 对 `/players` 限流 **10 次/分钟**（机器人自动 10 人分批并限速），`/matches` 与 Telemetry CDN 下载不计入限额。
-
----
-
-## 快速部署（Docker Compose）
-
-### 第 1 步：准备环境变量
-
-```bash
-cp .env.example .env
-```
-
-编辑 `.env`，至少填写以下必填项：
-
-```env
-KOOK_BOT_TOKEN=你的_KOOK_Bot_Token
-KOOK_CHANNEL_ID=你的目标文字频道_ID
-PUBG_API_KEY=你的_PUBG_API_Key
-
-# 选择运行模式：push_only（Mode A）或 interactive（Mode B）
-INTERACTION_MODE=push_only
-PUBG_PLATFORM=steam
-```
-
-### 第 2 步：配置初始监控玩家名单
-
-支持两种方式，**若 `data/players.json` 存在则优先读取文件，忽略 `SEED_PLAYERS`**：
-
-#### 方式 1：挂载 `data/players.json`（推荐，支持备注名与混合平台）
-
-```bash
-cp data/players.example.json data/players.json
-```
-
-编辑 `data/players.json`：
-
-```json
-[
-  {
-    "pubgName": "Ares_Sniper98k",
-    "displayName": "阿强",
-    "platform": "steam"
-  },
-  {
-    "pubgName": "LaoWang_Medic",
-    "displayName": "老王"
-  }
-]
-```
-
-- `pubgName`：游戏内 PUBG ID（区分大小写）；
-- `displayName`：可选，战绩图上显示的中文好友备注；
-- `platform`：可选，省略时继承 `PUBG_PLATFORM`。
-
-#### 方式 2：使用 `.env` 中的 `SEED_PLAYERS`
-
-适合简单名单，支持逗号分隔或 JSON 数组：
-
-```env
-# 逗号分隔
-SEED_PLAYERS=Ares_Sniper98k,LaoWang_Medic
-
-# 或 JSON 数组（可带备注名）
-# SEED_PLAYERS=[{"pubgName":"Ares_Sniper98k","displayName":"阿强"}]
-```
-
-> - **Mode A**：修改 `data/players.json` 后执行 `docker compose restart`；修改 `.env`（含 `SEED_PLAYERS`）后需执行 `docker compose up -d` 重新加载环境变量（也可直接执行 `docker compose up -d --force-recreate` 确保两者变更均立即生效）。已有玩家的 `account_id` 会直接复用 SQLite 缓存，不会重复消耗 PUBG 名称查询额度。
-> - **Mode B**：名单只在空库首次启动时导入一次；之后请直接在 KOOK 频道中使用 `!pubg add` / `bind` / `remove` 管理。
-
-### 第 3 步：启动容器
+1. **填写基础配置**：复制 `.env.example` 为 `.env`，填入 `KOOK_BOT_TOKEN`、`KOOK_CHANNEL_ID` 和 `PUBG_API_KEY`（如需开启频道指令，将 `INTERACTION_MODE` 改为 `interactive`；国内服务器如需代理访问 PUBG，可配置 `PUBG_HTTP_PROXY`）。
+2. **添加好友名单**：复制 `data/players.example.json` 为 `data/players.json`，填入好友的 PUBG 游戏 ID 和备注名。
+3. **启动机器人**：
 
 ```bash
 docker compose up -d --build
 ```
 
-查看运行日志：
+> 更多可选配置项见 [`.env.example`](.env.example)，版本更新记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-```bash
-docker compose logs -f
+## 使用 AI 协助部署
+
+如果你使用 AI 助手（如 Claude Code、Cursor、Codex、Antigravity 等）在服务器或本机操作，可以直接在项目根目录发送以下提示词，让 AI 一步步引导并完成部署：
+
+```text
+请帮我部署当前目录中的 KookPUBGBot 项目。请按以下步骤执行：
+
+1. 先阅读 `README.md`、`.env.example`、`docker-compose.yml`、`Dockerfile` 和 `data/players.example.json`，了解项目的配置项、部署方式与运行要求。
+2. 检查当前机器的运行环境（是否已安装 Docker 与 Docker Compose，以及 `data/` 目录读写权限是否正常）；如有缺失，先给出安装或替代方案并征求我确认。
+3. 依次向我收集部署所需信息（不要自行编造，也不要在日志或回复中明文回显我的密钥）：
+   - KOOK Bot Token、目标文字频道 ID、PUBG API Key
+   - 使用模式：纯推送模式（push_only）还是频道交互模式（interactive）
+   - 初始监控的好友 PUBG ID（及可选中文备注名）
+   - 当前网络是否需要为 PUBG 配置代理（注意 Docker 容器访问宿主机代理的地址写法）
+4. 根据我提供的信息，在项目根目录生成 `.env` 和 `data/players.json`（保留 `.env.example` 与 `data/players.example.json` 不变）。
+5. 使用 Docker Compose 构建并启动服务，随后检查容器运行状态和启动日志，确认连接与初始化正常。
+6. 部署完成后，向我汇报当前运行状态、需要我在 KOOK 开发者后台确认的权限设置，以及后续修改名单和重启服务的常用命令。
 ```
 
-常用运维命令：
+## 频道常用指令
 
-```bash
-# 仅修改 data/players.json 后重启容器同步名单（restart 不会重新读取 .env）
-docker compose restart
+> 仅在开启「频道交互模式」后生效。
 
-# 修改 .env（含 SEED_PLAYERS 等环境变量）后重新加载生效
-docker compose up -d
+| 指令 | 说明 |
+| --- | --- |
+| `!pubg add <PUBG_ID> [备注名]` | 将好友加入监控名单 |
+| `!pubg bind <PUBG_ID> [备注名]` | 将自己的 KOOK 账号与该 PUBG ID 绑定（支持 `!pubg unbind` 解绑） |
+| `!pubg remove <PUBG_ID>` | 将玩家移出监控名单 |
+| `!pubg list` | 查看当前监控名单与推送状态 |
+| `!pubg last [PUBG_ID]` | 手动查询并推送最新一局战绩图（已绑定后可省略 ID） |
+| `!pubg pause` / `!pubg resume` | 暂停或恢复自动推送 |
+| `!pubg status` | 查看机器人当前运行状态 |
+| `!pubg help` | 查看指令帮助 |
 
-# 通用重载：无论修改了 .env 还是 data/players.json，均强制重建并生效
-docker compose up -d --force-recreate
+## 温馨提示
 
-# 停止并移除容器（保留 ./data 中的 SQLite 数据）
-docker compose down
-```
+- **为什么打完没有秒推？** PUBG 官方数据通常在整局游戏完全结算后约 1–3 分钟才可查询，战报一般会在整局结束后 2–5 分钟内送达频道。
+- **默认播报哪些模式？** 默认播报常规、排位、休闲大逃杀与街机「激战模式」，死斗、训练场与自定义房间默认忽略（可在 `.env` 中调整）。
 
-> **提示**：`docker-compose.yml` 已启用 `init: true` 以自动回收 Chromium 子进程，并将 `./data` 挂载到容器 `/app/data` 持久化 SQLite 数据库与 `players.json`。若宿主机 `./data` 目录权限受限，请确保容器内 UID `1000`（`node` 用户）对该目录具备读写权限（如 `chown -R 1000:1000 ./data`）。
+## 开源协议
 
----
-
-## 可选网络代理（`PUBG_HTTP_PROXY`）
-
-如果部署在国内服务器，直连 KOOK（`www.kookapp.cn`）顺畅但访问 PUBG API（`api.pubg.com`）或 Telemetry CDN 较慢，可在 `.env` 中配置代理：
-
-```env
-# Docker Compose 部署（代理运行在宿主机上）：使用 host.docker.internal 或宿主机局域网 IP
-PUBG_HTTP_PROXY=http://host.docker.internal:7890
-# 或填写宿主机局域网 IP，例如：
-# PUBG_HTTP_PROXY=http://192.168.1.10:7890
-
-# 仅本机直接运行 npm run dev / npm start（非 Docker）时，才可使用 127.0.0.1：
-# PUBG_HTTP_PROXY=http://127.0.0.1:7890
-```
-
-- **Docker 桥接网络注意事项**：在默认的 Docker bridge 容器内，`127.0.0.1` 指向的是**容器自身**而非宿主机代理，直接填写 `http://127.0.0.1:7890` 会导致连接被拒绝。`docker-compose.yml` 已内置 `extra_hosts: ["host.docker.internal:host-gateway"]`，在 Linux / macOS / Windows Docker 中均可直接填写 `http://host.docker.internal:<端口>`（或宿主机局域网 IP），同时请确保宿主机代理已开启允许局域网连接（如 `allow-lan: true` 并放行对应端口）。
-- 该代理**仅作用于 PUBG API 与 Telemetry 下载**，KOOK REST 与 WebSocket 始终直连，互不干扰。
-- 当 `PUBG_HTTP_PROXY` 与 `HTTPS_PROXY` 同时存在时，优先使用 `PUBG_HTTP_PROXY`。
-
----
-
-## Mode B 频道指令清单（全部 10 条）
-
-仅在 `INTERACTION_MODE=interactive` 时生效，且仅响应 `KOOK_CHANNEL_ID` 频道内普通成员发送的消息（自动忽略其他频道、私信及 Bot 消息）：
-
-| 指令 | 说明 | 权限 |
-|---|---|---|
-| `!pubg add <PUBG_ID> [备注名]` | 将玩家加入监控名单（不绑定发送者 KOOK 账号），自动基线化历史对局 | 全员 |
-| `!pubg bind <PUBG_ID> [备注名]` | 将发送者本人的 KOOK 账号与该 PUBG ID 进行 1:1 绑定（未入库则顺便加入并基线化；已绑定其他号时自动迁移；已被他人绑定时拒绝抢占） | 全员 |
-| `!pubg unbind` | 解除发送者本人的 KOOK 账号绑定（玩家仍保留在监控名单中） | 全员 |
-| `!pubg remove <PUBG_ID>` | 将指定玩家移出监控名单（停用） | 全员 / 管理员* |
-| `!pubg list` | 查看当前监控玩家列表（含备注、平台、是否绑定）及自动推送状态 | 全员 |
-| `!pubg last [PUBG_ID]` | 手动拉取并推送最新一局战绩图（省略 `<PUBG_ID>` 时查询发送者绑定的账号；允许重发已推送过的对局） | 全员 |
-| `!pubg pause` | 暂停定时自动推送（持久化到 SQLite，不影响手动 `!pubg last`） | 全员 / 管理员* |
-| `!pubg resume` | 恢复定时自动推送 | 全员 / 管理员* |
-| `!pubg status` | 查看运行状态（交互模式、自动推送状态、监控人数、已推送场数、建议模式、上次轮询时间） | 全员 |
-| `!pubg help` | 显示指令帮助说明 | 全员 |
-
-> `*` 当 `.env` 中 `ADMIN_KOOK_IDS` 留空时，频道内所有成员均可使用全部指令；填写管理员 KOOK ID 后，`remove` / `pause` / `resume` 仅允许管理员执行。
-
----
-
-## 复盘建议引擎与未来 LLM 扩展指南
-
-通过 `.env` 的 `ADVICE_MODE` 控制战绩图底部的个人复盘建议板块：
-
-- `rules`（默认）：内置 `RuleBasedAdviceProvider`，基于客观战斗与生存数据（伤害、淘汰、救援、存活阶段、毒圈/离队信号、决赛圈道具使用等）为每位监控好友生成 1–2 个短标签与简短中文建议，**零外部费用与网络延迟**。
-- `off`：使用 `NoopAdviceProvider`，关闭建议计算并在战绩图中隐藏复盘板块。
-- `llm`：**v1 预留占位模式**。v1 **不包含任何外部 LLM HTTP 调用**；若配置为 `llm`，启动时会打印清晰警告并使用 `ReservedLlmAdviceProvider` 安全回退到内置规则引擎，不影响正常播报。
-
-### 如何在未来版本接入自定义 LLM `AdviceProvider`
-
-所有核心类型定义在 [`src/advice/types.ts`](src/advice/types.ts)，工厂注册位于 [`src/advice/factory.ts`](src/advice/factory.ts)。无需改动轮询管线或卡片渲染模板，只需两步：
-
-1. 新建实现类（如 `src/advice/llm-provider.ts`）实现 `AdviceProvider` 接口：
-
-```ts
-import type { AdviceProvider, MatchAdviceContext, PlayerAdvice } from './types.js';
-
-export class CustomLlmAdviceProvider implements AdviceProvider {
-  readonly name = 'llm';
-
-  async generate(context: MatchAdviceContext): Promise<PlayerAdvice[]> {
-    // context 仅包含脱敏后的客观战绩、趣味彩蛋与规则信号（match / squad / highlights / ruleFindings）
-    // 调用你的大模型 API，并确保超时/失败时回退到 RuleBasedAdviceProvider
-    return [];
-  }
-}
-```
-
-2. 在 `src/advice/factory.ts` 的 `createAdviceProvider(mode, logger)` 中将 `case 'llm':` 替换为你的实现类即可。
-
-> **重要内容边界约束**：无论规则引擎还是未来接入的 LLM Provider，**严禁**在提示词、规则文案或输出建议中提及、推断或暗示任何外挂、作弊、封禁相关内容，复盘建议必须严格聚焦于团队配合、交战节奏、走位转移与道具使用等客观技战术维度。
-
----
-
-## 环境变量完整参考
-
-| 变量名 | 必填 | 默认值 | 说明 |
-|---|---|---|---|
-| `KOOK_BOT_TOKEN` | 是 | — | KOOK 机器人 Token |
-| `KOOK_CHANNEL_ID` | 是 | — | 推送战绩与监听指令的 KOOK 文字频道 ID |
-| `PUBG_API_KEY` | 是 | — | PUBG Developer API Key |
-| `PUBG_PLATFORM` | 否 | `steam` | 默认平台：`steam` / `kakao` / `xbox` / `psn` |
-| `INTERACTION_MODE` | 否 | `push_only` | `push_only`（Mode A）或 `interactive`（Mode B） |
-| `ADVICE_MODE` | 否 | `rules` | `rules` / `off` / `llm`（v1 回退至 `rules`） |
-| `POLL_INTERVAL_SEC` | 否 | `120` | 定时轮询间隔（秒，正整数） |
-| `MAX_MATCH_AGE_MINUTES` | 否 | `60` | 超过该结束时长的旧对局自动跳过（分钟） |
-| `INCLUDE_IBR` | 否 | `true` | 是否播报街机「激战模式」（Intense Battle Royale，含 `ibr`/`ibr-fpp`），独立于 `INCLUDE_ARCADE`（默认开启，不会顺带放行死斗/训练场） |
-| `INCLUDE_ARCADE` | 否 | `false` | 是否播报其他街机/死斗（TDM）/训练场模式 |
-| `INCLUDE_CUSTOM` | 否 | `false` | 是否播报自定义房间对局 |
-| `ADMIN_KOOK_IDS` | 否 | 空 | Mode B 管理员 KOOK ID（逗号分隔；空则全员可用） |
-| `DB_PATH` | 否 | `./data/bot.sqlite` | SQLite 数据库文件路径 |
-| `PLAYERS_FILE_PATH` | 否 | `./data/players.json` | 玩家列表 JSON 文件路径（存在时优先于 `SEED_PLAYERS`） |
-| `SEED_PLAYERS` | 否 | 空 | 初始玩家名单（CSV 或 JSON 数组） |
-| `PUBG_HTTP_PROXY` | 否 | 空 | PUBG API 与 Telemetry 专用 HTTP/HTTPS 代理 |
-| `HTTPS_PROXY` | 否 | 空 | 备选代理（仅在 `PUBG_HTTP_PROXY` 未设置时生效） |
-| `BROWSER_IDLE_TIMEOUT_SEC` | 否 | `60` | Playwright Chromium 空闲自动关闭超时（秒） |
-| `TZ` | 否 | `Asia/Shanghai` | 对局结束时间与日志显示时区（也支持 `TIMEZONE` 覆盖） |
-| `LOG_LEVEL` | 否 | `info` | 日志级别：`fatal`/`error`/`warn`/`info`/`debug`/`trace`/`silent` |
-| `UPDATE_CHECK_ENABLED` | 否 | `true` | 是否开启 GitHub 仓库 `package.json` 版本自动更新检测（发现新版本后在频道提示一次并附最新 Release 链接） |
-| `UPDATE_CHECK_REPO` | 否 | `Lord2333/KookPUBGBot` | 用于检测新版本的 GitHub 仓库（`owner/repo` 格式） |
-| `UPDATE_CHECK_BRANCH` | 否 | `main` | 检测 `package.json` 所使用的 GitHub 分支 |
-| `UPDATE_CHECK_INTERVAL_HOURS` | 否 | `6` | 定时检查新版本的间隔（小时，正整数） |
-
----
-
-## 本地开发与战绩卡片预览
-
-需要 **Node.js >= 22.0.0**。
-
-```bash
-# 安装依赖
-npm install
-
-# 安装 Playwright Chromium（若本机尚未安装系统 Chromium）
-npx playwright install chromium
-
-# 使用模拟吃鸡对局本地渲染战绩卡片（输出 ./preview-card.png）
-npm run preview:card
-
-# 一次渲染全部三种三级头吃鸡主角顶部背景效果（吃鸡 / 第 2 名遗憾 / 5 分钟内落地成盒）
-npm run preview:card -- --all
-
-# 运行 TypeScript 编译与全部测试
-npm run build
-npm test
-
-# 本地热重载开发运行（自动加载项目根目录 .env 并静默 ExperimentalWarning）
-npm run dev
-```
-
-执行 `npm run preview:card` 后会在项目根目录生成 `preview-card.png`（`--all` 还会生成 `preview-card-runner-up.png` 与 `preview-card-early-death.png`，均已加入 `.gitignore`），可直接打开检查中文字体、三级头鸡顶部特效、数值对齐、高光彩蛋与复盘建议排版效果。
-
----
-
-## 常见问题（FAQ）
-
-- **首次启动或新增玩家后为什么没有立刻推送历史对局？**
-  这是预期设计：新玩家首次进入监控时会先将其近期历史 `match_id` 标记为 `baselined`，避免过去 14 天的旧战绩刷屏。若想立刻测试发图效果，在 Mode B 中使用 `!pubg last <PUBG_ID>` 即可强制生成并推送最近一局。
-- **朋友刚打完一局，多久能收到战报？**
-  PUBG 官方 API 通常在整场对局结束（不是个人早退，而是整局吃鸡结算）后约 1–3 分钟入库，加上默认 120 秒轮询周期，一般在整局结束后 2–5 分钟内送达。
-- **为什么战绩图底部提示「本局遥测暂不可用」？**
-  当 PUBG Telemetry CDN 临时不可达、遥测缺失或单局文件超过 80 MB 安全上限时，机器人会自动降级跳过彩蛋统计，确保基础战绩图仍能正常送达。
+本项目基于 [MIT License](LICENSE) 开源。
