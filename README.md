@@ -174,7 +174,7 @@ PUBG_HTTP_PROXY=http://host.docker.internal:7890
 
 ---
 
-## Mode B 频道指令清单（全部 10 条）
+## Mode B 频道指令清单（全部 11 条）
 
 仅在 `INTERACTION_MODE=interactive` 时生效，且仅响应 `KOOK_CHANNEL_ID` 频道内普通成员发送的消息（自动忽略其他频道、私信及 Bot 消息）：
 
@@ -186,6 +186,7 @@ PUBG_HTTP_PROXY=http://host.docker.internal:7890
 | `!pubg remove <PUBG_ID>` | 将指定玩家移出监控名单（停用） | 全员 / 管理员* |
 | `!pubg list` | 查看当前监控玩家列表（含备注、平台、是否绑定）及自动推送状态 | 全员 |
 | `!pubg last [PUBG_ID]` | 手动拉取并推送最新一局战绩图（省略 `<PUBG_ID>` 时查询发送者绑定的账号；允许重发已推送过的对局） | 全员 |
+| `!pubg start` | 开打时手动立即切换至高频检测模式（按 `POLL_INTERVAL_SEC`，默认 2 分钟/次；若连续 `POLL_ACTIVE_IDLE_MINUTES` 分钟无新对局结束自动恢复计划频率） | 全员 |
 | `!pubg pause` | 暂停定时自动推送（持久化到 SQLite，不影响手动 `!pubg last`） | 全员 / 管理员* |
 | `!pubg resume` | 恢复定时自动推送 | 全员 / 管理员* |
 | `!pubg status` | 以 Markdown 富文本查看运行状态（本次运行时长、PUBG API 连通性与延迟、当前检测频率/计划档位、交互模式、自动推送状态、监控人数、已推送场数、建议模式、上次轮询时间） | 全员 |
@@ -203,7 +204,7 @@ PUBG_HTTP_PROXY=http://host.docker.internal:7890
 
 - **键（Key）**：标准 5 位 cron 表达式（`分 时 日 月 周`，按 `TZ` 时区解析；周几中 `0` 和 `7` 均表示周日，也支持 `1-5`、`0,6`、`SAT,SUN` 等写法）；**每条规则从触发时间点一直生效到下一条规则开始**（天然支持跨午夜）。
 - **值（Value）**：检测间隔，纯数字默认单位为**分钟**（如 `"30"` 表示 30 分钟），也支持显式后缀 `s`/`m`/`h`（如 `"120s"`、`"10m"`、`"1h"`）。
-- **开黑自动加速与回落**：在任意慢速时段内，只要检测到新完成的对局，Bot 会立即切换为 `POLL_INTERVAL_SEC`（默认 `120` 秒 = 2 分钟）高频检测；若连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 `16` 分钟）没有新对局结束，则自动恢复为当前时间段的计划频率。
+- **开黑自动/手动加速与回落**：在任意慢速时段内，只要检测到新完成的对局，或在 Mode B 频道中手动发送 `!pubg start`，Bot 都会立即切换为 `POLL_INTERVAL_SEC`（默认 `120` 秒 = 2 分钟）高频检测；若连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 `26` 分钟，覆盖完整一局约 24 分钟的 PUBG 对局）没有新对局结束，则自动恢复为当前时间段的计划频率。
 
 示例配置（`.env` 或 `data/poll-schedule.json`）：
 
@@ -275,10 +276,10 @@ export class CustomLlmAdviceProvider implements AdviceProvider {
 | `PUBG_PLATFORM` | 否 | `steam` | 默认平台：`steam` / `kakao` / `xbox` / `psn` |
 | `INTERACTION_MODE` | 否 | `push_only` | `push_only`（Mode A）或 `interactive`（Mode B） |
 | `ADVICE_MODE` | 否 | `rules` | `rules` / `off` / `llm`（v1 回退至 `rules`） |
-| `POLL_INTERVAL_SEC` | 否 | `120` | 基础轮询间隔（秒，正整数）；启用 `POLL_SCHEDULE` 时作为完局后的高频检测间隔 |
+| `POLL_INTERVAL_SEC` | 否 | `120` | 基础轮询间隔（秒，正整数）；启用 `POLL_SCHEDULE` 时作为完局或 `!pubg start` 后的高频检测间隔 |
 | `POLL_SCHEDULE` | 否 | 空 | 分时段动态检测计划表 JSON（`{"cron":"分钟"}`），留空则按 `POLL_INTERVAL_SEC` 固定轮询 |
 | `POLL_SCHEDULE_FILE_PATH` | 否 | `./data/poll-schedule.json` | 计划表 JSON 文件路径（存在时优先于 `POLL_SCHEDULE`，示例见 `data/poll-schedule.example.json`） |
-| `POLL_ACTIVE_IDLE_MINUTES` | 否 | `16` | 完局进入高频检测后，连续无新对局自动恢复计划频率的空闲时长（分钟） |
+| `POLL_ACTIVE_IDLE_MINUTES` | 否 | `26` | 进入高频检测后，连续无新对局自动恢复计划频率的空闲时长（分钟，默认 26 分钟覆盖完整单局） |
 | `MAX_MATCH_AGE_MINUTES` | 否 | `60` | 超过该结束时长的旧对局自动跳过（分钟） |
 | `INCLUDE_IBR` | 否 | `true` | 是否播报街机「激战模式」（Intense Battle Royale，含 `ibr`/`ibr-fpp`），独立于 `INCLUDE_ARCADE`（默认开启，不会顺带放行死斗/训练场） |
 | `INCLUDE_ARCADE` | 否 | `false` | 是否播报其他街机/死斗（TDM）/训练场模式 |

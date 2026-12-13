@@ -40,7 +40,7 @@ describe('loadConfig', () => {
       pollIntervalSec: 120,
       pollSchedule: [],
       pollScheduleFilePath: './data/poll-schedule.json',
-      pollActiveIdleMinutes: 16,
+      pollActiveIdleMinutes: 26,
       maxMatchAgeMinutes: 60,
       includeIbr: true,
       includeArcade: false,

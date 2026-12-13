@@ -101,7 +101,7 @@ function makeConfig(dbPath: string, overrides: Partial<AppConfig> = {}): AppConf
     pollIntervalSec: 120,
     pollSchedule: [],
     pollScheduleFilePath: './data/poll-schedule.json',
-    pollActiveIdleMinutes: 16,
+    pollActiveIdleMinutes: 26,
     maxMatchAgeMinutes: 60,
     includeIbr: true,
     includeArcade: false,
@@ -1143,7 +1143,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
             { cron: '0 1 * * *', intervalSec: 3600 },
             { cron: '0 18 * * *', intervalSec: 300 },
           ],
-          pollActiveIdleMinutes: 16,
+          pollActiveIdleMinutes: 26,
         }),
         {
           logger,
@@ -1174,6 +1174,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(onlineMsg).toContain('`5 分钟`');
       expect(onlineMsg).toContain('`0 18 * * *`');
       expect(onlineMsg).toContain('`2026-12-12 20:00:00`');
+      expect(onlineMsg).toContain('!pubg start');
       expect(onlineMsg).toContain('!pubg status');
 
       // Advance clock 3m 25s, then emit !pubg status over WebSocket
@@ -1205,6 +1206,50 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(statusMsg).toContain('**本次运行时长**：`3 分 25 秒`');
       expect(statusMsg).toContain('**PUBG API 连通性**：✅ 正常 · 延迟 `128 ms`（直连）');
       expect(statusMsg).toContain('**当前检测频率**：`5 分钟`');
+
+      // Emit !pubg start -> switches live poller immediately to 2-min fast polling for 26 min
+      ws.emitFrame({
+        s: 0,
+        sn: 2,
+        d: {
+          channel_type: 'GROUP',
+          type: 9,
+          target_id: 'chan-pubg-1',
+          author_id: 'user-42',
+          content: '!pubg start',
+          msg_id: 'msg-start-live',
+          msg_timestamp: Date.now(),
+          extra: { type: 9, author: { id: 'user-42', username: 'Player42', bot: false } },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(kookClient.sendChannelMessage).toHaveBeenCalledTimes(3);
+      const startReply = kookClient.sendChannelMessage.mock.calls[2]![1] as string;
+      expect(startReply).toContain('已切换至高频检测模式');
+      expect(startReply).toContain('`2 分钟`');
+      expect(startReply).toContain('`26` 分钟');
+
+      // Follow-up !pubg status now reports active_boost (2 min fast polling)
+      ws.emitFrame({
+        s: 0,
+        sn: 3,
+        d: {
+          channel_type: 'GROUP',
+          type: 9,
+          target_id: 'chan-pubg-1',
+          author_id: 'user-42',
+          content: '!pubg status',
+          msg_id: 'msg-status-after-start',
+          msg_timestamp: Date.now(),
+          extra: { type: 9, author: { id: 'user-42', username: 'Player42', bot: false } },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(kookClient.sendChannelMessage).toHaveBeenCalledTimes(4);
+      const boostedStatusMsg = kookClient.sendChannelMessage.mock.calls[3]![1] as string;
+      expect(boostedStatusMsg).toContain('**当前检测频率**：`2 分钟`（🔥 对局活跃加速');
 
       await app.stop();
       activeApps.pop();

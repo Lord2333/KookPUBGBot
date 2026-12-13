@@ -86,6 +86,7 @@ interface TestHarness {
   poller: {
     bootstrapPlayerMatches: ReturnType<typeof vi.fn>;
     getScheduleStatus: ReturnType<typeof vi.fn>;
+    activateFastPolling: ReturnType<typeof vi.fn>;
   };
   logger: ReturnType<typeof createSilentLogger>;
   handler: KookCommandHandler;
@@ -153,18 +154,26 @@ describe('KookCommandHandler', () => {
       ),
     };
 
+    const defaultScheduleStatus = {
+      mode: 'fixed' as const,
+      currentIntervalSec: 120,
+      fastIntervalSec: 120,
+      activeIdleMinutes: 26,
+      scheduledIntervalSec: null,
+      activeCron: null,
+      boostExpiresAtMs: null,
+      boostRemainingSec: null,
+      nextTransitionAtMs: null,
+    };
+
     const poller = {
       bootstrapPlayerMatches: vi.fn((matchIds: string[]) => matchStore.baselineMatches(matchIds)),
-      getScheduleStatus: vi.fn(() => ({
-        mode: 'fixed' as const,
-        currentIntervalSec: 120,
-        fastIntervalSec: 120,
-        activeIdleMinutes: 16,
-        scheduledIntervalSec: null,
-        activeCron: null,
-        boostExpiresAtMs: null,
-        boostRemainingSec: null,
-        nextTransitionAtMs: null,
+      getScheduleStatus: vi.fn(() => defaultScheduleStatus),
+      activateFastPolling: vi.fn(() => ({
+        activated: false,
+        alreadyActive: false,
+        rescheduled: false,
+        status: defaultScheduleStatus,
       })),
     };
 
@@ -1067,7 +1076,70 @@ describe('KookCommandHandler', () => {
       expect(h.matchStore.isAutoPushPaused()).toBe(false);
     });
 
-    it('returns help listing all 10 subcommands', async () => {
+    it('supports !pubg start for all members: activates fast polling, refreshes active window, handles fixed mode, and warns when paused', async () => {
+      const h = createHarness({ adminKookIds: ['admin-only'] });
+
+      // 1. Fixed mode (no schedule)
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-start-fixed', author_id: 'member-1', content: '!pubg start' }),
+      );
+      expect(h.poller.activateFastPolling).toHaveBeenCalledTimes(1);
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('固定 `2 分钟`');
+
+      // 2. Scheduled mode -> switches immediately to 2-min fast polling (26 min idle timeout)
+      h.poller.activateFastPolling.mockReturnValueOnce({
+        activated: true,
+        alreadyActive: false,
+        rescheduled: true,
+        status: {
+          mode: 'active_boost',
+          currentIntervalSec: 120,
+          fastIntervalSec: 120,
+          activeIdleMinutes: 26,
+          scheduledIntervalSec: 1800,
+          activeCron: '30 13 * * 1-5',
+          boostExpiresAtMs: Date.now() + 26 * 60_000,
+          boostRemainingSec: 26 * 60,
+          nextTransitionAtMs: null,
+        },
+      });
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-start-1', author_id: 'member-1', content: '!pubg start' }),
+      );
+      const reply1 = h.kookClient.sendChannelMessage.mock.calls[1]?.[1] as string;
+      expect(reply1).toContain('已切换至高频检测模式');
+      expect(reply1).toContain('`2 分钟`');
+      expect(reply1).toContain('`26` 分钟');
+      expect(reply1).toContain('`30 分钟`');
+
+      // 3. Repeat !pubg start while already active + auto-push paused -> refreshes window and warns about pause
+      h.matchStore.setAutoPushPaused(true);
+      h.poller.activateFastPolling.mockReturnValueOnce({
+        activated: true,
+        alreadyActive: true,
+        rescheduled: true,
+        status: {
+          mode: 'active_boost',
+          currentIntervalSec: 120,
+          fastIntervalSec: 120,
+          activeIdleMinutes: 26,
+          scheduledIntervalSec: 1800,
+          activeCron: '30 13 * * 1-5',
+          boostExpiresAtMs: Date.now() + 26 * 60_000,
+          boostRemainingSec: 26 * 60,
+          nextTransitionAtMs: null,
+        },
+      });
+      await h.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-start-2', author_id: 'member-1', content: '!pubg start' }),
+      );
+      const reply2 = h.kookClient.sendChannelMessage.mock.calls[2]?.[1] as string;
+      expect(reply2).toContain('已刷新高频检测窗口');
+      expect(reply2).toContain('暂停状态');
+      expect(reply2).toContain('!pubg resume');
+    });
+
+    it('returns help listing all 11 subcommands', async () => {
       const h = createHarness();
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-h1', content: '!pubg help' }));
 
@@ -1079,6 +1151,7 @@ describe('KookCommandHandler', () => {
         'remove',
         'list',
         'last',
+        'start',
         'pause',
         'resume',
         'status',

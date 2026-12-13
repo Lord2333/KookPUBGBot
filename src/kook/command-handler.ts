@@ -1,7 +1,11 @@
 import type { AppConfig } from '../config/env.js';
 import type { MatchProcessor } from '../pipeline/match-processor.js';
 import { formatIntervalChinese } from '../pipeline/poll-schedule.js';
-import type { MatchPoller, PollScheduleStatus } from '../pipeline/poller.js';
+import type {
+  ActivateFastPollingResult,
+  MatchPoller,
+  PollScheduleStatus,
+} from '../pipeline/poller.js';
 import {
   PubgApiError,
   PubgNotFoundError,
@@ -43,6 +47,7 @@ export interface KookCommandHandlerOptions {
   matchProcessor: Pick<MatchProcessor, 'processMatch'>;
   poller: Pick<MatchPoller, 'bootstrapPlayerMatches'> & {
     getScheduleStatus?: () => PollScheduleStatus;
+    activateFastPolling?: () => ActivateFastPollingResult;
   };
   config: KookCommandHandlerConfig;
   logger?: LoggerLike;
@@ -330,6 +335,9 @@ export class KookCommandHandler {
         return;
       case 'last':
         await this.handleLast(event, authorId, parsed.argsRaw);
+        return;
+      case 'start':
+        await this.handleStart(event);
         return;
       case 'pause':
         await this.handlePause(event, authorId);
@@ -845,6 +853,43 @@ export class KookCommandHandler {
     await this.replySafely(event, lines.join('\n'), 'status_ok');
   }
 
+  private async handleStart(event: KookEventPayload): Promise<void> {
+    const paused = this.matchStore.isAutoPushPaused();
+    const pausedWarning = paused
+      ? '\n> ⚠️ 注意：当前自动推送处于暂停状态，请先执行 `!pubg resume` 恢复推送。'
+      : '';
+
+    if (!this.poller.activateFastPolling) {
+      await this.replySafely(
+        event,
+        `⚡ 当前已处于默认高频检测模式。${pausedWarning}`,
+        'start_fixed',
+      );
+      return;
+    }
+
+    const result = this.poller.activateFastPolling();
+    const currentText = formatIntervalChinese(result.status.currentIntervalSec);
+    if (!result.activated) {
+      await this.replySafely(
+        event,
+        `⚡ 当前未启用分时段计划表，机器人已处于固定 \`${currentText}\` 高频检测模式。${pausedWarning}`,
+        'start_fixed',
+      );
+      return;
+    }
+
+    const idleMins = result.status.activeIdleMinutes;
+    const scheduledText = formatIntervalChinese(
+      result.status.scheduledIntervalSec ?? result.status.currentIntervalSec,
+    );
+    const headline = result.alreadyActive
+      ? `🔥 已刷新高频检测窗口：保持每 \`${currentText}\` 检测一次（若连续 \`${idleMins}\` 分钟无新对局结束，将自动恢复当前时段计划 \`${scheduledText}\`）。`
+      : `🔥 已切换至高频检测模式：每 \`${currentText}\` 检测一次（若连续 \`${idleMins}\` 分钟无新对局结束，将自动恢复当前时段计划 \`${scheduledText}\`）。`;
+
+    await this.replySafely(event, `${headline}${pausedWarning}`, 'start_ok');
+  }
+
   private async handleHelp(event: KookEventPayload): Promise<void> {
     const lines = [
       'PUBG 战绩机器人指令说明：',
@@ -854,9 +899,10 @@ export class KookCommandHandler {
       '- `!pubg remove <PUBG_ID>`：将玩家移出监控名单',
       '- `!pubg list`：查看当前监控名单与推送状态',
       '- `!pubg last [PUBG_ID]`：手动查询并推送最新一局战绩图（不填 ID 使用已绑定账号）',
+      '- `!pubg start`：开打时手动切换至高频检测模式（2 分钟/次，连续无新对局后自动恢复计划频率）',
       '- `!pubg pause`：暂停定时自动推送',
       '- `!pubg resume`：恢复定时自动推送',
-      '- `!pubg status`：查看机器人运行状态',
+      '- `!pubg status`：查看机器人运行状态（运行时长、PUBG API 延迟与当前检测频率）',
       '- `!pubg help`：显示本帮助信息',
     ];
     if (this.config.adminKookIds.length > 0) {

@@ -1439,7 +1439,7 @@ describe('MatchProcessor & MatchPoller', () => {
     expect(pushedOrder).toEqual(['match-ibr-1952', 'match-ibr-1955']);
   });
 
-  it('follows dynamic cron poll schedule, wakes up right on slot transitions, boosts to 2 min after a completed match, and reverts after 16 idle minutes', async () => {
+  it('follows dynamic cron poll schedule, wakes up right on slot transitions, boosts to 2 min after a completed match, and reverts after 26 idle minutes', async () => {
     vi.useFakeTimers();
     // Saturday 2026-12-12 13:20 CST (morning 30m slot, 10m before weekend afternoon 13:30 10m slot)
     const startMs = Date.parse('2026-12-12T13:20:00+08:00');
@@ -1458,7 +1458,6 @@ describe('MatchProcessor & MatchPoller', () => {
       pollIntervalSec: 120,
       pollSchedule: schedule,
       timezone: 'Asia/Shanghai',
-      activeIdleMinutes: 16,
       runImmediatelyOnStart: false,
     });
     h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
@@ -1466,6 +1465,7 @@ describe('MatchProcessor & MatchPoller', () => {
     expect(h.poller.getScheduleStatus()).toMatchObject({
       mode: 'scheduled',
       currentIntervalSec: 1800,
+      activeIdleMinutes: 26,
       activeCron: '0 8 * * *',
     });
 
@@ -1518,29 +1518,97 @@ describe('MatchProcessor & MatchPoller', () => {
       activeCron: '30 13 * * 0,6',
     });
 
-    // During the next 16 minutes (13:32..13:46), fast polling runs every 2 minutes (8 polls)
-    for (let step = 1; step <= 8; step += 1) {
+    // During the next 26 minutes (13:32..13:56), fast polling runs every 2 minutes (13 polls)
+    for (let step = 1; step <= 13; step += 1) {
       await vi.advanceTimersByTimeAsync(120_000);
       expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(1 + step);
     }
 
-    // At 13:46 (16 min elapsed with no new match), boost expires -> reverts to 10-min weekend slot!
+    // At 13:56 (26 min elapsed with no new match), boost expires -> reverts to 10-min weekend slot!
     expect(h.poller.getScheduleStatus()).toMatchObject({
       mode: 'scheduled',
       currentIntervalSec: 600,
       activeCron: '30 13 * * 0,6',
     });
 
-    // Advancing 9 minutes (to 13:55) must NOT poll yet
+    // Advancing 9 minutes (to 14:05) must NOT poll yet
     await vi.advanceTimersByTimeAsync(9 * 60_000);
-    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(9);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(14);
 
-    // Advancing 1 more minute (to 13:56, 10 min after 13:46) triggers the scheduled poll
+    // Advancing 1 more minute (to 14:06, 10 min after 13:56) triggers the scheduled poll
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(10);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(15);
 
     await h.poller.stop();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('manually switches from slow schedule to 2-min fast polling immediately via activateFastPolling() (!pubg start), refreshes window on repeat, and reverts after 26 idle minutes', async () => {
+    vi.useFakeTimers();
+    // Monday 2026-12-14 02:00 CST (60m late-night slot)
+    const startMs = Date.parse('2026-12-14T02:00:00+08:00');
+    vi.setSystemTime(startMs);
+
+    const h = createHarness({
+      nowMs: () => Date.now(),
+      pollIntervalSec: 120,
+      pollSchedule: [
+        { cron: '0 1 * * *', intervalSec: 3600 },
+        { cron: '0 8 * * *', intervalSec: 1800 },
+      ],
+      timezone: 'Asia/Shanghai',
+      runImmediatelyOnStart: false,
+    });
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+    h.mocks.fetchPlayersByIds.mockResolvedValue([
+      { accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: [] },
+    ]);
+
+    h.poller.start();
+    // 5 minutes pass inside the 60m sleep; no poll yet
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(0);
+
+    // User runs !pubg start -> immediately reschedules sleep timer from 55m down to 2m!
+    const firstActivation = h.poller.activateFastPolling();
+    expect(firstActivation.activated).toBe(true);
+    expect(firstActivation.alreadyActive).toBe(false);
+    expect(firstActivation.rescheduled).toBe(true);
+    expect(firstActivation.status).toMatchObject({
+      mode: 'active_boost',
+      currentIntervalSec: 120,
+      scheduledIntervalSec: 3600,
+      activeIdleMinutes: 26,
+    });
+
+    // After 2 minutes (02:07), fast poll fires!
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(1);
+
+    // Calling activateFastPolling again refreshes the 26-minute window
+    const repeatActivation = h.poller.activateFastPolling();
+    expect(repeatActivation.activated).toBe(true);
+    expect(repeatActivation.alreadyActive).toBe(true);
+
+    // 13 fast polls over the refreshed 26-minute window (02:09..02:33)
+    for (let step = 1; step <= 13; step += 1) {
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(1 + step);
+    }
+
+    // At 02:33 (26 min idle since 02:07), automatically reverts to 60-minute night schedule!
+    expect(h.poller.getScheduleStatus()).toMatchObject({
+      mode: 'scheduled',
+      currentIntervalSec: 3600,
+      activeCron: '0 1 * * *',
+    });
+
+    await h.poller.stop();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Fixed-interval poller (no schedule) reports activated: false
+    const fixed = createHarness({ pollIntervalSec: 120, runImmediatelyOnStart: false });
+    expect(fixed.poller.activateFastPolling().activated).toBe(false);
   });
 
   it('does not trigger active fast-poll boost when discovered candidate matches are skipped as old or unsupported mode', async () => {
@@ -1553,7 +1621,7 @@ describe('MatchProcessor & MatchPoller', () => {
       pollIntervalSec: 120,
       pollSchedule: [{ cron: '0 8 * * *', intervalSec: 1800 }],
       timezone: 'Asia/Shanghai',
-      activeIdleMinutes: 16,
+      activeIdleMinutes: 26,
       runImmediatelyOnStart: false,
     });
     h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });

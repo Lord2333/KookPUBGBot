@@ -109,7 +109,7 @@ export function buildStartupOnlineMessage(input: StartupOnlineNoticeInput): stri
 
   if (input.interactionMode === 'interactive') {
     lines.push(
-      '> 发送 `!pubg status` 可查看本次运行时长与 PUBG API 延迟，发送 `!pubg help` 查看全部指令。',
+      '> 开打可发送 `!pubg start` 立即切换高频检测，发送 `!pubg status` 查看实时状态与延迟，`!pubg help` 查看全部指令。',
     );
   }
 

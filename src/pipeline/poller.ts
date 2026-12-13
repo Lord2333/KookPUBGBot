@@ -28,6 +28,13 @@ export interface PollScheduleStatus {
   nextTransitionAtMs: number | null;
 }
 
+export interface ActivateFastPollingResult {
+  activated: boolean;
+  alreadyActive: boolean;
+  rescheduled: boolean;
+  status: PollScheduleStatus;
+}
+
 export interface MatchPollerOptions {
   rosterStore: Pick<RosterStore, 'listActive' | 'updatePubgName'>;
   matchStore: Pick<
@@ -46,7 +53,7 @@ export interface MatchPollerOptions {
 }
 
 const DEFAULT_TIMEZONE = 'Asia/Shanghai';
-const DEFAULT_ACTIVE_IDLE_MINUTES = 16;
+const DEFAULT_ACTIVE_IDLE_MINUTES = 26;
 const MIN_DYNAMIC_DELAY_MS = 1_000;
 
 const NOOP_LOGGER: PipelineLogger = {
@@ -109,6 +116,46 @@ export class MatchPoller {
   bootstrapPlayerMatches(matchIds: string[]): number {
     const cleaned = matchIds.map((id) => id.trim()).filter((id) => id.length > 0);
     return this.matchStore.baselineMatches(cleaned);
+  }
+
+  activateFastPolling(): ActivateFastPollingResult {
+    if (this.compiledSchedule.length === 0) {
+      return {
+        activated: false,
+        alreadyActive: false,
+        rescheduled: false,
+        status: this.getScheduleStatus(),
+      };
+    }
+
+    const now = this.nowMs();
+    const alreadyActive = this.activeBoostExpiresAtMs !== null && now < this.activeBoostExpiresAtMs;
+    this.activeBoostExpiresAtMs = now + this.activeIdleMinutes * 60_000;
+
+    let rescheduled = false;
+    if (this.running && !this.stopRequested && this.inFlightPoll === null) {
+      this.scheduleNextPoll();
+      rescheduled = true;
+    }
+
+    this.logger.info(
+      {
+        alreadyActive,
+        rescheduled,
+        fastIntervalSec: this.pollIntervalSec,
+        activeIdleMinutes: this.activeIdleMinutes,
+      },
+      alreadyActive
+        ? 'Manually extended fast active-gaming polling window'
+        : 'Manually activated fast active-gaming polling',
+    );
+
+    return {
+      activated: true,
+      alreadyActive,
+      rescheduled,
+      status: this.getScheduleStatus(),
+    };
   }
 
   getScheduleStatus(): PollScheduleStatus {

@@ -310,7 +310,7 @@ const rawEnvSchema = z.object({
     (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
     z.string().default('./data/poll-schedule.json'),
   ),
-  POLL_ACTIVE_IDLE_MINUTES: positiveIntEnvSchema('POLL_ACTIVE_IDLE_MINUTES', 16),
+  POLL_ACTIVE_IDLE_MINUTES: positiveIntEnvSchema('POLL_ACTIVE_IDLE_MINUTES', 26),
   MAX_MATCH_AGE_MINUTES: positiveIntEnvSchema('MAX_MATCH_AGE_MINUTES', 60),
   INCLUDE_IBR: booleanEnvSchema('INCLUDE_IBR', true),
   INCLUDE_ARCADE: booleanEnvSchema('INCLUDE_ARCADE', false),
