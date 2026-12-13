@@ -99,6 +99,9 @@ function makeConfig(dbPath: string, overrides: Partial<AppConfig> = {}): AppConf
     interactionMode: 'push_only',
     adviceMode: 'rules',
     pollIntervalSec: 120,
+    pollSchedule: [],
+    pollScheduleFilePath: './data/poll-schedule.json',
+    pollActiveIdleMinutes: 16,
     maxMatchAgeMinutes: 60,
     includeIbr: true,
     includeArcade: false,
@@ -110,6 +113,7 @@ function makeConfig(dbPath: string, overrides: Partial<AppConfig> = {}): AppConf
     browserIdleTimeoutSec: 60,
     timezone: 'Asia/Shanghai',
     logLevel: 'silent',
+    startupNotifyEnabled: false,
     updateCheckEnabled: false,
     updateCheckRepo: 'Lord2333/KookPUBGBot',
     updateCheckBranch: 'main',
@@ -134,6 +138,12 @@ function makeMockClients() {
     openTelemetryStream: vi.fn(async (_url: string): Promise<ReadableStream<Uint8Array>> => {
       throw new Error('Unexpected openTelemetryStream call');
     }),
+    checkApiStatus: vi.fn(async () => ({
+      ok: true,
+      latencyMs: 128,
+      httpStatus: 200,
+      proxyEnabled: false,
+    })),
     close: vi.fn(async (): Promise<void> => {}),
   };
 
@@ -1036,7 +1046,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       const updateCheckFetch = vi.fn(async (url: string | URL) => {
         fetchCalls.push(String(url));
-        return new Response(JSON.stringify({ name: 'kook-pubg-bot', version: '1.0.2' }), {
+        return new Response(JSON.stringify({ name: 'kook-pubg-bot', version: '1.0.3' }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
@@ -1074,8 +1084,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         string,
       ];
       expect(chanId).toBe('chan-pubg-1');
-      expect(msg).toContain('v1.0.1');
       expect(msg).toContain('v1.0.2');
+      expect(msg).toContain('v1.0.3');
       expect(msg).toContain('https://github.com/Lord2333/KookPUBGBot/releases/latest');
 
       await app1.stop();
@@ -1109,6 +1119,120 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(boot2.kookClient.sendChannelMessage).not.toHaveBeenCalled();
 
       await app2.stop();
+      activeApps.pop();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('sends KMarkdown startup online notice on boot, survives KOOK notification error cleanly, and wires uptime + PUBG latency into !pubg status', async () => {
+      vi.useFakeTimers();
+      // Saturday 2026-12-12 20:00:00 CST (evening 5m schedule slot)
+      const startMs = Date.parse('2026-12-12T20:00:00+08:00');
+      vi.setSystemTime(startMs);
+
+      const dbPath = createTempDbPath();
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      const sockets: FakeWebSocket[] = [];
+      const logger = createSilentLogger();
+
+      const app = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'interactive',
+          startupNotifyEnabled: true,
+          pollIntervalSec: 120,
+          pollSchedule: [
+            { cron: '0 1 * * *', intervalSec: 3600 },
+            { cron: '0 18 * * *', intervalSec: 300 },
+          ],
+          pollActiveIdleMinutes: 16,
+        }),
+        {
+          logger,
+          pubgClient,
+          kookClient,
+          cardRenderer,
+          createWebSocket: (url) => {
+            const ws = new FakeWebSocket(url);
+            sockets.push(ws);
+            return ws;
+          },
+          nowMs: () => Date.now(),
+          runPollerImmediatelyOnStart: false,
+          currentVersion: '1.0.2',
+        },
+      );
+      activeApps.push(app);
+
+      await app.start();
+
+      // Startup KMarkdown notice sent to channel with version, mode, schedule, and command tip
+      expect(kookClient.sendChannelMessage).toHaveBeenCalledTimes(1);
+      const [chanId, onlineMsg] = kookClient.sendChannelMessage.mock.calls[0] as [string, string];
+      expect(chanId).toBe('chan-pubg-1');
+      expect(onlineMsg).toContain('**🚀 KookPUBGBot 已上线运行** `v1.0.2`');
+      expect(onlineMsg).toContain('---');
+      expect(onlineMsg).toContain('`interactive`');
+      expect(onlineMsg).toContain('`5 分钟`');
+      expect(onlineMsg).toContain('`0 18 * * *`');
+      expect(onlineMsg).toContain('`2026-12-12 20:00:00`');
+      expect(onlineMsg).toContain('!pubg status');
+
+      // Advance clock 3m 25s, then emit !pubg status over WebSocket
+      const ws = sockets[0]!;
+      ws.emitOpen();
+      ws.emitFrame({ s: 1, d: { code: 0, session_id: 'sess-online-status' } });
+
+      vi.setSystemTime(startMs + (3 * 60 + 25) * 1000);
+      ws.emitFrame({
+        s: 0,
+        sn: 1,
+        d: {
+          channel_type: 'GROUP',
+          type: 9,
+          target_id: 'chan-pubg-1',
+          author_id: 'user-42',
+          content: '!pubg status',
+          msg_id: 'msg-status-live',
+          msg_timestamp: Date.now(),
+          extra: { type: 9, author: { id: 'user-42', username: 'Player42', bot: false } },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(pubgClient.checkApiStatus).toHaveBeenCalledTimes(1);
+      expect(kookClient.sendChannelMessage).toHaveBeenCalledTimes(2);
+      const statusMsg = kookClient.sendChannelMessage.mock.calls[1]![1] as string;
+      expect(statusMsg).toContain('**📊 PUBG 战绩机器人运行状态** `v1.0.2`');
+      expect(statusMsg).toContain('**本次运行时长**：`3 分 25 秒`');
+      expect(statusMsg).toContain('**PUBG API 连通性**：✅ 正常 · 延迟 `128 ms`（直连）');
+      expect(statusMsg).toContain('**当前检测频率**：`5 分钟`');
+
+      await app.stop();
+      activeApps.pop();
+
+      // Startup notice failure must be non-fatal (logs warning and app still starts cleanly)
+      const failMocks = makeMockClients();
+      failMocks.kookClient.sendChannelMessage.mockRejectedValueOnce(new Error('KOOK 502'));
+      const failLogger = createSilentLogger();
+      const appFailNotice = await createApp(
+        makeConfig(createTempDbPath(), {
+          interactionMode: 'push_only',
+          startupNotifyEnabled: true,
+        }),
+        {
+          logger: failLogger,
+          pubgClient: failMocks.pubgClient,
+          kookClient: failMocks.kookClient,
+          cardRenderer: failMocks.cardRenderer,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(appFailNotice);
+      await expect(appFailNotice.start()).resolves.toBeUndefined();
+      expect(failLogger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ channelId: 'chan-pubg-1' }),
+        expect.stringContaining('startup online notification'),
+      );
+      await appFailNotice.stop();
       activeApps.pop();
       expect(vi.getTimerCount()).toBe(0);
     });

@@ -1017,6 +1017,61 @@ describe('PubgClient', () => {
     await stream.cancel();
     expect(telemetrySignals[0]).toBeInstanceOf(AbortSignal);
   });
+
+  it('probes PUBG API /status connectivity and latency with proxy support and never throws on errors', async () => {
+    let now = 1_000;
+    const calls: Array<{ url: string; init?: PubgFetchInit }> = [];
+    const fetchMock = vi.fn(async (url: string, init?: PubgFetchInit): Promise<PubgResponseLike> => {
+      calls.push({ url, init });
+      if (calls.length === 1) {
+        now += 186;
+        return jsonResponse({ data: { type: 'status', id: 'pubg-api' } }, { status: 200 });
+      }
+      if (calls.length === 2) {
+        now += 412;
+        return jsonResponse({ error: 'service unavailable' }, { status: 503 });
+      }
+      now += 5_001;
+      throw new Error('The operation was aborted due to timeout');
+    });
+
+    const client = new PubgClient({
+      apiKey: 'test-key',
+      proxyUrl: 'http://127.0.0.1:7890',
+      fetchImpl: fetchMock,
+      nowMs: () => now,
+    });
+
+    const okRes = await client.checkApiStatus();
+    expect(okRes).toEqual({
+      ok: true,
+      latencyMs: 186,
+      httpStatus: 200,
+      proxyEnabled: true,
+    });
+    expect(calls[0]!.url).toBe('https://api.pubg.com/status');
+    expect(calls[0]!.init?.dispatcher).toBeInstanceOf(ProxyAgent);
+    expect(calls[0]!.init?.headers?.Authorization).toBeUndefined();
+
+    const httpErrRes = await client.checkApiStatus();
+    expect(httpErrRes).toEqual({
+      ok: false,
+      latencyMs: 412,
+      httpStatus: 503,
+      proxyEnabled: true,
+      error: 'HTTP 503',
+    });
+
+    const netErrRes = await client.checkApiStatus(5_000);
+    expect(netErrRes).toEqual({
+      ok: false,
+      latencyMs: 5_001,
+      proxyEnabled: true,
+      error: 'The operation was aborted due to timeout',
+    });
+
+    await client.close();
+  });
 });
 
 

@@ -75,6 +75,7 @@ interface TestHarness {
   pubgClient: {
     fetchPlayersByNames: ReturnType<typeof vi.fn>;
     fetchPlayersByIds: ReturnType<typeof vi.fn>;
+    checkApiStatus: ReturnType<typeof vi.fn>;
   };
   kookClient: {
     sendChannelMessage: ReturnType<typeof vi.fn>;
@@ -84,6 +85,7 @@ interface TestHarness {
   };
   poller: {
     bootstrapPlayerMatches: ReturnType<typeof vi.fn>;
+    getScheduleStatus: ReturnType<typeof vi.fn>;
   };
   logger: ReturnType<typeof createSilentLogger>;
   handler: KookCommandHandler;
@@ -99,7 +101,14 @@ describe('KookCommandHandler', () => {
     }
   });
 
-  function createHarness(configOverrides: Partial<KookCommandHandlerConfig> = {}): TestHarness {
+  function createHarness(
+    configOverrides: Partial<KookCommandHandlerConfig> = {},
+    runtimeOverrides: {
+      startedAtMs?: () => number | null;
+      nowMs?: () => number;
+      appVersion?: string;
+    } = {},
+  ): TestHarness {
     const db = openDatabase(':memory:');
     openDbs.push(db);
     const rosterStore = new RosterStore(db);
@@ -112,6 +121,12 @@ describe('KookCommandHandler', () => {
       fetchPlayersByIds: vi.fn(
         async (_platform: PubgPlatform, _ids: string[]): Promise<PubgPlayerSummary[]> => [],
       ),
+      checkApiStatus: vi.fn(async () => ({
+        ok: true,
+        latencyMs: 142,
+        httpStatus: 200,
+        proxyEnabled: false,
+      })),
     };
 
     const kookClient = {
@@ -140,6 +155,17 @@ describe('KookCommandHandler', () => {
 
     const poller = {
       bootstrapPlayerMatches: vi.fn((matchIds: string[]) => matchStore.baselineMatches(matchIds)),
+      getScheduleStatus: vi.fn(() => ({
+        mode: 'fixed' as const,
+        currentIntervalSec: 120,
+        fastIntervalSec: 120,
+        activeIdleMinutes: 16,
+        scheduledIntervalSec: null,
+        activeCron: null,
+        boostExpiresAtMs: null,
+        boostRemainingSec: null,
+        nextTransitionAtMs: null,
+      })),
     };
 
     const logger = createSilentLogger();
@@ -163,6 +189,9 @@ describe('KookCommandHandler', () => {
       poller,
       config,
       logger,
+      ...(runtimeOverrides.startedAtMs ? { startedAtMs: runtimeOverrides.startedAtMs } : {}),
+      ...(runtimeOverrides.nowMs ? { nowMs: runtimeOverrides.nowMs } : {}),
+      ...(runtimeOverrides.appVersion ? { appVersion: runtimeOverrides.appVersion } : {}),
     });
 
     return {
@@ -962,12 +991,34 @@ describe('KookCommandHandler', () => {
   });
 
   describe('!pubg pause, resume, status, help', () => {
-    it('toggles persisted auto-push pause state and reports accurate status including unset and set lastPollAt', async () => {
-      const h = createHarness({
-        interactionMode: 'interactive',
-        adviceMode: 'rules',
-        timezone: 'Asia/Shanghai',
+    it('toggles persisted auto-push pause state and reports rich KMarkdown status including uptime, PUBG API connectivity/latency, schedule, and lastPollAt', async () => {
+      const bootMs = Date.parse('2026-12-12T10:00:00.000Z');
+      // 1 day, 2 hours, 3 minutes, 4 seconds after boot
+      let currentMs = bootMs + ((1 * 24 + 2) * 3600 + 3 * 60 + 4) * 1000;
+      const h = createHarness(
+        {
+          interactionMode: 'interactive',
+          adviceMode: 'rules',
+          timezone: 'Asia/Shanghai',
+        },
+        {
+          startedAtMs: () => bootMs,
+          nowMs: () => currentMs,
+          appVersion: '1.0.2',
+        },
+      );
+      h.poller.getScheduleStatus.mockReturnValue({
+        mode: 'active_boost',
+        currentIntervalSec: 120,
+        fastIntervalSec: 120,
+        activeIdleMinutes: 16,
+        scheduledIntervalSec: 300,
+        activeCron: '0 18 * * *',
+        boostExpiresAtMs: currentMs + 12 * 60_000,
+        boostRemainingSec: 12 * 60,
+        nextTransitionAtMs: null,
       });
+
       h.rosterStore.upsertPlayer({ accountId: 'acc-1', pubgName: 'Alice' });
       h.rosterStore.upsertPlayer({ accountId: 'acc-2', pubgName: 'Bob' });
       h.matchStore.markPushed('m-1', 'r-1');
@@ -977,24 +1028,38 @@ describe('KookCommandHandler', () => {
       // Initial status before any poll
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-st-1', content: '!pubg status' }));
       const statusBefore = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
-      expect(statusBefore).toContain('interactive');
+      expect(statusBefore).toContain('**📊 PUBG 战绩机器人运行状态** `v1.0.2`');
+      expect(statusBefore).toContain('---');
+      expect(statusBefore).toContain('**本次运行时长**：`1 天 2 小时 3 分 4 秒`');
+      expect(statusBefore).toContain('**PUBG API 连通性**：✅ 正常 · 延迟 `142 ms`（直连）');
+      expect(statusBefore).toContain('**当前检测频率**：`2 分钟`（🔥 对局活跃加速，约 12 分钟后恢复计划 `5 分钟`）');
+      expect(statusBefore).toContain('`interactive`');
       expect(statusBefore).toContain('尚未轮询');
-      expect(statusBefore).toContain('监控玩家：2 人');
-      expect(statusBefore).toContain('已推送战报：3 场');
-      expect(statusBefore).toContain('rules');
+      expect(statusBefore).toContain('**监控玩家**：2 人');
+      expect(statusBefore).toContain('**已推送战报**：3 场');
+      expect(statusBefore).toContain('`rules`');
       expect(statusBefore).toContain('运行中');
 
-      // Pause (twice to verify idempotent reply) and set lastPollAt
+      // Pause (twice to verify idempotent reply), set lastPollAt, and simulate PUBG API failure over proxy
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-p1', content: '!pubg pause' }));
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-p2', content: '!pubg pause' }));
       expect(h.matchStore.isAutoPushPaused()).toBe(true);
       h.matchStore.setLastPollAt('2026-12-12T12:00:00.000Z');
+      h.pubgClient.checkApiStatus.mockResolvedValueOnce({
+        ok: false,
+        latencyMs: 5001,
+        proxyEnabled: true,
+        error: 'HTTP 503',
+      });
+      currentMs += 60_000;
 
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-st-2', content: '!pubg status' }));
       const statusPaused = h.kookClient.sendChannelMessage.mock.calls[3]?.[1] as string;
       expect(statusPaused).toContain('已暂停');
       expect(statusPaused).not.toContain('尚未轮询');
       expect(statusPaused).toContain('2026-12-12 20:00:00');
+      expect(statusPaused).toContain('**PUBG API 连通性**：❌ 异常 · 耗时 `5001 ms`（代理 · HTTP 503）');
+      expect(statusPaused).toContain('`1 天 2 小时 4 分 4 秒`');
 
       // Resume (twice to verify idempotent reply)
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-res-1', content: '!pubg resume' }));
@@ -1094,6 +1159,9 @@ describe('KookCommandHandler', () => {
         interactionMode: 'interactive',
         adviceMode: 'rules',
         pollIntervalSec: 120,
+        pollSchedule: [],
+        pollScheduleFilePath: './data/poll-schedule.json',
+        pollActiveIdleMinutes: 16,
         maxMatchAgeMinutes: 60,
         includeIbr: true,
         includeArcade: false,
@@ -1105,6 +1173,7 @@ describe('KookCommandHandler', () => {
         browserIdleTimeoutSec: 60,
         timezone: 'Asia/Shanghai',
         logLevel: 'silent',
+        startupNotifyEnabled: true,
         updateCheckEnabled: true,
         updateCheckRepo: 'Lord2333/KookPUBGBot',
         updateCheckBranch: 'main',

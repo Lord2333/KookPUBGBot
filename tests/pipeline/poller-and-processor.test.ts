@@ -265,6 +265,9 @@ describe('MatchProcessor & MatchPoller', () => {
     config?: Partial<MatchProcessorConfig>;
     nowMs?: () => number;
     pollIntervalSec?: number;
+    pollSchedule?: MatchPollerOptions['pollSchedule'];
+    timezone?: string;
+    activeIdleMinutes?: number;
     runImmediatelyOnStart?: boolean;
   }) {
     const nowMs = overrides?.nowMs ?? (() => BASE_NOW_MS);
@@ -317,6 +320,11 @@ describe('MatchProcessor & MatchPoller', () => {
       pubgClient: { fetchPlayersByIds },
       matchProcessor: processor,
       pollIntervalSec: overrides?.pollIntervalSec ?? 120,
+      ...(overrides?.pollSchedule ? { pollSchedule: overrides.pollSchedule } : {}),
+      ...(overrides?.timezone ? { timezone: overrides.timezone } : {}),
+      ...(overrides?.activeIdleMinutes !== undefined
+        ? { activeIdleMinutes: overrides.activeIdleMinutes }
+        : {}),
       logger,
       nowMs,
       runImmediatelyOnStart: overrides?.runImmediatelyOnStart ?? false,
@@ -1245,6 +1253,9 @@ describe('MatchProcessor & MatchPoller', () => {
       interactionMode: 'push_only',
       adviceMode: 'rules',
       pollIntervalSec: 120,
+      pollSchedule: [],
+      pollScheduleFilePath: './data/poll-schedule.json',
+      pollActiveIdleMinutes: 16,
       maxMatchAgeMinutes: 60,
       includeIbr: true,
       includeArcade: false,
@@ -1256,6 +1267,7 @@ describe('MatchProcessor & MatchPoller', () => {
       browserIdleTimeoutSec: 60,
       timezone: 'Asia/Shanghai',
       logLevel: 'silent',
+      startupNotifyEnabled: true,
       updateCheckEnabled: true,
       updateCheckRepo: 'Lord2333/KookPUBGBot',
       updateCheckBranch: 'main',
@@ -1309,39 +1321,39 @@ describe('MatchProcessor & MatchPoller', () => {
     expect(matchStore.getStats().lastPollAt).toBe(new Date(BASE_NOW_MS).toISOString());
   });
 
-  it('keeps the polling interval ref\'d while running so push_only mode stays alive, and clears it cleanly on stop()', async () => {
+  it('keeps the polling timer ref\'d while running so push_only mode stays alive, and clears it cleanly on stop()', async () => {
     const h = createHarness({ pollIntervalSec: 60, runImmediatelyOnStart: false });
-    const capturedTimers: ReturnType<typeof setInterval>[] = [];
-    const realSetInterval = globalThis.setInterval;
-    const realClearInterval = globalThis.clearInterval;
+    const capturedTimers: ReturnType<typeof setTimeout>[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
 
-    const setIntervalSpy = vi
-      .spyOn(globalThis, 'setInterval')
-      .mockImplementation(((...args: Parameters<typeof setInterval>) => {
-        const handle = realSetInterval(...args);
+    const setTimeoutSpy = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation(((...args: Parameters<typeof setTimeout>) => {
+        const handle = realSetTimeout(...args);
         capturedTimers.push(handle);
         return handle;
-      }) as typeof setInterval);
-    const clearIntervalSpy = vi
-      .spyOn(globalThis, 'clearInterval')
-      .mockImplementation((handle) => realClearInterval(handle));
+      }) as typeof setTimeout);
+    const clearTimeoutSpy = vi
+      .spyOn(globalThis, 'clearTimeout')
+      .mockImplementation((handle) => realClearTimeout(handle));
 
     try {
       h.poller.start();
 
-      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
       expect(capturedTimers).toHaveLength(1);
       const timer = capturedTimers[0]!;
       expect(timer.hasRef()).toBe(true);
 
       await h.poller.stop();
-      expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(timer);
     } finally {
       for (const timer of capturedTimers) {
-        realClearInterval(timer);
+        realClearTimeout(timer);
       }
-      setIntervalSpy.mockRestore();
-      clearIntervalSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
     }
   });
 
@@ -1425,6 +1437,146 @@ describe('MatchProcessor & MatchPoller', () => {
     const pollRes = await h.poller.pollOnce();
     expect(pollRes).toEqual({ polledPlayers: 1, candidateMatches: 2, pushedReports: 2 });
     expect(pushedOrder).toEqual(['match-ibr-1952', 'match-ibr-1955']);
+  });
+
+  it('follows dynamic cron poll schedule, wakes up right on slot transitions, boosts to 2 min after a completed match, and reverts after 16 idle minutes', async () => {
+    vi.useFakeTimers();
+    // Saturday 2026-12-12 13:20 CST (morning 30m slot, 10m before weekend afternoon 13:30 10m slot)
+    const startMs = Date.parse('2026-12-12T13:20:00+08:00');
+    vi.setSystemTime(startMs);
+
+    const schedule = [
+      { cron: '0 1 * * *', intervalSec: 3600 },
+      { cron: '0 8 * * *', intervalSec: 1800 },
+      { cron: '30 13 * * 1-5', intervalSec: 1800 },
+      { cron: '30 13 * * 0,6', intervalSec: 600 },
+      { cron: '0 18 * * *', intervalSec: 300 },
+    ];
+
+    const h = createHarness({
+      nowMs: () => Date.now(),
+      pollIntervalSec: 120,
+      pollSchedule: schedule,
+      timezone: 'Asia/Shanghai',
+      activeIdleMinutes: 16,
+      runImmediatelyOnStart: false,
+    });
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    expect(h.poller.getScheduleStatus()).toMatchObject({
+      mode: 'scheduled',
+      currentIntervalSec: 1800,
+      activeCron: '0 8 * * *',
+    });
+
+    // At 13:30 (boundary wakeup after 10 min, not 30 min!), return a completed match
+    h.mocks.fetchPlayersByIds.mockImplementation(async () => {
+      const now = Date.now();
+      if (now === Date.parse('2026-12-12T13:30:00+08:00')) {
+        return [
+          {
+            accountId: 'account.alice',
+            name: 'Alice',
+            platform: 'steam',
+            matchIds: ['match-boost-1'],
+          },
+        ];
+      }
+      return [{ accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: [] }];
+    });
+
+    h.mocks.fetchMatch.mockImplementation(async (_platform, matchId) =>
+      makeMatchDetail({
+        matchId,
+        createdAt: new Date(Date.now() - 25 * 60_000).toISOString(),
+        durationSec: 20 * 60,
+        telemetryUrl: null,
+        rosters: [
+          makeRoster({
+            rosterId: `roster-${matchId}`,
+            rank: 3,
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+
+    h.poller.start();
+
+    // Advance 9m59s -> should NOT have polled yet
+    await vi.advanceTimersByTimeAsync(10 * 60_000 - 1_000);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(0);
+
+    // Advance 1s to 13:30:00 -> boundary wakeup fires and detects match-boost-1!
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(1);
+    expect(h.mocks.sendChannelImage).toHaveBeenCalledTimes(1);
+    expect(h.poller.getScheduleStatus()).toMatchObject({
+      mode: 'active_boost',
+      currentIntervalSec: 120,
+      scheduledIntervalSec: 600,
+      activeCron: '30 13 * * 0,6',
+    });
+
+    // During the next 16 minutes (13:32..13:46), fast polling runs every 2 minutes (8 polls)
+    for (let step = 1; step <= 8; step += 1) {
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(1 + step);
+    }
+
+    // At 13:46 (16 min elapsed with no new match), boost expires -> reverts to 10-min weekend slot!
+    expect(h.poller.getScheduleStatus()).toMatchObject({
+      mode: 'scheduled',
+      currentIntervalSec: 600,
+      activeCron: '30 13 * * 0,6',
+    });
+
+    // Advancing 9 minutes (to 13:55) must NOT poll yet
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(9);
+
+    // Advancing 1 more minute (to 13:56, 10 min after 13:46) triggers the scheduled poll
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledTimes(10);
+
+    await h.poller.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not trigger active fast-poll boost when discovered candidate matches are skipped as old or unsupported mode', async () => {
+    vi.useFakeTimers();
+    const startMs = Date.parse('2026-12-14T10:00:00+08:00');
+    vi.setSystemTime(startMs);
+
+    const h = createHarness({
+      nowMs: () => Date.now(),
+      pollIntervalSec: 120,
+      pollSchedule: [{ cron: '0 8 * * *', intervalSec: 1800 }],
+      timezone: 'Asia/Shanghai',
+      activeIdleMinutes: 16,
+      runImmediatelyOnStart: false,
+    });
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    h.mocks.fetchPlayersByIds.mockResolvedValueOnce([
+      {
+        accountId: 'account.alice',
+        name: 'Alice',
+        platform: 'steam',
+        matchIds: ['match-too-old'],
+      },
+    ]);
+    h.mocks.fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-too-old',
+        createdAt: new Date(startMs - 180 * 60_000).toISOString(),
+        durationSec: 1200,
+      }),
+    );
+
+    await h.poller.pollOnce();
+    expect(h.poller.getScheduleStatus().mode).toBe('scheduled');
+    expect(h.poller.getScheduleStatus().currentIntervalSec).toBe(1800);
   });
 });
 
