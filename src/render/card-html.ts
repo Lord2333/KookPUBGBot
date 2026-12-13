@@ -533,32 +533,30 @@ const CARD_STYLES = `
     position: absolute;
     top: -4px;
     bottom: -4px;
-    left: 56%;
+    left: 55%;
     transform: translateX(-50%);
     width: 340px;
     background-size: contain;
     background-position: center bottom;
     background-repeat: no-repeat;
-    opacity: 0.94;
-    -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.8) 16%, #000 30%, #000 72%, rgba(0, 0, 0, 0.8) 86%, transparent 100%);
-    mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.8) 16%, #000 30%, #000 72%, rgba(0, 0, 0, 0.8) 86%, transparent 100%);
+    opacity: 0.96;
   }
 
   .card-header.banner-chicken .header-banner-art {
     top: -6px;
     bottom: -6px;
     width: 360px;
-    filter: drop-shadow(0 0 22px rgba(245, 185, 66, 0.22));
+    filter: drop-shadow(0 0 22px rgba(245, 185, 66, 0.26));
   }
 
   .card-header.banner-runner-up .header-banner-art {
-    opacity: 0.88;
-    filter: saturate(0.95) drop-shadow(0 0 18px rgba(148, 163, 184, 0.16));
+    opacity: 0.94;
+    filter: saturate(0.96) drop-shadow(0 0 18px rgba(148, 163, 184, 0.18));
   }
 
   .card-header.banner-early-death .header-banner-art {
-    opacity: 0.9;
-    filter: drop-shadow(0 0 18px rgba(59, 130, 246, 0.2));
+    opacity: 0.95;
+    filter: drop-shadow(0 0 18px rgba(59, 130, 246, 0.24));
   }
 
   .header-banner-fx {
@@ -575,20 +573,20 @@ const CARD_STYLES = `
 
   .card-header.banner-chicken .header-banner-fx {
     background:
-      radial-gradient(ellipse 300px 150px at 56% 52%, rgba(255, 217, 125, 0.15) 0%, rgba(245, 185, 66, 0.04) 55%, transparent 80%),
+      radial-gradient(ellipse 310px 155px at 55% 52%, rgba(255, 217, 125, 0.16) 0%, rgba(245, 185, 66, 0.05) 56%, transparent 82%),
       radial-gradient(ellipse 220px 140px at 8% 50%, rgba(245, 185, 66, 0.14) 0%, transparent 72%);
   }
 
   .card-header.banner-runner-up .header-banner-fx {
     background:
-      radial-gradient(ellipse 320px 150px at 56% 40%, rgba(148, 163, 184, 0.14) 0%, rgba(100, 116, 139, 0.04) 58%, transparent 80%),
-      linear-gradient(180deg, rgba(15, 23, 42, 0.18) 0%, rgba(15, 23, 42, 0.35) 100%);
+      radial-gradient(ellipse 320px 150px at 55% 42%, rgba(148, 163, 184, 0.13) 0%, rgba(100, 116, 139, 0.04) 58%, transparent 82%),
+      linear-gradient(180deg, rgba(15, 23, 42, 0.1) 0%, rgba(15, 23, 42, 0.24) 100%);
   }
 
   .card-header.banner-early-death .header-banner-fx {
     background:
-      radial-gradient(ellipse 290px 150px at 56% 36%, rgba(59, 130, 246, 0.18) 0%, rgba(30, 58, 138, 0.06) 56%, transparent 82%),
-      linear-gradient(180deg, rgba(10, 15, 28, 0.12) 0%, rgba(10, 15, 28, 0.34) 100%);
+      radial-gradient(ellipse 300px 150px at 55% 38%, rgba(59, 130, 246, 0.16) 0%, rgba(30, 58, 138, 0.05) 56%, transparent 82%),
+      linear-gradient(180deg, rgba(10, 15, 28, 0.08) 0%, rgba(10, 15, 28, 0.24) 100%);
   }
 
   .header-left {
