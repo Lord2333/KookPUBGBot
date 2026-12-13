@@ -39,21 +39,22 @@ docker compose up -d --build
 
 ## 使用 AI 协助部署
 
-如果你使用 AI 助手（如 Claude Code、Cursor、Codex、Antigravity 等）在服务器或本机操作，可以直接在项目根目录发送以下提示词，让 AI 一步步引导并完成部署：
+不想手动拉取代码和配置环境？直接打开你的 AI 助手（如 Claude Code、Cursor、Codex、Antigravity 等），复制下方提示词发给它，即可从拉取仓库到启动服务一站式完成部署：
 
 ```text
-请帮我部署当前目录中的 KookPUBGBot 项目。请按以下步骤执行：
+请帮我从 GitHub 拉取并部署 KookPUBGBot（仓库地址：https://github.com/Lord2333/KookPUBGBot.git）。请按以下步骤执行：
 
-1. 先阅读 `README.md`、`.env.example`、`docker-compose.yml`、`Dockerfile` 和 `data/players.example.json`，了解项目的配置项、部署方式与运行要求。
-2. 检查当前机器的运行环境（是否已安装 Docker 与 Docker Compose，以及 `data/` 目录读写权限是否正常）；如有缺失，先给出安装或替代方案并征求我确认。
-3. 依次向我收集部署所需信息（不要自行编造，也不要在日志或回复中明文回显我的密钥）：
+1. 先检查当前机器的运行环境（Git、Docker 与 Docker Compose 是否就绪）；如有缺失，先给出安装或替代方案并征求我确认。
+2. 询问我希望将项目部署到哪个目录（默认当前目录下的 `KookPUBGBot`），确认后从 GitHub 克隆代码（若目标目录已是该仓库，先确认是否拉取最新更新），并确认 `data/` 目录读写权限正常。
+3. 阅读仓库中的 `.env.example`、`docker-compose.yml`、`Dockerfile` 和 `data/players.example.json`，了解配置项与运行要求。
+4. 依次向我收集部署所需信息（不要自行编造，也不要在日志或回复中明文回显我的密钥）：
    - KOOK Bot Token、目标文字频道 ID、PUBG API Key
    - 使用模式：纯推送模式（push_only）还是频道交互模式（interactive）
    - 初始监控的好友 PUBG ID（及可选中文备注名）
    - 当前网络是否需要为 PUBG 配置代理（注意 Docker 容器访问宿主机代理的地址写法）
-4. 根据我提供的信息，在项目根目录生成 `.env` 和 `data/players.json`（保留 `.env.example` 与 `data/players.example.json` 不变）。
-5. 使用 Docker Compose 构建并启动服务，随后检查容器运行状态和启动日志，确认连接与初始化正常。
-6. 部署完成后，向我汇报当前运行状态、需要我在 KOOK 开发者后台确认的权限设置，以及后续修改名单和重启服务的常用命令。
+5. 根据我提供的信息，在项目目录生成 `.env` 和 `data/players.json`（保留模板文件不变）。
+6. 使用 Docker Compose 构建并启动服务，随后检查容器运行状态和启动日志，确认连接与初始化正常。
+7. 部署完成后，向我汇报部署路径、当前运行状态、需要我在 KOOK 开发者后台确认的权限设置，以及后续更新代码、修改名单和重启服务的常用命令。
 ```
 
 ## 频道常用指令
