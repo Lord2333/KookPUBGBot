@@ -3,11 +3,29 @@ import type { PubgPlatform, PubgPlayerSummary } from '../pubg/types.js';
 import type { MatchStore } from '../storage/match-store.js';
 import type { RosterStore, TrackedPlayer } from '../storage/roster-store.js';
 import type { MatchProcessor, PipelineLogger } from './match-processor.js';
+import {
+  compilePollSchedule,
+  resolvePollScheduleAt,
+  type CompiledPollScheduleRule,
+  type PollScheduleEntry,
+} from './poll-schedule.js';
 
 export interface PollOnceResult {
   polledPlayers: number;
   candidateMatches: number;
   pushedReports: number;
+}
+
+export interface PollScheduleStatus {
+  mode: 'fixed' | 'scheduled' | 'active_boost';
+  currentIntervalSec: number;
+  fastIntervalSec: number;
+  activeIdleMinutes: number;
+  scheduledIntervalSec: number | null;
+  activeCron: string | null;
+  boostExpiresAtMs: number | null;
+  boostRemainingSec: number | null;
+  nextTransitionAtMs: number | null;
 }
 
 export interface MatchPollerOptions {
@@ -19,10 +37,17 @@ export interface MatchPollerOptions {
   pubgClient: Pick<PubgClient, 'fetchPlayersByIds'>;
   matchProcessor: Pick<MatchProcessor, 'processMatch'>;
   pollIntervalSec: number;
+  pollSchedule?: readonly PollScheduleEntry[];
+  timezone?: string;
+  activeIdleMinutes?: number;
   logger?: PipelineLogger;
   nowMs?: () => number;
   runImmediatelyOnStart?: boolean;
 }
+
+const DEFAULT_TIMEZONE = 'Asia/Shanghai';
+const DEFAULT_ACTIVE_IDLE_MINUTES = 16;
+const MIN_DYNAMIC_DELAY_MS = 1_000;
 
 const NOOP_LOGGER: PipelineLogger = {
   info: () => {},
@@ -41,13 +66,18 @@ export class MatchPoller {
   private readonly pubgClient: MatchPollerOptions['pubgClient'];
   private readonly matchProcessor: MatchPollerOptions['matchProcessor'];
   private readonly pollIntervalSec: number;
+  private readonly compiledSchedule: readonly CompiledPollScheduleRule[];
+  private readonly timezone: string;
+  private readonly activeIdleMinutes: number;
   private readonly logger: PipelineLogger;
   private readonly nowMs: () => number;
   private readonly runImmediatelyOnStart: boolean;
 
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private running = false;
   private inFlightPoll: Promise<PollOnceResult> | null = null;
   private stopRequested = false;
+  private activeBoostExpiresAtMs: number | null = null;
 
   constructor(options: MatchPollerOptions) {
     if (!Number.isFinite(options.pollIntervalSec) || options.pollIntervalSec <= 0) {
@@ -56,11 +86,21 @@ export class MatchPoller {
       );
     }
 
+    const activeIdleMinutes = options.activeIdleMinutes ?? DEFAULT_ACTIVE_IDLE_MINUTES;
+    if (!Number.isFinite(activeIdleMinutes) || activeIdleMinutes <= 0) {
+      throw new RangeError(
+        `MatchPoller activeIdleMinutes must be a positive finite number, got ${activeIdleMinutes}`,
+      );
+    }
+
     this.rosterStore = options.rosterStore;
     this.matchStore = options.matchStore;
     this.pubgClient = options.pubgClient;
     this.matchProcessor = options.matchProcessor;
     this.pollIntervalSec = options.pollIntervalSec;
+    this.compiledSchedule = compilePollSchedule(options.pollSchedule ?? []);
+    this.timezone = options.timezone ?? DEFAULT_TIMEZONE;
+    this.activeIdleMinutes = activeIdleMinutes;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.runImmediatelyOnStart = options.runImmediatelyOnStart ?? true;
@@ -69,6 +109,54 @@ export class MatchPoller {
   bootstrapPlayerMatches(matchIds: string[]): number {
     const cleaned = matchIds.map((id) => id.trim()).filter((id) => id.length > 0);
     return this.matchStore.baselineMatches(cleaned);
+  }
+
+  getScheduleStatus(): PollScheduleStatus {
+    const now = this.nowMs();
+    if (this.compiledSchedule.length === 0) {
+      return {
+        mode: 'fixed',
+        currentIntervalSec: this.pollIntervalSec,
+        fastIntervalSec: this.pollIntervalSec,
+        activeIdleMinutes: this.activeIdleMinutes,
+        scheduledIntervalSec: null,
+        activeCron: null,
+        boostExpiresAtMs: null,
+        boostRemainingSec: null,
+        nextTransitionAtMs: null,
+      };
+    }
+
+    const resolved = resolvePollScheduleAt(this.compiledSchedule, now, this.timezone);
+    const scheduledIntervalSec = resolved?.activeRule.intervalSec ?? this.pollIntervalSec;
+    const fastIntervalSec = Math.min(this.pollIntervalSec, scheduledIntervalSec);
+
+    if (this.activeBoostExpiresAtMs !== null && now < this.activeBoostExpiresAtMs) {
+      const remainingSec = Math.max(1, Math.ceil((this.activeBoostExpiresAtMs - now) / 1000));
+      return {
+        mode: 'active_boost',
+        currentIntervalSec: fastIntervalSec,
+        fastIntervalSec,
+        activeIdleMinutes: this.activeIdleMinutes,
+        scheduledIntervalSec,
+        activeCron: resolved?.activeRule.cron ?? null,
+        boostExpiresAtMs: this.activeBoostExpiresAtMs,
+        boostRemainingSec: remainingSec,
+        nextTransitionAtMs: resolved?.nextTransitionMs ?? null,
+      };
+    }
+
+    return {
+      mode: 'scheduled',
+      currentIntervalSec: scheduledIntervalSec,
+      fastIntervalSec,
+      activeIdleMinutes: this.activeIdleMinutes,
+      scheduledIntervalSec,
+      activeCron: resolved?.activeRule.cron ?? null,
+      boostExpiresAtMs: null,
+      boostRemainingSec: null,
+      nextTransitionAtMs: resolved?.nextTransitionMs ?? null,
+    };
   }
 
   async pollOnce(): Promise<PollOnceResult> {
@@ -89,16 +177,16 @@ export class MatchPoller {
   }
 
   start(): void {
-    if (this.timer !== null) {
+    if (this.running) {
       return;
     }
 
+    this.running = true;
     this.stopRequested = false;
-    const intervalMs = this.pollIntervalSec * 1000;
-    const timer = setInterval(() => {
-      void this.runScheduledPoll();
-    }, intervalMs);
-    this.timer = timer;
+
+    // Always arm the next timer immediately so the event loop stays alive even while
+    // an immediate startup poll is in flight; runScheduledPoll() will reschedule cleanly on finish.
+    this.scheduleNextPoll();
 
     if (this.runImmediatelyOnStart) {
       void this.runScheduledPoll();
@@ -106,18 +194,74 @@ export class MatchPoller {
   }
 
   async stop(): Promise<void> {
+    this.running = false;
     this.stopRequested = true;
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    this.clearScheduledTimer();
+
     const pending = this.inFlightPoll;
     if (pending !== null) {
       await pending.catch(() => undefined);
     }
-    if (this.timer === null) {
+
+    if (!this.running) {
       this.stopRequested = false;
     }
+  }
+
+  private clearScheduledTimer(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private computeNextDelayMs(): number {
+    if (this.compiledSchedule.length === 0) {
+      return this.pollIntervalSec * 1000;
+    }
+
+    const now = this.nowMs();
+    const resolved = resolvePollScheduleAt(this.compiledSchedule, now, this.timezone);
+    if (!resolved) {
+      return this.pollIntervalSec * 1000;
+    }
+
+    if (this.activeBoostExpiresAtMs !== null) {
+      if (now < this.activeBoostExpiresAtMs) {
+        const fastSec = Math.min(this.pollIntervalSec, resolved.activeRule.intervalSec);
+        return fastSec * 1000;
+      }
+      this.activeBoostExpiresAtMs = null;
+      this.logger.info(
+        {
+          scheduledIntervalSec: resolved.activeRule.intervalSec,
+          activeCron: resolved.activeRule.cron,
+        },
+        'Active-gaming fast polling idle timeout reached; reverting to scheduled poll cadence',
+      );
+    }
+
+    let delayMs = resolved.activeRule.intervalSec * 1000;
+    if (resolved.nextTransitionMs !== null) {
+      const untilTransitionMs = resolved.nextTransitionMs - now;
+      if (untilTransitionMs > 0 && untilTransitionMs < delayMs) {
+        delayMs = Math.max(MIN_DYNAMIC_DELAY_MS, untilTransitionMs);
+      }
+    }
+    return delayMs;
+  }
+
+  private scheduleNextPoll(): void {
+    this.clearScheduledTimer();
+    if (!this.running || this.stopRequested) {
+      return;
+    }
+
+    const delayMs = this.computeNextDelayMs();
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.runScheduledPoll();
+    }, delayMs);
   }
 
   private async runScheduledPoll(): Promise<void> {
@@ -125,6 +269,10 @@ export class MatchPoller {
       await this.pollOnce();
     } catch (err) {
       this.logger.error({ err: formatError(err) }, 'Scheduled poll cycle failed');
+    } finally {
+      if (this.running && !this.stopRequested) {
+        this.scheduleNextPoll();
+      }
     }
   }
 
@@ -153,6 +301,7 @@ export class MatchPoller {
     let polledPlayers = 0;
     let candidateMatches = 0;
     let pushedReports = 0;
+    let newlyCompletedMatches = 0;
 
     const seenMatchIds = new Set<string>();
     const pendingCandidates: Array<{ platform: PubgPlatform; matchId: string }> = [];
@@ -224,6 +373,9 @@ export class MatchPoller {
           candidate.platform,
         );
         pushedReports += result.pushedRosters;
+        if (result.pushedRosters > 0 || result.failedRosters > 0) {
+          newlyCompletedMatches += 1;
+        }
       } catch (err) {
         this.logger.error(
           {
@@ -232,6 +384,37 @@ export class MatchPoller {
             err: formatError(err),
           },
           'Unhandled error while processing candidate match',
+        );
+      }
+    }
+
+    if (!this.stopRequested && this.compiledSchedule.length > 0) {
+      const now = this.nowMs();
+      if (newlyCompletedMatches > 0) {
+        const wasBoosted = this.activeBoostExpiresAtMs !== null && now < this.activeBoostExpiresAtMs;
+        this.activeBoostExpiresAtMs = now + this.activeIdleMinutes * 60_000;
+        if (!wasBoosted) {
+          this.logger.info(
+            {
+              fastIntervalSec: this.pollIntervalSec,
+              activeIdleMinutes: this.activeIdleMinutes,
+              completedMatches: newlyCompletedMatches,
+            },
+            'Completed match detected; switching to fast active-gaming polling',
+          );
+        } else {
+          this.logger.debug(
+            {
+              activeIdleMinutes: this.activeIdleMinutes,
+              completedMatches: newlyCompletedMatches,
+            },
+            'Completed match detected; extending fast active-gaming polling window',
+          );
+        }
+      } else if (this.activeBoostExpiresAtMs !== null && now >= this.activeBoostExpiresAtMs) {
+        this.activeBoostExpiresAtMs = null;
+        this.logger.info(
+          'Active-gaming fast polling idle timeout reached; reverting to scheduled poll cadence',
         );
       }
     }

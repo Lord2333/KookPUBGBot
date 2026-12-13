@@ -14,9 +14,18 @@ const PLAYERS_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_PLAYERS_REQUESTS_PER_MIN = 10;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 const DEFAULT_TELEMETRY_TIMEOUT_MS = 60_000;
+const DEFAULT_STATUS_TIMEOUT_MS = 5_000;
 const MAX_RETRIES = 3;
 const BASE_BACKOFF_MS = 500;
 const MAX_RETRY_AFTER_MS = 120_000;
+
+export interface PubgApiHealthResult {
+  ok: boolean;
+  latencyMs: number;
+  httpStatus?: number;
+  proxyEnabled: boolean;
+  error?: string;
+}
 
 export interface PubgFetchInit {
   method?: string;
@@ -353,6 +362,57 @@ export class PubgClient {
 
     // Node's global ReadableStream and node:stream/web ReadableStream are identical at runtime
     return response.body as ReadableStream<Uint8Array>;
+  }
+
+  async checkApiStatus(timeoutMs = DEFAULT_STATUS_TIMEOUT_MS): Promise<PubgApiHealthResult> {
+    const url = `${this.baseUrl}/status`;
+    const effectiveTimeoutMs =
+      Number.isFinite(timeoutMs) && timeoutMs >= 1 ? timeoutMs : DEFAULT_STATUS_TIMEOUT_MS;
+    const proxyEnabled = this.proxyAgent !== undefined;
+    const startedAt = this.nowMs();
+
+    const init: PubgFetchInit = {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.api+json',
+      },
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
+    };
+    if (this.proxyAgent) {
+      init.dispatcher = this.proxyAgent;
+    }
+
+    try {
+      const response = await this.fetchImpl(url, init);
+      const latencyMs = Math.max(0, Math.round(this.nowMs() - startedAt));
+      await response.body?.cancel().catch(() => {});
+
+      if (response.ok) {
+        return {
+          ok: true,
+          latencyMs,
+          httpStatus: response.status,
+          proxyEnabled,
+        };
+      }
+
+      return {
+        ok: false,
+        latencyMs,
+        httpStatus: response.status,
+        proxyEnabled,
+        error: `HTTP ${response.status}`,
+      };
+    } catch (err) {
+      const latencyMs = Math.max(0, Math.round(this.nowMs() - startedAt));
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        latencyMs,
+        proxyEnabled,
+        error: detail || 'network error',
+      };
+    }
   }
 
   private buildPubgApiHeaders(): Record<string, string> {

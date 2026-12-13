@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-13
+
+### Added
+
+- **分时段动态 cron 轮询计划表与完局自动加速**：
+  - 新增零依赖、支持时区与跨午夜解析的 5 位 cron 计划表引擎（`POLL_SCHEDULE` 环境变量或 `POLL_SCHEDULE_FILE_PATH` 文件，提供 `data/poll-schedule.example.json` 示例），支持 `"cron表达式": "检测间隔"`（纯数字默认为分钟，亦支持 `s`/`m`/`h` 后缀），每段规则持续至下一段规则生效并在时段边界准点切换；
+  - 任意慢速时段检测到新完成的对局后，自动进入高频检测模式（按 `POLL_INTERVAL_SEC`，默认 2 分钟）；若连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 16 分钟）无新对局进行，自动回落至当前时间段的计划频率。
+- **启动上线提示**：机器人完成启动后自动向目标 KOOK 频道发送 Markdown 富文本上线通知（展示版本号、运行模式、默认平台、监控人数、当前检测策略、激战模式开关及上线时间；支持通过 `STARTUP_NOTIFY_ENABLED=false` 关闭，发送异常不影响启动）。
+- **PUBG API 连通性与延迟探测**：在 `PubgClient` 中新增轻量级 `checkApiStatus()` 方法，直连或经 `PUBG_HTTP_PROXY` 探测 `GET /status` 接口（不消耗 `/players` 限流配额），实时返回连通状态与毫秒延迟。
+
+### Changed
+
+- **`!pubg status` 升级为 Markdown 富文本状态面板**：新增本次开机运行时长、服务器至 PUBG API 连通性与延迟（含直连/代理标识）以及当前检测频率/活跃加速倒计时展示，并保留全部原有运行状态指标。
+
 ## [1.0.1] - 2026-12-12
 
 ### Added
@@ -40,6 +54,7 @@
 - **个人复盘建议引擎与可扩展 LLM 接口**：内置零外部成本的规则复盘引擎（`ADVICE_MODE=rules`），结合战斗统计与遥测信号生成个人风格标签与客观中文技战术建议；支持 `ADVICE_MODE=off` 关闭该板块，并预留标准 `AdviceProvider` 接口与 `ADVICE_MODE=llm` 占位回退机制（v1.0.0 不发起外部 LLM 请求，配置为 `llm` 时自动安全回退至规则引擎）。
 - **定向网络代理与自托管部署支持**：支持通过 `PUBG_HTTP_PROXY`（或备选 `HTTPS_PROXY`）仅对 PUBG API 与 Telemetry 流量走代理，保持 KOOK 接口直连；提供内置 `Noto Sans CJK` 中文字体与非 root 运行的 `Dockerfile`、带 `init: true` 与数据卷持久化的 `docker-compose.yml`、配置模板（`.env.example`、`data/players.example.json`）、项目文档（`README.md`）以及基于 TypeScript 与 Vitest 的自动化测试套件。
 
-[Unreleased]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Lord2333/KookPUBGBot/releases/tag/v1.0.0

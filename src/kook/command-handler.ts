@@ -1,10 +1,17 @@
 import type { AppConfig } from '../config/env.js';
 import type { MatchProcessor } from '../pipeline/match-processor.js';
-import type { MatchPoller } from '../pipeline/poller.js';
-import { PubgApiError, PubgNotFoundError, type PubgClient } from '../pubg/client.js';
+import { formatIntervalChinese } from '../pipeline/poll-schedule.js';
+import type { MatchPoller, PollScheduleStatus } from '../pipeline/poller.js';
+import {
+  PubgApiError,
+  PubgNotFoundError,
+  type PubgApiHealthResult,
+  type PubgClient,
+} from '../pubg/client.js';
 import type { PubgPlatform, PubgPlayerSummary } from '../pubg/types.js';
 import type { MatchStore } from '../storage/match-store.js';
 import type { RosterStore, TrackedPlayer } from '../storage/roster-store.js';
+import { formatDisplayVersion } from '../version/version.js';
 import { KookApiError, type KookRestClient } from './rest-client.js';
 import type { KookEventPayload, LoggerLike } from './ws-client.js';
 
@@ -29,12 +36,19 @@ export interface KookCommandHandlerOptions {
     | 'updatePubgName'
   >;
   matchStore: Pick<MatchStore, 'isAutoPushPaused' | 'setAutoPushPaused' | 'getStats'>;
-  pubgClient: Pick<PubgClient, 'fetchPlayersByNames' | 'fetchPlayersByIds'>;
+  pubgClient: Pick<PubgClient, 'fetchPlayersByNames' | 'fetchPlayersByIds'> & {
+    checkApiStatus?: (timeoutMs?: number) => Promise<PubgApiHealthResult>;
+  };
   kookClient: Pick<KookRestClient, 'sendChannelMessage'>;
   matchProcessor: Pick<MatchProcessor, 'processMatch'>;
-  poller: Pick<MatchPoller, 'bootstrapPlayerMatches'>;
+  poller: Pick<MatchPoller, 'bootstrapPlayerMatches'> & {
+    getScheduleStatus?: () => PollScheduleStatus;
+  };
   config: KookCommandHandlerConfig;
   logger?: LoggerLike;
+  startedAtMs?: () => number | null;
+  nowMs?: () => number;
+  appVersion?: string;
 }
 
 interface ParsedCommand {
@@ -123,7 +137,7 @@ function formatAliasSuffix(displayName: string | null | undefined): string {
   return trimmed ? `（备注：${escapeKMarkdown(trimmed)}）` : '';
 }
 
-function formatTimestamp(iso: string, timezone: string): string {
+export function formatTimestamp(iso: string, timezone: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
     return iso;
@@ -158,6 +172,42 @@ function formatTimestamp(iso: string, timezone: string): string {
   }
 }
 
+export function formatUptimeChinese(elapsedMs: number): string {
+  const totalSec = Math.max(0, Math.floor(elapsedMs / 1000));
+  const days = Math.floor(totalSec / 86_400);
+  const hours = Math.floor((totalSec % 86_400) / 3_600);
+  const minutes = Math.floor((totalSec % 3_600) / 60);
+  const seconds = totalSec % 60;
+
+  if (days > 0) {
+    return `${days} 天 ${hours} 小时 ${minutes} 分 ${seconds} 秒`;
+  }
+  if (hours > 0) {
+    return `${hours} 小时 ${minutes} 分 ${seconds} 秒`;
+  }
+  if (minutes > 0) {
+    return `${minutes} 分 ${seconds} 秒`;
+  }
+  return `${seconds} 秒`;
+}
+
+export function formatScheduleStatusSummary(status: PollScheduleStatus): string {
+  const currentText = formatIntervalChinese(status.currentIntervalSec);
+  if (status.mode === 'active_boost') {
+    const remainMins = Math.max(1, Math.ceil((status.boostRemainingSec ?? 60) / 60));
+    const scheduledText = formatIntervalChinese(
+      status.scheduledIntervalSec ?? status.currentIntervalSec,
+    );
+    return `\`${currentText}\`（🔥 对局活跃加速，约 ${remainMins} 分钟后恢复计划 \`${scheduledText}\`）`;
+  }
+  if (status.mode === 'scheduled') {
+    const cronText = status.activeCron ? `\`${status.activeCron}\`` : '计划表';
+    const fastText = formatIntervalChinese(status.fastIntervalSec);
+    return `\`${currentText}\`（定时计划 ${cronText}，完局加速 \`${fastText}\` / 空闲 ${status.activeIdleMinutes} 分钟恢复）`;
+  }
+  return `\`${currentText}\`（固定间隔）`;
+}
+
 function formatUserFacingError(err: unknown): string {
   if (err instanceof PubgApiError) {
     return `指令执行失败：PUBG API 请求异常（HTTP ${err.status}），请稍后重试。`;
@@ -180,6 +230,10 @@ export class KookCommandHandler {
   private readonly poller: KookCommandHandlerOptions['poller'];
   private readonly config: KookCommandHandlerConfig;
   private readonly logger: LoggerLike;
+  private readonly nowMs: () => number;
+  private readonly startedAtMs: () => number | null;
+  private readonly fallbackStartedAtMs: number;
+  private readonly appVersion?: string;
 
   constructor(options: KookCommandHandlerOptions) {
     this.rosterStore = options.rosterStore;
@@ -190,6 +244,10 @@ export class KookCommandHandler {
     this.poller = options.poller;
     this.config = options.config;
     this.logger = options.logger ?? NOOP_LOGGER;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.fallbackStartedAtMs = this.nowMs();
+    this.startedAtMs = options.startedAtMs ?? (() => this.fallbackStartedAtMs);
+    this.appVersion = options.appVersion;
   }
 
   async handleEvent(event: KookEventPayload): Promise<void> {
@@ -736,14 +794,52 @@ export class KookCommandHandler {
     const timezone = this.config.timezone ?? DEFAULT_TIMEZONE;
     const lastPollText = stats.lastPollAt ? formatTimestamp(stats.lastPollAt, timezone) : '尚未轮询';
 
+    const bootAt = this.startedAtMs() ?? this.fallbackStartedAtMs;
+    const uptimeText = formatUptimeChinese(this.nowMs() - bootAt);
+
+    let pubgApiLine = '- **PUBG API 连通性**：`未启用探测`';
+    if (this.pubgClient.checkApiStatus) {
+      let health: PubgApiHealthResult;
+      try {
+        health = await this.pubgClient.checkApiStatus();
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        health = {
+          ok: false,
+          latencyMs: 0,
+          proxyEnabled: false,
+          error: detail || 'probe error',
+        };
+      }
+
+      const routeLabel = health.proxyEnabled ? '代理' : '直连';
+      if (health.ok) {
+        pubgApiLine = `- **PUBG API 连通性**：✅ 正常 · 延迟 \`${health.latencyMs} ms\`（${routeLabel}）`;
+      } else {
+        const reason = health.error ? ` · ${escapeKMarkdown(health.error)}` : '';
+        pubgApiLine = `- **PUBG API 连通性**：❌ 异常 · 耗时 \`${health.latencyMs} ms\`（${routeLabel}${reason}）`;
+      }
+    }
+
+    const scheduleStatus = this.poller.getScheduleStatus?.();
+    const scheduleLine = scheduleStatus
+      ? `- **当前检测频率**：${formatScheduleStatusSummary(scheduleStatus)}`
+      : null;
+
+    const versionBadge = this.appVersion ? ` \`${formatDisplayVersion(this.appVersion)}\`` : '';
+
     const lines = [
-      'PUBG 战绩机器人运行状态',
-      `- 交互模式：${this.config.interactionMode}`,
-      `- 自动推送：${paused ? '已暂停' : '运行中'}`,
-      `- 监控玩家：${activeCount} 人`,
-      `- 已推送战报：${stats.pushedCount} 场`,
-      `- 复盘建议模式：${this.config.adviceMode}`,
-      `- 上次轮询：${lastPollText}`,
+      `**📊 PUBG 战绩机器人运行状态**${versionBadge}`,
+      '---',
+      `- **本次运行时长**：\`${uptimeText}\``,
+      pubgApiLine,
+      `- **交互模式**：\`${this.config.interactionMode}\``,
+      `- **自动推送**：${paused ? '⏸️ 已暂停' : '🟢 运行中'}`,
+      ...(scheduleLine ? [scheduleLine] : []),
+      `- **监控玩家**：${activeCount} 人`,
+      `- **已推送战报**：${stats.pushedCount} 场`,
+      `- **复盘建议模式**：\`${this.config.adviceMode}\``,
+      `- **上次轮询**：\`${lastPollText}\``,
     ];
 
     await this.replySafely(event, lines.join('\n'), 'status_ok');

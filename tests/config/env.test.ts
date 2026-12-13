@@ -38,6 +38,9 @@ describe('loadConfig', () => {
       interactionMode: 'push_only',
       adviceMode: 'rules',
       pollIntervalSec: 120,
+      pollSchedule: [],
+      pollScheduleFilePath: './data/poll-schedule.json',
+      pollActiveIdleMinutes: 16,
       maxMatchAgeMinutes: 60,
       includeIbr: true,
       includeArcade: false,
@@ -50,6 +53,7 @@ describe('loadConfig', () => {
       browserIdleTimeoutSec: 60,
       timezone: 'Asia/Shanghai',
       logLevel: 'info',
+      startupNotifyEnabled: true,
       updateCheckEnabled: true,
       updateCheckRepo: 'Lord2333/KookPUBGBot',
       updateCheckBranch: 'main',
@@ -305,5 +309,65 @@ describe('loadConfig', () => {
     expect(() =>
       loadConfig({ ...BASE_ENV, UPDATE_CHECK_REPO: 'invalid-repo-format' }, cwd),
     ).toThrow(/UPDATE_CHECK_REPO/);
+  });
+
+  it('loads POLL_SCHEDULE from env, gives POLL_SCHEDULE_FILE_PATH precedence, validates cron rules, and loads data/poll-schedule.example.json', () => {
+    const cwd = makeTempDir();
+
+    const fromEnv = loadConfig(
+      {
+        ...BASE_ENV,
+        POLL_SCHEDULE: `'{"0 1 * * *":"60","30 13 * * 1-5":"30","30 13 * * 0,6":"10"}'`,
+        POLL_ACTIVE_IDLE_MINUTES: '20',
+        STARTUP_NOTIFY_ENABLED: 'false',
+      },
+      cwd,
+    );
+    expect(fromEnv.pollSchedule).toEqual([
+      { cron: '0 1 * * *', intervalSec: 3600 },
+      { cron: '30 13 * * 1-5', intervalSec: 1800 },
+      { cron: '30 13 * * 0,6', intervalSec: 600 },
+    ]);
+    expect(fromEnv.pollActiveIdleMinutes).toBe(20);
+    expect(fromEnv.startupNotifyEnabled).toBe(false);
+
+    // File takes precedence over POLL_SCHEDULE env var
+    mkdirSync(join(cwd, 'data'), { recursive: true });
+    writeFileSync(
+      join(cwd, 'data', 'poll-schedule.json'),
+      JSON.stringify({ '0 18 * * *': '5' }),
+      'utf8',
+    );
+    const fromFile = loadConfig(
+      {
+        ...BASE_ENV,
+        POLL_SCHEDULE: '{"0 1 * * *":"60"}',
+      },
+      cwd,
+    );
+    expect(fromFile.pollSchedule).toEqual([{ cron: '0 18 * * *', intervalSec: 300 }]);
+
+    // Shipped data/poll-schedule.example.json loads cleanly
+    const fromExample = loadConfig(
+      {
+        ...BASE_ENV,
+        POLL_SCHEDULE_FILE_PATH: './data/poll-schedule.example.json',
+      },
+      process.cwd(),
+    );
+    expect(fromExample.pollSchedule).toEqual([
+      { cron: '0 1 * * *', intervalSec: 3600 },
+      { cron: '0 8 * * *', intervalSec: 1800 },
+      { cron: '30 13 * * 1-5', intervalSec: 1800 },
+      { cron: '30 13 * * 0,6', intervalSec: 600 },
+      { cron: '0 18 * * *', intervalSec: 300 },
+    ]);
+
+    expect(() =>
+      loadConfig({ ...BASE_ENV, POLL_SCHEDULE: '{"bad cron":"30"}' }, makeTempDir()),
+    ).toThrow(/POLL_SCHEDULE/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, POLL_ACTIVE_IDLE_MINUTES: '0' }, makeTempDir()),
+    ).toThrow(/POLL_ACTIVE_IDLE_MINUTES/);
   });
 });

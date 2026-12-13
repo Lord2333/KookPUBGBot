@@ -188,10 +188,46 @@ PUBG_HTTP_PROXY=http://host.docker.internal:7890
 | `!pubg last [PUBG_ID]` | 手动拉取并推送最新一局战绩图（省略 `<PUBG_ID>` 时查询发送者绑定的账号；允许重发已推送过的对局） | 全员 |
 | `!pubg pause` | 暂停定时自动推送（持久化到 SQLite，不影响手动 `!pubg last`） | 全员 / 管理员* |
 | `!pubg resume` | 恢复定时自动推送 | 全员 / 管理员* |
-| `!pubg status` | 查看运行状态（交互模式、自动推送状态、监控人数、已推送场数、建议模式、上次轮询时间） | 全员 |
+| `!pubg status` | 以 Markdown 富文本查看运行状态（本次运行时长、PUBG API 连通性与延迟、当前检测频率/计划档位、交互模式、自动推送状态、监控人数、已推送场数、建议模式、上次轮询时间） | 全员 |
 | `!pubg help` | 显示指令帮助说明 | 全员 |
 
 > `*` 当 `.env` 中 `ADMIN_KOOK_IDS` 留空时，频道内所有成员均可使用全部指令；填写管理员 KOOK ID 后，`remove` / `pause` / `resume` 仅允许管理员执行。
+
+---
+
+## 分时段动态轮询计划表（`POLL_SCHEDULE`）
+
+如果不希望全天固定 2 分钟高频轮询 PUBG API，可通过 `.env` 的 `POLL_SCHEDULE`（或挂载 `data/poll-schedule.json`，优先读取文件，参考 `data/poll-schedule.example.json`）按个人作息配置不同时间段的检测频率。
+
+配置采用简洁的 `{"cron表达式": "检测间隔"}` JSON 映射：
+
+- **键（Key）**：标准 5 位 cron 表达式（`分 时 日 月 周`，按 `TZ` 时区解析；周几中 `0` 和 `7` 均表示周日，也支持 `1-5`、`0,6`、`SAT,SUN` 等写法）；**每条规则从触发时间点一直生效到下一条规则开始**（天然支持跨午夜）。
+- **值（Value）**：检测间隔，纯数字默认单位为**分钟**（如 `"30"` 表示 30 分钟），也支持显式后缀 `s`/`m`/`h`（如 `"120s"`、`"10m"`、`"1h"`）。
+- **开黑自动加速与回落**：在任意慢速时段内，只要检测到新完成的对局，Bot 会立即切换为 `POLL_INTERVAL_SEC`（默认 `120` 秒 = 2 分钟）高频检测；若连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 `16` 分钟）没有新对局结束，则自动恢复为当前时间段的计划频率。
+
+示例配置（`.env` 或 `data/poll-schedule.json`）：
+
+```json
+{
+  "0 1 * * *": "60",
+  "0 8 * * *": "30",
+  "30 13 * * 1-5": "30",
+  "30 13 * * 0,6": "10",
+  "0 18 * * *": "5"
+}
+```
+
+对应时段效果（`Asia/Shanghai`）：
+
+| 时间段 | Cron 起点 | 慢速检测频率 |
+|---|---|---|
+| 凌晨 `01:00 ~ 08:00` | `0 1 * * *` | 每 60 分钟（1 小时）一次 |
+| 上午 `08:00 ~ 13:30` | `0 8 * * *` | 每 30 分钟一次 |
+| 周内下午 `13:30 ~ 18:00`（周一至周五） | `30 13 * * 1-5` | 每 30 分钟一次 |
+| 周末下午 `13:30 ~ 18:00`（周六、周日） | `30 13 * * 0,6` | 每 10 分钟一次 |
+| 晚上 `18:00 ~ 次日 01:00` | `0 18 * * *` | 每 5 分钟一次 |
+
+> 将 `POLL_SCHEDULE` 留空且不创建 `data/poll-schedule.json` 时，退回按 `POLL_INTERVAL_SEC` 固定间隔轮询。
 
 ---
 
@@ -239,7 +275,10 @@ export class CustomLlmAdviceProvider implements AdviceProvider {
 | `PUBG_PLATFORM` | 否 | `steam` | 默认平台：`steam` / `kakao` / `xbox` / `psn` |
 | `INTERACTION_MODE` | 否 | `push_only` | `push_only`（Mode A）或 `interactive`（Mode B） |
 | `ADVICE_MODE` | 否 | `rules` | `rules` / `off` / `llm`（v1 回退至 `rules`） |
-| `POLL_INTERVAL_SEC` | 否 | `120` | 定时轮询间隔（秒，正整数） |
+| `POLL_INTERVAL_SEC` | 否 | `120` | 基础轮询间隔（秒，正整数）；启用 `POLL_SCHEDULE` 时作为完局后的高频检测间隔 |
+| `POLL_SCHEDULE` | 否 | 空 | 分时段动态检测计划表 JSON（`{"cron":"分钟"}`），留空则按 `POLL_INTERVAL_SEC` 固定轮询 |
+| `POLL_SCHEDULE_FILE_PATH` | 否 | `./data/poll-schedule.json` | 计划表 JSON 文件路径（存在时优先于 `POLL_SCHEDULE`，示例见 `data/poll-schedule.example.json`） |
+| `POLL_ACTIVE_IDLE_MINUTES` | 否 | `16` | 完局进入高频检测后，连续无新对局自动恢复计划频率的空闲时长（分钟） |
 | `MAX_MATCH_AGE_MINUTES` | 否 | `60` | 超过该结束时长的旧对局自动跳过（分钟） |
 | `INCLUDE_IBR` | 否 | `true` | 是否播报街机「激战模式」（Intense Battle Royale，含 `ibr`/`ibr-fpp`），独立于 `INCLUDE_ARCADE`（默认开启，不会顺带放行死斗/训练场） |
 | `INCLUDE_ARCADE` | 否 | `false` | 是否播报其他街机/死斗（TDM）/训练场模式 |
@@ -251,8 +290,9 @@ export class CustomLlmAdviceProvider implements AdviceProvider {
 | `PUBG_HTTP_PROXY` | 否 | 空 | PUBG API 与 Telemetry 专用 HTTP/HTTPS 代理 |
 | `HTTPS_PROXY` | 否 | 空 | 备选代理（仅在 `PUBG_HTTP_PROXY` 未设置时生效） |
 | `BROWSER_IDLE_TIMEOUT_SEC` | 否 | `60` | Playwright Chromium 空闲自动关闭超时（秒） |
-| `TZ` | 否 | `Asia/Shanghai` | 对局结束时间与日志显示时区（也支持 `TIMEZONE` 覆盖） |
+| `TZ` | 否 | `Asia/Shanghai` | 对局结束时间、计划表时区与日志显示时区（也支持 `TIMEZONE` 覆盖） |
 | `LOG_LEVEL` | 否 | `info` | 日志级别：`fatal`/`error`/`warn`/`info`/`debug`/`trace`/`silent` |
+| `STARTUP_NOTIFY_ENABLED` | 否 | `true` | 启动完成后是否在 `KOOK_CHANNEL_ID` 发送 Markdown 富文本上线提示 |
 | `UPDATE_CHECK_ENABLED` | 否 | `true` | 是否开启 GitHub 仓库 `package.json` 版本自动更新检测（发现新版本后在频道提示一次并附最新 Release 链接） |
 | `UPDATE_CHECK_REPO` | 否 | `Lord2333/KookPUBGBot` | 用于检测新版本的 GitHub 仓库（`owner/repo` 格式） |
 | `UPDATE_CHECK_BRANCH` | 否 | `main` | 检测 `package.json` 所使用的 GitHub 分支 |

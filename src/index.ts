@@ -11,7 +11,11 @@ import {
   type PubgPlatform,
   type SeedPlayerInput,
 } from './config/env.js';
-import { KookCommandHandler } from './kook/command-handler.js';
+import {
+  formatScheduleStatusSummary,
+  formatTimestamp,
+  KookCommandHandler,
+} from './kook/command-handler.js';
 import { KookRestClient } from './kook/rest-client.js';
 import {
   KookWsClient,
@@ -21,7 +25,7 @@ import {
   type WsLike,
 } from './kook/ws-client.js';
 import { MatchProcessor, type PipelineLogger } from './pipeline/match-processor.js';
-import { MatchPoller } from './pipeline/poller.js';
+import { MatchPoller, type PollScheduleStatus } from './pipeline/poller.js';
 import { PubgClient, PubgNotFoundError } from './pubg/client.js';
 import type { PubgPlayerSummary } from './pubg/types.js';
 import { PlaywrightCardRenderer } from './render/card-renderer.js';
@@ -33,7 +37,7 @@ import {
   type TrackedPlayer,
 } from './storage/roster-store.js';
 import { UpdateChecker, type UpdateCheckerFetch } from './version/update-checker.js';
-import { readLocalVersion } from './version/version.js';
+import { formatDisplayVersion, readLocalVersion } from './version/version.js';
 
 export type AppLogger = LoggerLike & PipelineLogger & AdviceLogger;
 
@@ -41,6 +45,7 @@ export type AppPubgClient = Pick<
   PubgClient,
   'fetchPlayersByNames' | 'fetchPlayersByIds' | 'fetchMatch' | 'openTelemetryStream'
 > & {
+  checkApiStatus?: PubgClient['checkApiStatus'];
   close?: () => Promise<void>;
 };
 
@@ -72,6 +77,43 @@ export interface AppOverrides {
 export interface BotApp {
   start(): Promise<void>;
   stop(): Promise<void>;
+}
+
+export interface StartupOnlineNoticeInput {
+  version: string;
+  interactionMode: AppConfig['interactionMode'];
+  pubgPlatform: AppConfig['pubgPlatform'];
+  activePlayers: number;
+  includeIbr: boolean;
+  scheduleStatus: PollScheduleStatus;
+  startedAtIso: string;
+  timezone: string;
+}
+
+export function buildStartupOnlineMessage(input: StartupOnlineNoticeInput): string {
+  const modeDesc =
+    input.interactionMode === 'interactive'
+      ? '`interactive`（频道交互 + 自动推送）'
+      : '`push_only`（纯自动推送）';
+  const startedText = formatTimestamp(input.startedAtIso, input.timezone);
+  const lines = [
+    `**🚀 KookPUBGBot 已上线运行** \`${formatDisplayVersion(input.version)}\``,
+    '---',
+    `- **运行模式**：${modeDesc}`,
+    `- **默认平台**：\`${input.pubgPlatform}\``,
+    `- **监控玩家**：${input.activePlayers} 人`,
+    `- **检测频率**：${formatScheduleStatusSummary(input.scheduleStatus)}`,
+    `- **激战模式 (IBR)**：${input.includeIbr ? '已开启' : '已关闭'}`,
+    `- **上线时间**：\`${startedText}\``,
+  ];
+
+  if (input.interactionMode === 'interactive') {
+    lines.push(
+      '> 发送 `!pubg status` 可查看本次运行时长与 PUBG API 延迟，发送 `!pubg help` 查看全部指令。',
+    );
+  }
+
+  return lines.join('\n');
 }
 
 interface NormalizedSeedPlayer {
@@ -215,6 +257,7 @@ export async function createApp(
   let updateChecker: UpdateChecker | null = null;
   const currentVersion = overrides?.currentVersion ?? readLocalVersion();
   const inFlightCommandTasks = new Set<Promise<void>>();
+  let startedAtMs: number | null = null;
 
   try {
     rosterStore = new RosterStore(db, nowIso);
@@ -267,6 +310,9 @@ export async function createApp(
       pubgClient,
       matchProcessor,
       pollIntervalSec: config.pollIntervalSec,
+      pollSchedule: config.pollSchedule,
+      timezone: config.timezone,
+      activeIdleMinutes: config.pollActiveIdleMinutes,
       logger,
       nowMs,
       runImmediatelyOnStart: overrides?.runPollerImmediatelyOnStart ?? true,
@@ -306,6 +352,9 @@ export async function createApp(
           timezone: config.timezone,
         },
         logger,
+        startedAtMs: () => startedAtMs,
+        nowMs,
+        appVersion: currentVersion,
       });
 
       const wsOptions: KookWsClientOptions = {
@@ -555,6 +604,9 @@ export async function createApp(
         }
 
         started = true;
+        startedAtMs = nowMs();
+        const activePlayers = rosterStore.listActive().length;
+        const scheduleStatus = poller.getScheduleStatus();
         logger.info(
           {
             version: currentVersion,
@@ -562,12 +614,35 @@ export async function createApp(
             pubgPlatform: config.pubgPlatform,
             adviceMode: config.adviceMode,
             pollIntervalSec: config.pollIntervalSec,
-            activePlayers: rosterStore.listActive().length,
+            pollScheduleRules: config.pollSchedule.length,
+            activePlayers,
             proxyEnabled: Boolean(config.pubgHttpProxy),
+            startupNotifyEnabled: config.startupNotifyEnabled,
             updateCheckEnabled: config.updateCheckEnabled,
           },
           'KookPUBGBot started',
         );
+
+        if (config.startupNotifyEnabled && !stopRequested) {
+          const onlineMessage = buildStartupOnlineMessage({
+            version: currentVersion,
+            interactionMode: config.interactionMode,
+            pubgPlatform: config.pubgPlatform,
+            activePlayers,
+            includeIbr: config.includeIbr,
+            scheduleStatus,
+            startedAtIso: new Date(startedAtMs).toISOString(),
+            timezone: config.timezone,
+          });
+          try {
+            await kookClient.sendChannelMessage(config.kookChannelId, onlineMessage);
+          } catch (notifyErr) {
+            logger.warn(
+              { err: formatError(notifyErr), channelId: config.kookChannelId },
+              'Failed to send startup online notification to KOOK channel',
+            );
+          }
+        }
       } catch (err) {
         if (updateCheckerStarted && updateChecker !== null) {
           await updateChecker.stop().catch(() => undefined);

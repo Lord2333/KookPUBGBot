@@ -1,6 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
+import {
+  parsePollScheduleJson,
+  type PollScheduleEntry,
+} from '../pipeline/poll-schedule.js';
+
+export type { PollScheduleEntry } from '../pipeline/poll-schedule.js';
 
 export const PUBG_PLATFORMS = ['steam', 'kakao', 'xbox', 'psn'] as const;
 export type PubgPlatform = (typeof PUBG_PLATFORMS)[number];
@@ -36,6 +42,9 @@ export interface AppConfig {
   interactionMode: InteractionMode;
   adviceMode: AdviceMode;
   pollIntervalSec: number;
+  pollSchedule: PollScheduleEntry[];
+  pollScheduleFilePath: string;
+  pollActiveIdleMinutes: number;
   maxMatchAgeMinutes: number;
   includeIbr: boolean;
   includeArcade: boolean;
@@ -48,6 +57,7 @@ export interface AppConfig {
   browserIdleTimeoutSec: number;
   timezone: string;
   logLevel: LogLevel;
+  startupNotifyEnabled: boolean;
   updateCheckEnabled: boolean;
   updateCheckRepo: string;
   updateCheckBranch: string;
@@ -244,6 +254,40 @@ function loadSeedPlayers(
     .map((pubgName): SeedPlayerInput => ({ pubgName }));
 }
 
+function stripWrappingQuotes(raw: string): string {
+  if (
+    raw.length >= 2 &&
+    ((raw.startsWith("'") && raw.endsWith("'")) || (raw.startsWith('"') && raw.endsWith('"')))
+  ) {
+    return raw.slice(1, -1).trim();
+  }
+  return raw;
+}
+
+function loadPollSchedule(
+  pollScheduleFilePath: string,
+  pollScheduleEnv: string | undefined,
+  cwd: string,
+): PollScheduleEntry[] {
+  const resolvedPath = resolve(cwd, pollScheduleFilePath);
+  if (existsSync(resolvedPath)) {
+    const content = readFileSync(resolvedPath, 'utf8');
+    return parsePollScheduleJson(content, `poll schedule file "${resolvedPath}"`);
+  }
+
+  const normalized = trimToUndefined(pollScheduleEnv);
+  if (!normalized) {
+    return [];
+  }
+
+  const unwrapped = stripWrappingQuotes(normalized);
+  if (!unwrapped) {
+    return [];
+  }
+
+  return parsePollScheduleJson(unwrapped, 'POLL_SCHEDULE');
+}
+
 const rawEnvSchema = z.object({
   KOOK_BOT_TOKEN: z.preprocess(
     (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
@@ -261,6 +305,12 @@ const rawEnvSchema = z.object({
   INTERACTION_MODE: optionalEnumEnvSchema(INTERACTION_MODES, 'push_only'),
   ADVICE_MODE: optionalEnumEnvSchema(ADVICE_MODES, 'rules'),
   POLL_INTERVAL_SEC: positiveIntEnvSchema('POLL_INTERVAL_SEC', 120),
+  POLL_SCHEDULE: z.string().optional(),
+  POLL_SCHEDULE_FILE_PATH: z.preprocess(
+    (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
+    z.string().default('./data/poll-schedule.json'),
+  ),
+  POLL_ACTIVE_IDLE_MINUTES: positiveIntEnvSchema('POLL_ACTIVE_IDLE_MINUTES', 16),
   MAX_MATCH_AGE_MINUTES: positiveIntEnvSchema('MAX_MATCH_AGE_MINUTES', 60),
   INCLUDE_IBR: booleanEnvSchema('INCLUDE_IBR', true),
   INCLUDE_ARCADE: booleanEnvSchema('INCLUDE_ARCADE', false),
@@ -282,6 +332,7 @@ const rawEnvSchema = z.object({
   TIMEZONE: z.string().optional(),
   TZ: z.string().optional(),
   LOG_LEVEL: optionalEnumEnvSchema(LOG_LEVELS, 'info'),
+  STARTUP_NOTIFY_ENABLED: booleanEnvSchema('STARTUP_NOTIFY_ENABLED', true),
   UPDATE_CHECK_ENABLED: booleanEnvSchema('UPDATE_CHECK_ENABLED', true),
   UPDATE_CHECK_REPO: z.preprocess(
     (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
@@ -333,6 +384,7 @@ export function loadConfig(
   }
 
   const seedPlayers = loadSeedPlayers(data.PLAYERS_FILE_PATH, data.SEED_PLAYERS, cwd);
+  const pollSchedule = loadPollSchedule(data.POLL_SCHEDULE_FILE_PATH, data.POLL_SCHEDULE, cwd);
 
   return {
     kookBotToken: data.KOOK_BOT_TOKEN,
@@ -342,6 +394,9 @@ export function loadConfig(
     interactionMode: data.INTERACTION_MODE,
     adviceMode: data.ADVICE_MODE,
     pollIntervalSec: data.POLL_INTERVAL_SEC,
+    pollSchedule,
+    pollScheduleFilePath: data.POLL_SCHEDULE_FILE_PATH,
+    pollActiveIdleMinutes: data.POLL_ACTIVE_IDLE_MINUTES,
     maxMatchAgeMinutes: data.MAX_MATCH_AGE_MINUTES,
     includeIbr: data.INCLUDE_IBR,
     includeArcade: data.INCLUDE_ARCADE,
@@ -354,6 +409,7 @@ export function loadConfig(
     browserIdleTimeoutSec: data.BROWSER_IDLE_TIMEOUT_SEC,
     timezone,
     logLevel: data.LOG_LEVEL,
+    startupNotifyEnabled: data.STARTUP_NOTIFY_ENABLED,
     updateCheckEnabled: data.UPDATE_CHECK_ENABLED,
     updateCheckRepo: data.UPDATE_CHECK_REPO,
     updateCheckBranch: data.UPDATE_CHECK_BRANCH,

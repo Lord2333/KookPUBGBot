@@ -33,12 +33,12 @@ function makeJsonResponse(body: unknown, status = 200): Response {
 }
 
 describe('version utilities', () => {
-  it('reads current package.json version as 1.0.1 and formats display version as v1.0.1', () => {
+  it('reads current package.json version as 1.0.2 and formats display version as v1.0.2', () => {
     const localVersion = readLocalVersion();
-    expect(localVersion).toBe('1.0.1');
-    expect(formatDisplayVersion(localVersion)).toBe('v1.0.1');
-    expect(normalizeVersion('v1.0.1')).toBe('1.0.1');
-    expect(normalizeVersion('  V1.0.1  ')).toBe('1.0.1');
+    expect(localVersion).toBe('1.0.2');
+    expect(formatDisplayVersion(localVersion)).toBe('v1.0.2');
+    expect(normalizeVersion('v1.0.2')).toBe('1.0.2');
+    expect(normalizeVersion('  V1.0.2  ')).toBe('1.0.2');
   });
 
   it('compares semver versions numerically including v-prefix and prereleases', () => {
