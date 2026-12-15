@@ -7,6 +7,10 @@ import {
   type MatchReportViewModel,
 } from '../../src/render/card-html.js';
 import {
+  buildDailySummaryCardHtml,
+  type DailySummaryCardViewModel,
+} from '../../src/render/daily-card-html.js';
+import {
   detectAvailableChromiumPath,
   PlaywrightCardRenderer,
   type BrowserContextLike,
@@ -741,8 +745,143 @@ describeRealChromium('PlaywrightCardRenderer (real Chromium PNG smoke test)', ()
       expect(compactWidth).toBe(1920);
       expect(compactHeight).toBeGreaterThan(300);
       expect(compactHeight).toBeLessThan(fullHeight);
+
+      // Render a Daily Battle Summary ("今日战况") card reusing the same Chromium instance
+      const dailyBuf = await renderer.renderDailySummary(makeDailyViewModel());
+      expect(dailyBuf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+      expect(dailyBuf.readUInt32BE(16)).toBe(1920);
+      expect(dailyBuf.readUInt32BE(20)).toBeGreaterThan(800);
     } finally {
       await renderer.close();
     }
   }, 30_000);
+});
+
+function makeDailyViewModel(
+  overrides: Partial<DailySummaryCardViewModel> = {},
+): DailySummaryCardViewModel {
+  return {
+    gamingDate: '2026-12-15',
+    sessionRangeText: '19:40 ~ 23:15',
+    timezone: 'Asia/Shanghai',
+    totalMatches: 3,
+    totalWins: 1,
+    squadTotalKills: 18,
+    squadTotalDamage: 2950,
+    anyTelemetryDegraded: false,
+    matches: [
+      {
+        matchId: 'm-1',
+        mapZh: '艾伦格',
+        modeLabel: '四排 TPP',
+        rank: 1,
+        totalTeams: 26,
+        won: true,
+        startedAtMs: Date.parse('2026-12-15T11:40:00.000Z'),
+        finishedAtMs: Date.parse('2026-12-15T12:08:00.000Z'),
+        durationSec: 1680,
+        squadKills: 11,
+        squadDamage: 1650,
+        telemetryDegraded: false,
+      },
+    ],
+    players: [
+      {
+        accountId: 'acc-1',
+        pubgName: 'AlphaSniper',
+        displayName: '阿强',
+        matchesPlayed: 3,
+        wins: 1,
+        top5Count: 2,
+        avgRank: 4.3,
+        bestRank: 1,
+        totalKills: 11,
+        totalAssists: 4,
+        totalDeaths: 2,
+        kda: 7.5,
+        totalDbnos: 9,
+        totalDamage: 1750,
+        avgDamage: 583.3,
+        totalRevives: 2,
+        totalSurvivalTimeSec: 3600,
+        avgSurvivalTimeSec: 1200,
+        headshotKills: 4,
+        longestKill: 245,
+        totalHeals: 8,
+        totalBoosts: 9,
+        totalHealAmount: 320,
+        totalThrowablePickups: 12,
+        totalThrowablesUsed: 8,
+        totalThrowableDamage: 190,
+        totalThrowableKills: 1,
+        totalFriendlyFireDamage: 0,
+        earlyDeathCount: 0,
+        bluezoneDeathCount: 0,
+        selfKillCount: 0,
+        telemetryMatchesCount: 3,
+        telemetryDegradedMatchesCount: 0,
+      },
+    ],
+    overallHeadline: '今日共战 3 局成功吃鸡 1 次，全队合力拿下 18 淘汰与 2950 总伤害。',
+    reviews: [
+      {
+        accountId: 'acc-1',
+        playerName: '阿强',
+        tags: ['火力核心', '道具大师'],
+        comment: '今日合计打出 1750 伤害（KDA 7.50），稳居全队火力中坚。',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+describe('buildDailySummaryCardHtml', () => {
+  it('renders offline 960px daily summary HTML with KDA, damage, healing, throwable pickups, throwable damage, and reviews', () => {
+    const html = buildDailySummaryCardHtml(makeDailyViewModel());
+
+    expect(html).toContain('data-card-type="daily-summary"');
+    expect(html).toContain('theme-chicken');
+    expect(html).toContain('今日战况');
+    expect(html).toContain('2026-12-15');
+    expect(html).toContain('19:40 ~ 23:15');
+    expect(html).toContain('AlphaSniper');
+    expect(html).toContain('7.50');
+    expect(html).toContain('1750');
+    expect(html).toContain('320<span class="unit"> HP</span>');
+    expect(html).toContain('12<span class="unit"> 件</span>');
+    expect(html).toContain('190');
+    expect(html).toContain('火力核心');
+    expect(html).toContain('道具大师');
+    expect(html).not.toMatch(/https?:\/\//i);
+    expect(html).not.toMatch(/<link\b/i);
+    expect(html).not.toMatch(/<img\b/i);
+    expect(html).not.toMatch(/@import\b/i);
+  });
+
+  it('handles zero-win theme, degraded telemetry fallback, omitted reviews, and HTML escaping', () => {
+    const xss = '<script>alert("x")</script>';
+    const html = buildDailySummaryCardHtml(
+      makeDailyViewModel({
+        totalWins: 0,
+        anyTelemetryDegraded: true,
+        overallHeadline: null,
+        reviews: [],
+        players: [
+          {
+            ...makeDailyViewModel().players[0],
+            pubgName: xss,
+            telemetryMatchesCount: 0,
+            telemetryDegradedMatchesCount: 3,
+          },
+        ],
+      }),
+    );
+
+    expect(html).toContain('theme-default');
+    expect(html).toContain('遥测缺省');
+    expect(html).toContain('部分对局遥测暂不可用');
+    expect(html).not.toContain('data-section="reviews"');
+    expect(html).not.toContain('<script>');
+    expect(html).toContain('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
+  });
 });

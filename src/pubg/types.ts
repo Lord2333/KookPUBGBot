@@ -21,6 +21,9 @@ export interface PubgParticipant {
   headshotKills: number;
   longestKill: number;
   winPlace: number;
+  heals?: number;
+  boosts?: number;
+  deathType?: string;
 }
 
 export interface PubgRoster {
@@ -65,6 +68,9 @@ export interface PlayerTelemetrySignals {
   accountId: string;
   throwableDamage: number;
   throwableKills: number;
+  throwablePickups: number;
+  throwablesUsed: number;
+  healAmount: number;
   vehicleKills: number;
   meleeKills: number;
   crossbowKills: number;

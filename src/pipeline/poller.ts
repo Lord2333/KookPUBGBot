@@ -47,6 +47,7 @@ export interface MatchPollerOptions {
   pollSchedule?: readonly PollScheduleEntry[];
   timezone?: string;
   activeIdleMinutes?: number;
+  onSessionIdle?: (referenceMatchMs: number) => Promise<void> | void;
   logger?: PipelineLogger;
   nowMs?: () => number;
   runImmediatelyOnStart?: boolean;
@@ -76,6 +77,7 @@ export class MatchPoller {
   private readonly compiledSchedule: readonly CompiledPollScheduleRule[];
   private readonly timezone: string;
   private readonly activeIdleMinutes: number;
+  private readonly onSessionIdle?: (referenceMatchMs: number) => Promise<void> | void;
   private readonly logger: PipelineLogger;
   private readonly nowMs: () => number;
   private readonly runImmediatelyOnStart: boolean;
@@ -85,6 +87,8 @@ export class MatchPoller {
   private inFlightPoll: Promise<PollOnceResult> | null = null;
   private stopRequested = false;
   private activeBoostExpiresAtMs: number | null = null;
+  private sessionPendingSummaryExpiresAtMs: number | null = null;
+  private sessionLastMatchAtMs: number | null = null;
 
   constructor(options: MatchPollerOptions) {
     if (!Number.isFinite(options.pollIntervalSec) || options.pollIntervalSec <= 0) {
@@ -108,6 +112,7 @@ export class MatchPoller {
     this.compiledSchedule = compilePollSchedule(options.pollSchedule ?? []);
     this.timezone = options.timezone ?? DEFAULT_TIMEZONE;
     this.activeIdleMinutes = activeIdleMinutes;
+    this.onSessionIdle = options.onSessionIdle;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.runImmediatelyOnStart = options.runImmediatelyOnStart ?? true;
@@ -119,6 +124,11 @@ export class MatchPoller {
   }
 
   activateFastPolling(): ActivateFastPollingResult {
+    const now = this.nowMs();
+    if (this.sessionPendingSummaryExpiresAtMs !== null) {
+      this.sessionPendingSummaryExpiresAtMs = now + this.activeIdleMinutes * 60_000;
+    }
+
     if (this.compiledSchedule.length === 0) {
       return {
         activated: false,
@@ -128,7 +138,6 @@ export class MatchPoller {
       };
     }
 
-    const now = this.nowMs();
     const alreadyActive = this.activeBoostExpiresAtMs !== null && now < this.activeBoostExpiresAtMs;
     this.activeBoostExpiresAtMs = now + this.activeIdleMinutes * 60_000;
 
@@ -435,34 +444,64 @@ export class MatchPoller {
       }
     }
 
-    if (!this.stopRequested && this.compiledSchedule.length > 0) {
+    if (!this.stopRequested) {
       const now = this.nowMs();
-      if (newlyCompletedMatches > 0) {
-        const wasBoosted = this.activeBoostExpiresAtMs !== null && now < this.activeBoostExpiresAtMs;
-        this.activeBoostExpiresAtMs = now + this.activeIdleMinutes * 60_000;
-        if (!wasBoosted) {
+
+      if (this.compiledSchedule.length > 0) {
+        if (newlyCompletedMatches > 0) {
+          const wasBoosted =
+            this.activeBoostExpiresAtMs !== null && now < this.activeBoostExpiresAtMs;
+          this.activeBoostExpiresAtMs = now + this.activeIdleMinutes * 60_000;
+          if (!wasBoosted) {
+            this.logger.info(
+              {
+                fastIntervalSec: this.pollIntervalSec,
+                activeIdleMinutes: this.activeIdleMinutes,
+                completedMatches: newlyCompletedMatches,
+              },
+              'Completed match detected; switching to fast active-gaming polling',
+            );
+          } else {
+            this.logger.debug(
+              {
+                activeIdleMinutes: this.activeIdleMinutes,
+                completedMatches: newlyCompletedMatches,
+              },
+              'Completed match detected; extending fast active-gaming polling window',
+            );
+          }
+        } else if (this.activeBoostExpiresAtMs !== null && now >= this.activeBoostExpiresAtMs) {
+          this.activeBoostExpiresAtMs = null;
           this.logger.info(
-            {
-              fastIntervalSec: this.pollIntervalSec,
-              activeIdleMinutes: this.activeIdleMinutes,
-              completedMatches: newlyCompletedMatches,
-            },
-            'Completed match detected; switching to fast active-gaming polling',
-          );
-        } else {
-          this.logger.debug(
-            {
-              activeIdleMinutes: this.activeIdleMinutes,
-              completedMatches: newlyCompletedMatches,
-            },
-            'Completed match detected; extending fast active-gaming polling window',
+            'Active-gaming fast polling idle timeout reached; reverting to scheduled poll cadence',
           );
         }
-      } else if (this.activeBoostExpiresAtMs !== null && now >= this.activeBoostExpiresAtMs) {
-        this.activeBoostExpiresAtMs = null;
-        this.logger.info(
-          'Active-gaming fast polling idle timeout reached; reverting to scheduled poll cadence',
-        );
+      }
+
+      if (pushedReports > 0) {
+        this.sessionLastMatchAtMs = now;
+        this.sessionPendingSummaryExpiresAtMs = now + this.activeIdleMinutes * 60_000;
+      } else if (
+        this.sessionPendingSummaryExpiresAtMs !== null &&
+        now >= this.sessionPendingSummaryExpiresAtMs
+      ) {
+        const referenceMatchMs = this.sessionLastMatchAtMs ?? now;
+        this.sessionPendingSummaryExpiresAtMs = null;
+        this.sessionLastMatchAtMs = null;
+        if (this.onSessionIdle) {
+          this.logger.info(
+            { activeIdleMinutes: this.activeIdleMinutes, referenceMatchMs },
+            'Session idle timeout reached after matches; triggering daily summary callback',
+          );
+          try {
+            await this.onSessionIdle(referenceMatchMs);
+          } catch (err) {
+            this.logger.error(
+              { err: formatError(err), referenceMatchMs },
+              'Unhandled error in onSessionIdle callback',
+            );
+          }
+        }
       }
     }
 

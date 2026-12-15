@@ -54,6 +54,7 @@ describe('loadConfig', () => {
       timezone: 'Asia/Shanghai',
       logLevel: 'info',
       startupNotifyEnabled: true,
+      dailySummaryEnabled: true,
       updateCheckEnabled: true,
       updateCheckRepo: 'Lord2333/KookPUBGBot',
       updateCheckBranch: 'main',
@@ -320,6 +321,7 @@ describe('loadConfig', () => {
         POLL_SCHEDULE: `'{"0 1 * * *":"60","30 13 * * 1-5":"30","30 13 * * 0,6":"10"}'`,
         POLL_ACTIVE_IDLE_MINUTES: '20',
         STARTUP_NOTIFY_ENABLED: 'false',
+        DAILY_SUMMARY_ENABLED: 'false',
       },
       cwd,
     );
@@ -330,6 +332,7 @@ describe('loadConfig', () => {
     ]);
     expect(fromEnv.pollActiveIdleMinutes).toBe(20);
     expect(fromEnv.startupNotifyEnabled).toBe(false);
+    expect(fromEnv.dailySummaryEnabled).toBe(false);
 
     // File takes precedence over POLL_SCHEDULE env var
     mkdirSync(join(cwd, 'data'), { recursive: true });

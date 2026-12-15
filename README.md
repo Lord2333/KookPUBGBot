@@ -9,7 +9,7 @@
 - **自动发现与开黑去重**：定时批量查询监控名单（遵守 PUBG `/players` 10 人/批、10 次/分钟限流），SQLite 按 `(match_id, roster_id)` 原子去重，多名好友同局开黑**严格只发一张战绩图**；首次录入自动基线化历史对局，不刷屏。
 - **双模式部署期解耦**：通过 `INTERACTION_MODE` 自由切换纯推送模式（Mode A `push_only`）或 WebSocket 频道指令模式（Mode B `interactive`）。
 - **流式 Telemetry 彩蛋提取**：边解压边解析 gzip 遥测 JSON 数组（80 MB 体积保护），按需展示投掷/爆破物、载具击杀、近战、弩箭、友伤警告、150m+ 超远狙杀及离奇阵亡；遥测缺失或异常时自动降级为仅基础战绩图。
-- **个人复盘建议（预留 LLM 接口）**：默认内置零费用规则引擎（`rules`），支持关闭（`off`），并在架构层完整预留 `AdviceProvider` 接口供未来接入 LLM（v1 不发起任何外部 LLM HTTP 请求）。
+- **个人复盘建议与「今日战况」停局汇总（预留 LLM 接口）**：默认内置零费用规则引擎（`rules`），支持关闭（`off`）；单局复盘预留 `AdviceProvider` 接口，打完游戏停局（默认连续 26 分钟无新对局）自动统计全天 **KDA、总伤害、总治疗、道具拾取量、道具伤害**并生成「今日战况」汇总长图与个人简评，同时完整预留 `DailySummaryReviewProvider` 接口供未来接入大模型生成详细复盘（v1 不发起任何外部 LLM HTTP 请求）。
 - **低资源单容器自托管**：Node.js 22 内置 `node:sqlite` + 串行 Playwright Chromium（并发度 1 + 空闲自动关闭）+ 容器内置 `Noto Sans CJK` 离线中文字体，适合 1–2 GB 内存 Linux VPS 或家庭 NAS 长期运行。
 
 ---
@@ -22,7 +22,7 @@
 |---|---|---|
 | 定时轮询 + 自动发图 | 开启 | 开启 |
 | KOOK WebSocket 长连接 | **不建立**（零网关请求） | 开启（含心跳、断线重连、`sn` 顺序去重） |
-| 频道 `!pubg` 指令交互 | 不支持 | 支持全部 10 条 `!pubg` 指令 |
+| 频道 `!pubg` 指令交互 | 不支持 | 支持全部 12 条 `!pubg` 指令 |
 | 玩家名单真源 | **声明式配置**（`data/players.json` 或 `SEED_PLAYERS`） | **SQLite 运行时真源**（通过频道指令增删改） |
 | 重启时的名单同步行为 | 每次启动按配置文件同步：新增并基线化、移除则停用 | 配置文件**仅首次启动导入一次**（写入 `initial_seed_completed='1'`），后续重启不再覆盖 |
 | KOOK 开发者后台设置 | 仅需 Bot Token 与频道发言/上传权限 | 需在后台将连接模式设为 **WebSocket**，并授予频道消息读取权限 |
@@ -174,7 +174,7 @@ PUBG_HTTP_PROXY=http://host.docker.internal:7890
 
 ---
 
-## Mode B 频道指令清单（全部 11 条）
+## Mode B 频道指令清单（全部 12 条）
 
 仅在 `INTERACTION_MODE=interactive` 时生效，且仅响应 `KOOK_CHANNEL_ID` 频道内普通成员发送的消息（自动忽略其他频道、私信及 Bot 消息）：
 
@@ -186,6 +186,7 @@ PUBG_HTTP_PROXY=http://host.docker.internal:7890
 | `!pubg remove <PUBG_ID>` | 将指定玩家移出监控名单（停用） | 全员 / 管理员* |
 | `!pubg list` | 查看当前监控玩家列表（含备注、平台、是否绑定）及自动推送状态 | 全员 |
 | `!pubg last [PUBG_ID]` | 手动拉取并推送最新一局战绩图（省略 `<PUBG_ID>` 时查询发送者绑定的账号；允许重发已推送过的对局） | 全员 |
+| `!pubg today` | 立即统计当日全部已记录对局并推送「今日战况」汇总长图与表现简评 | 全员 |
 | `!pubg start` | 开打时手动立即切换至高频检测模式（按 `POLL_INTERVAL_SEC`，默认 2 分钟/次；若连续 `POLL_ACTIVE_IDLE_MINUTES` 分钟无新对局结束自动恢复计划频率） | 全员 |
 | `!pubg pause` | 暂停定时自动推送（持久化到 SQLite，不影响手动 `!pubg last`） | 全员 / 管理员* |
 | `!pubg resume` | 恢复定时自动推送 | 全员 / 管理员* |
@@ -262,6 +263,14 @@ export class CustomLlmAdviceProvider implements AdviceProvider {
 
 2. 在 `src/advice/factory.ts` 的 `createAdviceProvider(mode, logger)` 中将 `case 'llm':` 替换为你的实现类即可。
 
+### 「今日战况」停局自动汇总与未来大模型接口
+
+当开启 `DAILY_SUMMARY_ENABLED=true`（默认开启）时，机器人会在每局战报成功推送后自动把每位监控好友的当日数据写入 SQLite `daily_match_stats` 表（以本地时区凌晨 `06:00` 为游戏日分界，跨零点夜场自动归属同一天）：
+
+- **自动触发时机**：在完成至少一局对局后，若连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 `26` 分钟）未检测到新对局完成，判定今日开黑结束，自动汇总当日从首局到末局的全员数据（**KDA、总伤害、总治疗 HP / 药能与救援、道具拾取与使用量、道具伤害与淘汰**等）及战局轨迹，离线渲染 `960px @ 2x DPR` **「今日战况」**长图并推送到频道（含幂等水位线防重复发送；若当晚再次开黑结束后会自动更新发送全天汇总）。
+- **手动查询**：在 Mode B 频道中随时可发送 `!pubg today` 立即生成并推送当日「今日战况」。
+- **预留大模型详细复盘接口**：当日简评默认由离线规则引擎 `RuleBasedDailySummaryProvider` 生成；所有脱敏后的全天上下文类型与标准接口定义在 [`src/advice/daily-summary-types.ts`](src/advice/daily-summary-types.ts)（`DailySummaryReviewContext` / `DailySummaryReviewProvider`），工厂与占位实现位于 [`src/advice/daily-summary-provider.ts`](src/advice/daily-summary-provider.ts)（`ReservedLlmDailySummaryProvider`），未来只需实现 `DailySummaryReviewProvider` 即可无缝接入大模型深度复盘。
+
 > **重要内容边界约束**：无论规则引擎还是未来接入的 LLM Provider，**严禁**在提示词、规则文案或输出建议中提及、推断或暗示任何外挂、作弊、封禁相关内容，复盘建议必须严格聚焦于团队配合、交战节奏、走位转移与道具使用等客观技战术维度。
 
 ---
@@ -279,7 +288,7 @@ export class CustomLlmAdviceProvider implements AdviceProvider {
 | `POLL_INTERVAL_SEC` | 否 | `120` | 基础轮询间隔（秒，正整数）；启用 `POLL_SCHEDULE` 时作为完局或 `!pubg start` 后的高频检测间隔 |
 | `POLL_SCHEDULE` | 否 | 空 | 分时段动态检测计划表 JSON（`{"cron":"分钟"}`），留空则按 `POLL_INTERVAL_SEC` 固定轮询 |
 | `POLL_SCHEDULE_FILE_PATH` | 否 | `./data/poll-schedule.json` | 计划表 JSON 文件路径（存在时优先于 `POLL_SCHEDULE`，示例见 `data/poll-schedule.example.json`） |
-| `POLL_ACTIVE_IDLE_MINUTES` | 否 | `26` | 进入高频检测后，连续无新对局自动恢复计划频率的空闲时长（分钟，默认 26 分钟覆盖完整单局） |
+| `POLL_ACTIVE_IDLE_MINUTES` | 否 | `26` | 完局或 `!pubg start` 后保持高频检测、以及停局自动触发「今日战况」汇总所需的连续空闲时长（分钟，默认 26 分钟覆盖完整单局） |
 | `MAX_MATCH_AGE_MINUTES` | 否 | `60` | 超过该结束时长的旧对局自动跳过（分钟） |
 | `INCLUDE_IBR` | 否 | `true` | 是否播报街机「激战模式」（Intense Battle Royale，含 `ibr`/`ibr-fpp`），独立于 `INCLUDE_ARCADE`（默认开启，不会顺带放行死斗/训练场） |
 | `INCLUDE_ARCADE` | 否 | `false` | 是否播报其他街机/死斗（TDM）/训练场模式 |
@@ -291,9 +300,10 @@ export class CustomLlmAdviceProvider implements AdviceProvider {
 | `PUBG_HTTP_PROXY` | 否 | 空 | PUBG API 与 Telemetry 专用 HTTP/HTTPS 代理 |
 | `HTTPS_PROXY` | 否 | 空 | 备选代理（仅在 `PUBG_HTTP_PROXY` 未设置时生效） |
 | `BROWSER_IDLE_TIMEOUT_SEC` | 否 | `60` | Playwright Chromium 空闲自动关闭超时（秒） |
-| `TZ` | 否 | `Asia/Shanghai` | 对局结束时间、计划表时区与日志显示时区（也支持 `TIMEZONE` 覆盖） |
+| `TZ` | 否 | `Asia/Shanghai` | 对局结束时间、计划表时区、游戏日分界与日志显示时区（也支持 `TIMEZONE` 覆盖） |
 | `LOG_LEVEL` | 否 | `info` | 日志级别：`fatal`/`error`/`warn`/`info`/`debug`/`trace`/`silent` |
 | `STARTUP_NOTIFY_ENABLED` | 否 | `true` | 启动完成后是否在 `KOOK_CHANNEL_ID` 发送 Markdown 富文本上线提示 |
+| `DAILY_SUMMARY_ENABLED` | 否 | `true` | 检测到打完游戏（连续空闲 `POLL_ACTIVE_IDLE_MINUTES` 分钟无新对局）后，是否自动生成并推送「今日战况」汇总长图 |
 | `UPDATE_CHECK_ENABLED` | 否 | `true` | 是否开启 GitHub 仓库 `package.json` 版本自动更新检测（发现新版本后在频道提示一次并附最新 Release 链接） |
 | `UPDATE_CHECK_REPO` | 否 | `Lord2333/KookPUBGBot` | 用于检测新版本的 GitHub 仓库（`owner/repo` 格式） |
 | `UPDATE_CHECK_BRANCH` | 否 | `main` | 检测 `package.json` 所使用的 GitHub 分支 |
@@ -315,7 +325,10 @@ npx playwright install chromium
 # 使用模拟吃鸡对局本地渲染战绩卡片（输出 ./preview-card.png）
 npm run preview:card
 
-# 一次渲染全部三种三级头吃鸡主角顶部背景效果（吃鸡 / 第 2 名遗憾 / 5 分钟内落地成盒）
+# 单独预览「今日战况」汇总长图（输出 ./preview-daily-summary.png）
+npm run preview:card -- --daily
+
+# 一次渲染全部卡片预览（吃鸡 / 第 2 名遗憾 / 5 分钟内落地成盒 / 今日战况）
 npm run preview:card -- --all
 
 # 运行 TypeScript 编译与全部测试
@@ -326,7 +339,7 @@ npm test
 npm run dev
 ```
 
-执行 `npm run preview:card` 后会在项目根目录生成 `preview-card.png`（`--all` 还会生成 `preview-card-runner-up.png` 与 `preview-card-early-death.png`，均已加入 `.gitignore`），可直接打开检查中文字体、三级头鸡顶部特效、数值对齐、高光彩蛋与复盘建议排版效果。
+执行 `npm run preview:card` 后会在项目根目录生成 `preview-card.png`（`--daily` 生成 `preview-daily-summary.png`，`--all` 还会生成 `preview-card-runner-up.png` 与 `preview-card-early-death.png`，均已加入 `.gitignore`），可直接打开检查中文字体、三级头鸡顶部特效、数值对齐、高光彩蛋与复盘建议排版效果。
 
 ---
 

@@ -114,6 +114,7 @@ function makeConfig(dbPath: string, overrides: Partial<AppConfig> = {}): AppConf
     timezone: 'Asia/Shanghai',
     logLevel: 'silent',
     startupNotifyEnabled: false,
+    dailySummaryEnabled: true,
     updateCheckEnabled: false,
     updateCheckRepo: 'Lord2333/KookPUBGBot',
     updateCheckBranch: 'main',
@@ -160,6 +161,7 @@ function makeMockClients() {
 
   const cardRenderer = {
     render: vi.fn(async (_vm: MatchReportViewModel): Promise<Buffer> => Buffer.from('png-bytes')),
+    renderDailySummary: vi.fn(async (): Promise<Buffer> => Buffer.from('daily-png-bytes')),
     close: vi.fn(async (): Promise<void> => {}),
   };
 
@@ -1278,6 +1280,139 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         expect.stringContaining('startup online notification'),
       );
       await appFailNotice.stop();
+      activeApps.pop();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('auto-pushes Daily Battle Summary ("今日战况") after 26 min idle post-match without duplicating, and supports manual !pubg today', async () => {
+      vi.useFakeTimers();
+      // 2026-12-15 20:00:00 CST (evening 5m schedule slot -> accelerates to 2m after match)
+      const startMs = Date.parse('2026-12-15T20:00:00+08:00');
+      vi.setSystemTime(startMs);
+
+      const dbPath = createTempDbPath();
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      let capturedOnEvent: KookWsClientOptions['onEvent'] | null = null;
+      const logger = createSilentLogger();
+
+      // Seed Alice with no historical matches
+      pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        { accountId: 'acc-alice', name: 'Alice', platform: 'steam', matchIds: [] },
+      ]);
+
+      // First poll discovers match-e2e-1; subsequent polls see no new matches
+      pubgClient.fetchPlayersByIds.mockResolvedValue([
+        { accountId: 'acc-alice', name: 'Alice', platform: 'steam', matchIds: ['match-e2e-1'] },
+      ]);
+      pubgClient.fetchMatch.mockResolvedValue({
+        matchId: 'match-e2e-1',
+        platform: 'steam',
+        createdAt: new Date(startMs - 20 * 60_000).toISOString(),
+        durationSec: 1140,
+        mapName: 'Baltic_Main',
+        gameMode: 'squad',
+        matchType: 'official',
+        isCustomMatch: false,
+        telemetryUrl: null,
+        rosters: [
+          {
+            rosterId: 'roster-e2e-1',
+            teamId: 1,
+            rank: 1,
+            won: true,
+            participants: [
+              {
+                accountId: 'acc-alice',
+                name: 'Alice',
+                kills: 6,
+                assists: 2,
+                dbnos: 5,
+                damageDealt: 780,
+                revives: 1,
+                survivalTimeSec: 1140,
+                headshotKills: 2,
+                longestKill: 210,
+                winPlace: 1,
+                heals: 4,
+                boosts: 5,
+                deathType: 'alive',
+              },
+            ],
+          },
+        ],
+      });
+
+      const app = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'interactive',
+          startupNotifyEnabled: false,
+          dailySummaryEnabled: true,
+          seedPlayers: [{ pubgName: 'Alice', displayName: '阿丽' }],
+          pollIntervalSec: 120,
+          pollSchedule: [{ cron: '0 18 * * *', intervalSec: 300 }],
+          pollActiveIdleMinutes: 26,
+        }),
+        {
+          logger,
+          pubgClient,
+          kookClient,
+          cardRenderer,
+          createKookWsClient: (wsOpts) => {
+            capturedOnEvent = wsOpts.onEvent;
+            return {
+              start: vi.fn(async () => {}),
+              stop: vi.fn(async () => {}),
+            };
+          },
+          nowMs: () => Date.now(),
+          runPollerImmediatelyOnStart: true,
+        },
+      );
+      activeApps.push(app);
+
+      await app.start();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Match card pushed once; daily summary NOT yet pushed
+      expect(cardRenderer.render).toHaveBeenCalledTimes(1);
+      expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(0);
+
+      // Advance 24 minutes (12 fast polls of 2 min each) -> still inside 26-min idle window
+      for (let i = 0; i < 12; i += 1) {
+        await vi.advanceTimersByTimeAsync(120_000);
+      }
+      expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(0);
+
+      // Advance final 2 minutes (total 26 min idle since match finished) -> auto-pushes 今日战况 once!
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(1);
+      expect(kookClient.uploadAsset).toHaveBeenLastCalledWith(
+        expect.any(Buffer),
+        'pubg-daily-summary-2026-12-15.png',
+      );
+      expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(2);
+
+      // Further idle polls (e.g. 20 minutes) must NOT re-send daily summary
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(1);
+
+      // Manual !pubg today over KOOK WebSocket bypasses watermark and renders on demand
+      expect(capturedOnEvent).not.toBeNull();
+      await capturedOnEvent!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'chan-pubg-1',
+        author_id: 'user-42',
+        content: '!pubg today',
+        msg_id: 'msg-today-1',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, author: { id: 'user-42', username: 'Player42', bot: false } },
+      });
+
+      expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(2);
+      expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(3);
+
+      await app.stop();
       activeApps.pop();
       expect(vi.getTimerCount()).toBe(0);
     });

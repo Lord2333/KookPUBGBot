@@ -13,6 +13,10 @@
 - **分时段动态 cron 轮询计划表与完局/手动加速**：
   - 新增零依赖、支持时区与跨午夜解析的 5 位 cron 计划表引擎（`POLL_SCHEDULE` 环境变量或 `POLL_SCHEDULE_FILE_PATH` 文件，提供 `data/poll-schedule.example.json` 示例），支持 `"cron表达式": "检测间隔"`（纯数字默认为分钟，亦支持 `s`/`m`/`h` 后缀），每段规则持续至下一段规则生效并在时段边界准点切换；
   - 任意慢速时段检测到新完成的对局后，自动进入高频检测模式（按 `POLL_INTERVAL_SEC`，默认 2 分钟）；若连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 26 分钟，覆盖完整约 24 分钟单局）无新对局进行，自动回落至当前时间段的计划频率。
+- **「今日战况」停局自动汇总图与大模型预留接口**：
+  - 每次成功推送战报时自动将监控成员的淘汰/助攻/阵亡、伤害、医疗/能量消耗、遥测回血量（`LogHeal`）、投掷物拾取/使用量（去重 `LogItemPickup`）及投掷物伤害/淘汰持久化至 SQLite `daily_match_stats` 表（按本地时区凌晨 06:00 作为游戏日分界，确保跨零点夜场归属同一天）；
+  - 当检测到连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 26 分钟）未开启/结束新对局时，自动聚合当日从首局至末局全员数据（**KDA、总伤害、总治疗、道具拾取量、道具伤害**等）及战局轨迹，生成每位成员的数据与行为简评（内置离线规则引擎 `RuleBasedDailySummaryProvider`，同时预留标准 `DailySummaryReviewProvider` / `ReservedLlmDailySummaryProvider` 接口供后续接入大模型深度复盘，当前不发起外部 LLM 请求），渲染 `960px @ 2x DPR` 离线中文长图推送至频道（支持 `DAILY_SUMMARY_ENABLED` 开关与幂等水位线防重复发送）；
+  - Mode B 频道新增 `!pubg today` 指令（全员可用，随时手动生成并推送当日「今日战况」），本地预览脚本新增 `npm run preview:card -- --daily`。
 - **手动触发高频监听指令 `!pubg start`**：开打前可在频道内手动发送 `!pubg start`，立即中断当前慢速等待并切换至 2 分钟高频检测（重复发送可刷新 26 分钟活跃窗口，全员可用）。
 - **启动上线提示**：机器人完成启动后自动向目标 KOOK 频道发送 Markdown 富文本上线通知（展示版本号、运行模式、默认平台、监控人数、当前检测策略、激战模式开关及上线时间；支持通过 `STARTUP_NOTIFY_ENABLED=false` 关闭，发送异常不影响启动）。
 - **PUBG API 连通性与延迟探测**：在 `PubgClient` 中新增轻量级 `checkApiStatus()` 方法，直连或经 `PUBG_HTTP_PROXY` 探测 `GET /status` 接口（不消耗 `/players` 限流配额），实时返回连通状态与毫秒延迟。

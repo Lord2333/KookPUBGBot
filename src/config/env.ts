@@ -58,6 +58,7 @@ export interface AppConfig {
   timezone: string;
   logLevel: LogLevel;
   startupNotifyEnabled: boolean;
+  dailySummaryEnabled: boolean;
   updateCheckEnabled: boolean;
   updateCheckRepo: string;
   updateCheckBranch: string;
@@ -333,6 +334,7 @@ const rawEnvSchema = z.object({
   TZ: z.string().optional(),
   LOG_LEVEL: optionalEnumEnvSchema(LOG_LEVELS, 'info'),
   STARTUP_NOTIFY_ENABLED: booleanEnvSchema('STARTUP_NOTIFY_ENABLED', true),
+  DAILY_SUMMARY_ENABLED: booleanEnvSchema('DAILY_SUMMARY_ENABLED', true),
   UPDATE_CHECK_ENABLED: booleanEnvSchema('UPDATE_CHECK_ENABLED', true),
   UPDATE_CHECK_REPO: z.preprocess(
     (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
@@ -410,6 +412,7 @@ export function loadConfig(
     timezone,
     logLevel: data.LOG_LEVEL,
     startupNotifyEnabled: data.STARTUP_NOTIFY_ENABLED,
+    dailySummaryEnabled: data.DAILY_SUMMARY_ENABLED,
     updateCheckEnabled: data.UPDATE_CHECK_ENABLED,
     updateCheckRepo: data.UPDATE_CHECK_REPO,
     updateCheckBranch: data.UPDATE_CHECK_BRANCH,

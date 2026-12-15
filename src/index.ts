@@ -3,6 +3,8 @@ import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import pino from 'pino';
+import { createDailySummaryReviewProvider } from './advice/daily-summary-provider.js';
+import type { DailySummaryReviewProvider } from './advice/daily-summary-types.js';
 import { createAdviceProvider } from './advice/factory.js';
 import type { AdviceLogger, AdviceProvider } from './advice/types.js';
 import {
@@ -24,11 +26,13 @@ import {
   type TimerOverrides,
   type WsLike,
 } from './kook/ws-client.js';
+import { DailySummaryService } from './pipeline/daily-summary.js';
 import { MatchProcessor, type PipelineLogger } from './pipeline/match-processor.js';
 import { MatchPoller, type PollScheduleStatus } from './pipeline/poller.js';
 import { PubgClient, PubgNotFoundError } from './pubg/client.js';
 import type { PubgPlayerSummary } from './pubg/types.js';
 import { PlaywrightCardRenderer } from './render/card-renderer.js';
+import { DailyStatsStore } from './storage/daily-stats-store.js';
 import { openDatabase } from './storage/db.js';
 import { MatchStore } from './storage/match-store.js';
 import {
@@ -54,7 +58,10 @@ export type AppKookRestClient = Pick<
   'uploadAsset' | 'sendChannelImage' | 'sendChannelMessage' | 'getGatewayUrl'
 >;
 
-export type AppCardRenderer = Pick<PlaywrightCardRenderer, 'render' | 'close'>;
+export type AppCardRenderer = Pick<
+  PlaywrightCardRenderer,
+  'render' | 'renderDailySummary' | 'close'
+>;
 
 export type AppKookWsClient = Pick<KookWsClient, 'start' | 'stop'>;
 
@@ -65,6 +72,7 @@ export interface AppOverrides {
   kookClient?: AppKookRestClient;
   cardRenderer?: AppCardRenderer;
   adviceProvider?: AdviceProvider;
+  dailySummaryReviewProvider?: DailySummaryReviewProvider;
   createWebSocket?: (url: string) => WsLike;
   wsTimers?: TimerOverrides;
   createKookWsClient?: (options: KookWsClientOptions) => AppKookWsClient;
@@ -247,11 +255,14 @@ export async function createApp(
 
   let rosterStore: RosterStore;
   let matchStore: MatchStore;
+  let dailyStatsStore: DailyStatsStore;
   let pubgClient: AppPubgClient;
   let kookClient: AppKookRestClient;
   let adviceProvider: AdviceProvider;
+  let dailySummaryReviewProvider: DailySummaryReviewProvider;
   let cardRenderer: AppCardRenderer;
   let matchProcessor: MatchProcessor;
+  let dailySummaryService: DailySummaryService;
   let poller: MatchPoller;
   let wsClient: AppKookWsClient | null = null;
   let updateChecker: UpdateChecker | null = null;
@@ -262,6 +273,7 @@ export async function createApp(
   try {
     rosterStore = new RosterStore(db, nowIso);
     matchStore = new MatchStore(db, nowMs);
+    dailyStatsStore = new DailyStatsStore(db, nowIso);
 
     pubgClient =
       overrides?.pubgClient ??
@@ -279,6 +291,10 @@ export async function createApp(
     adviceProvider =
       overrides?.adviceProvider ?? createAdviceProvider(config.adviceMode, logger);
 
+    dailySummaryReviewProvider =
+      overrides?.dailySummaryReviewProvider ??
+      createDailySummaryReviewProvider(config.adviceMode, logger);
+
     cardRenderer =
       overrides?.cardRenderer ??
       new PlaywrightCardRenderer({
@@ -288,6 +304,7 @@ export async function createApp(
     matchProcessor = new MatchProcessor({
       rosterStore,
       matchStore,
+      dailyStatsStore,
       pubgClient,
       adviceProvider,
       cardRenderer,
@@ -304,6 +321,17 @@ export async function createApp(
       nowMs,
     });
 
+    dailySummaryService = new DailySummaryService({
+      dailyStatsStore,
+      reviewProvider: dailySummaryReviewProvider,
+      cardRenderer,
+      kookClient,
+      kookChannelId: config.kookChannelId,
+      timezone: config.timezone,
+      logger,
+      nowMs,
+    });
+
     poller = new MatchPoller({
       rosterStore,
       matchStore,
@@ -313,6 +341,13 @@ export async function createApp(
       pollSchedule: config.pollSchedule,
       timezone: config.timezone,
       activeIdleMinutes: config.pollActiveIdleMinutes,
+      ...(config.dailySummaryEnabled
+        ? {
+            onSessionIdle: async (referenceMatchMs: number) => {
+              await dailySummaryService.pushDailySummary({ referenceMs: referenceMatchMs });
+            },
+          }
+        : {}),
       logger,
       nowMs,
       runImmediatelyOnStart: overrides?.runPollerImmediatelyOnStart ?? true,
@@ -342,6 +377,7 @@ export async function createApp(
         pubgClient,
         kookClient,
         matchProcessor,
+        dailySummaryService,
         poller,
         config: {
           kookChannelId: config.kookChannelId,
@@ -618,6 +654,7 @@ export async function createApp(
             activePlayers,
             proxyEnabled: Boolean(config.pubgHttpProxy),
             startupNotifyEnabled: config.startupNotifyEnabled,
+            dailySummaryEnabled: config.dailySummaryEnabled,
             updateCheckEnabled: config.updateCheckEnabled,
           },
           'KookPUBGBot started',

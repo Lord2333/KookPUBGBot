@@ -4,10 +4,15 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openDatabase, withTransaction } from '../../src/storage/db.js';
+import {
+  DailyStatsStore,
+  getGamingDateKey,
+  type DailyMatchPlayerRecord,
+} from '../../src/storage/daily-stats-store.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
 
-describe('SQLite database, RosterStore, and MatchStore', () => {
+describe('SQLite database, RosterStore, MatchStore, and DailyStatsStore', () => {
   const openDbs: DatabaseSync[] = [];
   const tempDirs: string[] = [];
 
@@ -383,6 +388,172 @@ describe('SQLite database, RosterStore, and MatchStore', () => {
         pushedCount: 2,
         lastPollAt: '2026-12-12T06:00:00.000Z',
       });
+    });
+  });
+
+  describe('DailyStatsStore & getGamingDateKey', () => {
+    function makeRecord(
+      overrides: Partial<DailyMatchPlayerRecord> & Pick<DailyMatchPlayerRecord, 'matchId' | 'accountId'>,
+    ): DailyMatchPlayerRecord {
+      return {
+        gamingDate: '2026-12-15',
+        pubgName: 'Alice',
+        displayName: '阿丽',
+        rosterId: 'roster-1',
+        rank: 2,
+        totalTeams: 25,
+        won: false,
+        mapZh: '艾伦格',
+        modeLabel: '经典四排 FPP',
+        startedAtMs: Date.parse('2026-12-15T12:00:00.000Z'),
+        finishedAtMs: Date.parse('2026-12-15T12:22:00.000Z'),
+        durationSec: 1320,
+        kills: 3,
+        assists: 1,
+        deaths: 1,
+        dbnos: 2,
+        damageDealt: 412.5,
+        revives: 1,
+        survivalTimeSec: 1200,
+        headshotKills: 1,
+        longestKill: 145.3,
+        heals: 4,
+        boosts: 5,
+        healAmount: 185.6,
+        throwablePickups: 6,
+        throwablesUsed: 4,
+        throwableDamage: 92.4,
+        throwableKills: 1,
+        friendlyFireDamage: 0,
+        diedOutsideSafeZone: false,
+        selfKilled: false,
+        telemetryDegraded: false,
+        ...overrides,
+      };
+    }
+
+    it('rolls gaming date back to previous calendar day before 06:00 AM local time', () => {
+      // 2026-12-15 21:30 Asia/Shanghai => 2026-12-15
+      expect(getGamingDateKey(Date.parse('2026-12-15T13:30:00.000Z'), 'Asia/Shanghai')).toBe(
+        '2026-12-15',
+      );
+      // 2026-12-16 01:45 Asia/Shanghai => still 2026-12-15 gaming day
+      expect(getGamingDateKey(Date.parse('2026-12-15T17:45:00.000Z'), 'Asia/Shanghai')).toBe(
+        '2026-12-15',
+      );
+      // 2026-12-16 05:59:59 Asia/Shanghai => still 2026-12-15 gaming day
+      expect(getGamingDateKey(Date.parse('2026-12-15T21:59:59.000Z'), 'Asia/Shanghai')).toBe(
+        '2026-12-15',
+      );
+      // 2026-12-16 06:00:00 Asia/Shanghai => rolls over to 2026-12-16
+      expect(getGamingDateKey(Date.parse('2026-12-15T22:00:00.000Z'), 'Asia/Shanghai')).toBe(
+        '2026-12-16',
+      );
+      // Month boundary rollback: 2026-03-01 02:00 Asia/Shanghai => 2026-02-28
+      expect(getGamingDateKey(Date.parse('2026-02-28T18:00:00.000Z'), 'Asia/Shanghai')).toBe(
+        '2026-02-28',
+      );
+    });
+
+    it('upserts player match records idempotently and lists them ordered by finishedAtMs', () => {
+      const db = createMemoryDb();
+      const daily = new DailyStatsStore(db);
+
+      const m2Finish = Date.parse('2026-12-15T13:10:00.000Z');
+      const m1Finish = Date.parse('2026-12-15T12:20:00.000Z');
+
+      daily.recordMatchPlayerStats([
+        makeRecord({
+          matchId: 'm-2',
+          accountId: 'acc-bob',
+          pubgName: 'Bob',
+          displayName: null,
+          won: true,
+          rank: 1,
+          deaths: 0,
+          finishedAtMs: m2Finish,
+          damageDealt: 580,
+          healAmount: 120.5,
+          throwablePickups: 8,
+          throwablesUsed: 5,
+          throwableDamage: 140,
+          throwableKills: 2,
+          diedOutsideSafeZone: true,
+          selfKilled: false,
+          telemetryDegraded: false,
+        }),
+        makeRecord({
+          matchId: 'm-1',
+          accountId: 'acc-alice',
+          finishedAtMs: m1Finish,
+        }),
+      ]);
+
+      // Upsert same (match_id, account_id) updates fields without creating duplicates
+      daily.recordMatchPlayerStats([
+        makeRecord({
+          matchId: 'm-1',
+          accountId: 'acc-alice',
+          finishedAtMs: m1Finish,
+          kills: 5,
+          damageDealt: 600,
+          telemetryDegraded: true,
+        }),
+      ]);
+
+      // Record from another gaming day should not leak into 2026-12-15
+      daily.recordMatchPlayerStats([
+        makeRecord({
+          matchId: 'm-other-day',
+          accountId: 'acc-alice',
+          gamingDate: '2026-12-14',
+          finishedAtMs: Date.parse('2026-12-14T12:00:00.000Z'),
+        }),
+      ]);
+
+      const rows = daily.listByGamingDate('2026-12-15');
+      expect(rows).toHaveLength(2);
+      expect(rows[0].matchId).toBe('m-1');
+      expect(rows[0].kills).toBe(5);
+      expect(rows[0].damageDealt).toBe(600);
+      expect(rows[0].telemetryDegraded).toBe(true);
+      expect(rows[1].matchId).toBe('m-2');
+      expect(rows[1].won).toBe(true);
+      expect(rows[1].deaths).toBe(0);
+      expect(rows[1].diedOutsideSafeZone).toBe(true);
+      expect(daily.getLatestFinishedAtMs('2026-12-15')).toBe(m2Finish);
+      expect(daily.getLatestFinishedAtMs('2026-12-16')).toBeNull();
+    });
+
+    it('tracks unsummarized matches accurately across afternoon and evening sessions', () => {
+      const db = createMemoryDb();
+      const daily = new DailyStatsStore(db);
+
+      expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(false);
+      expect(daily.getLastSummarizedFinishedAtMs('2026-12-15')).toBeNull();
+
+      // Afternoon session finishes
+      const afternoonEnd = Date.parse('2026-12-15T07:30:00.000Z');
+      daily.recordMatchPlayerStats([
+        makeRecord({ matchId: 'm-aft', accountId: 'acc-alice', finishedAtMs: afternoonEnd }),
+      ]);
+      expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(true);
+
+      // Summary sent for afternoon session
+      daily.markDailySummarySent('2026-12-15', afternoonEnd);
+      expect(daily.getLastSummarizedFinishedAtMs('2026-12-15')).toBe(afternoonEnd);
+      expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(false);
+
+      // Evening session adds a newer match on the same gaming day
+      const eveningEnd = Date.parse('2026-12-15T14:15:00.000Z');
+      daily.recordMatchPlayerStats([
+        makeRecord({ matchId: 'm-eve', accountId: 'acc-alice', finishedAtMs: eveningEnd }),
+      ]);
+      expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(true);
+
+      // Summary sent again with updated full-day watermark
+      daily.markDailySummarySent('2026-12-15', eveningEnd);
+      expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(false);
     });
   });
 });

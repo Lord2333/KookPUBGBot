@@ -1,6 +1,10 @@
 import { existsSync } from 'node:fs';
 import { chromium } from 'playwright';
 import { buildMatchCardHtml, type MatchReportViewModel } from './card-html.js';
+import {
+  buildDailySummaryCardHtml,
+  type DailySummaryCardViewModel,
+} from './daily-card-html.js';
 
 export const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 export const CARD_VIEWPORT_WIDTH = 960;
@@ -165,12 +169,20 @@ export class PlaywrightCardRenderer {
   }
 
   async render(vm: MatchReportViewModel): Promise<Buffer> {
+    return this.enqueueRender(() => buildMatchCardHtml(vm));
+  }
+
+  async renderDailySummary(vm: DailySummaryCardViewModel): Promise<Buffer> {
+    return this.enqueueRender(() => buildDailySummaryCardHtml(vm));
+  }
+
+  private enqueueRender(buildHtml: () => string): Promise<Buffer> {
     this.pendingCount += 1;
     this.clearIdleTimer();
 
     const execute = async (): Promise<Buffer> => {
       try {
-        return await this.renderInternal(vm);
+        return await this.renderHtmlInternal(buildHtml());
       } finally {
         this.pendingCount -= 1;
         if (this.pendingCount === 0 && this.browser !== null) {
@@ -201,8 +213,7 @@ export class PlaywrightCardRenderer {
     this.clearIdleTimer();
   }
 
-  private async renderInternal(vm: MatchReportViewModel): Promise<Buffer> {
-    const html = buildMatchCardHtml(vm);
+  private async renderHtmlInternal(html: string): Promise<Buffer> {
     const browser = await this.ensureBrowser();
 
     let context: BrowserContextLike | null = null;

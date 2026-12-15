@@ -1,4 +1,5 @@
 import type { AppConfig } from '../config/env.js';
+import type { DailySummaryService } from '../pipeline/daily-summary.js';
 import type { MatchProcessor } from '../pipeline/match-processor.js';
 import { formatIntervalChinese } from '../pipeline/poll-schedule.js';
 import type {
@@ -45,6 +46,7 @@ export interface KookCommandHandlerOptions {
   };
   kookClient: Pick<KookRestClient, 'sendChannelMessage'>;
   matchProcessor: Pick<MatchProcessor, 'processMatch'>;
+  dailySummaryService?: Pick<DailySummaryService, 'pushDailySummary'>;
   poller: Pick<MatchPoller, 'bootstrapPlayerMatches'> & {
     getScheduleStatus?: () => PollScheduleStatus;
     activateFastPolling?: () => ActivateFastPollingResult;
@@ -232,6 +234,7 @@ export class KookCommandHandler {
   private readonly pubgClient: KookCommandHandlerOptions['pubgClient'];
   private readonly kookClient: KookCommandHandlerOptions['kookClient'];
   private readonly matchProcessor: KookCommandHandlerOptions['matchProcessor'];
+  private readonly dailySummaryService?: KookCommandHandlerOptions['dailySummaryService'];
   private readonly poller: KookCommandHandlerOptions['poller'];
   private readonly config: KookCommandHandlerConfig;
   private readonly logger: LoggerLike;
@@ -246,6 +249,7 @@ export class KookCommandHandler {
     this.pubgClient = options.pubgClient;
     this.kookClient = options.kookClient;
     this.matchProcessor = options.matchProcessor;
+    this.dailySummaryService = options.dailySummaryService;
     this.poller = options.poller;
     this.config = options.config;
     this.logger = options.logger ?? NOOP_LOGGER;
@@ -335,6 +339,9 @@ export class KookCommandHandler {
         return;
       case 'last':
         await this.handleLast(event, authorId, parsed.argsRaw);
+        return;
+      case 'today':
+        await this.handleToday(event);
         return;
       case 'start':
         await this.handleStart(event);
@@ -890,6 +897,33 @@ export class KookCommandHandler {
     await this.replySafely(event, `${headline}${pausedWarning}`, 'start_ok');
   }
 
+  private async handleToday(event: KookEventPayload): Promise<void> {
+    if (!this.dailySummaryService) {
+      await this.replySafely(event, '今日战况统计功能暂未启用。', 'today_disabled');
+      return;
+    }
+
+    const result = await this.dailySummaryService.pushDailySummary({ force: true });
+    if (result.sent) {
+      return;
+    }
+
+    if (result.skippedReason === 'no_matches') {
+      await this.replySafely(
+        event,
+        `今日（\`${escapeKMarkdown(result.gamingDate)}\`）暂无已统计的对局记录，打完一局后再来查看吧！`,
+        'today_no_matches',
+      );
+      return;
+    }
+
+    await this.replySafely(
+      event,
+      `暂未能生成今日战况（原因：${result.skippedReason ?? '未知'}）。`,
+      'today_skipped',
+    );
+  }
+
   private async handleHelp(event: KookEventPayload): Promise<void> {
     const lines = [
       'PUBG 战绩机器人指令说明：',
@@ -899,6 +933,7 @@ export class KookCommandHandler {
       '- `!pubg remove <PUBG_ID>`：将玩家移出监控名单',
       '- `!pubg list`：查看当前监控名单与推送状态',
       '- `!pubg last [PUBG_ID]`：手动查询并推送最新一局战绩图（不填 ID 使用已绑定账号）',
+      '- `!pubg today`：立即生成并推送今日战况汇总图与表现简评',
       '- `!pubg start`：开打时手动切换至高频检测模式（2 分钟/次，连续无新对局后自动恢复计划频率）',
       '- `!pubg pause`：暂停定时自动推送',
       '- `!pubg resume`：恢复定时自动推送',

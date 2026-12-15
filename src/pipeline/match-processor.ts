@@ -19,6 +19,11 @@ import type {
 import type { CardMemberRow, MatchReportViewModel } from '../render/card-html.js';
 import type { PlaywrightCardRenderer } from '../render/card-renderer.js';
 import {
+  getGamingDateKey,
+  type DailyMatchPlayerRecord,
+  type DailyStatsStore,
+} from '../storage/daily-stats-store.js';
+import {
   DEFAULT_MAX_RETRIES,
   SENTINEL_ROSTER_ID,
   type MatchStore,
@@ -54,6 +59,7 @@ export interface MatchProcessorOptions {
     MatchStore,
     'markMatchSkipped' | 'claimRosterMatch' | 'markPushed' | 'markFailedAttempt'
   >;
+  dailyStatsStore?: Pick<DailyStatsStore, 'recordMatchPlayerStats'>;
   pubgClient: Pick<PubgClient, 'fetchMatch' | 'openTelemetryStream'>;
   adviceProvider: AdviceProvider;
   cardRenderer: Pick<PlaywrightCardRenderer, 'render'>;
@@ -179,6 +185,7 @@ function sanitizeFilenamePart(value: string): string {
 export class MatchProcessor {
   private readonly rosterStore: MatchProcessorOptions['rosterStore'];
   private readonly matchStore: MatchProcessorOptions['matchStore'];
+  private readonly dailyStatsStore?: MatchProcessorOptions['dailyStatsStore'];
   private readonly pubgClient: MatchProcessorOptions['pubgClient'];
   private readonly adviceProvider: AdviceProvider;
   private readonly cardRenderer: MatchProcessorOptions['cardRenderer'];
@@ -190,6 +197,7 @@ export class MatchProcessor {
   constructor(options: MatchProcessorOptions) {
     this.rosterStore = options.rosterStore;
     this.matchStore = options.matchStore;
+    this.dailyStatsStore = options.dailyStatsStore;
     this.pubgClient = options.pubgClient;
     this.adviceProvider = options.adviceProvider;
     this.cardRenderer = options.cardRenderer;
@@ -271,7 +279,13 @@ export class MatchProcessor {
     const mapLabel = getMapLabel(match.mapName);
     const modeLabel = getGameModeLabel(match.gameMode, match.matchType);
     const totalTeams = match.rosters.length;
-    const finishedAtText = formatFinishedAt(getMatchFinishedAtMs(match), this.config.timezone);
+    const rawFinishedAtMs = getMatchFinishedAtMs(match);
+    const finishedAtMs = Number.isFinite(rawFinishedAtMs) ? rawFinishedAtMs : this.nowMs();
+    const rawStartedAtMs = Date.parse(match.createdAt);
+    const startedAtMs = Number.isFinite(rawStartedAtMs)
+      ? rawStartedAtMs
+      : Math.max(0, finishedAtMs - Math.max(0, match.durationSec) * 1000);
+    const finishedAtText = formatFinishedAt(rawFinishedAtMs, this.config.timezone);
 
     let pushedRosters = 0;
     let failedRosters = 0;
@@ -342,6 +356,19 @@ export class MatchProcessor {
 
         if (!force) {
           this.matchStore.markPushed(matchId, roster.rosterId);
+          this.recordDailyStatsSafely({
+            matchId,
+            roster,
+            rank,
+            totalTeams,
+            mapZh: mapLabel.zh,
+            modeLabel,
+            startedAtMs,
+            finishedAtMs,
+            durationSec: match.durationSec,
+            trackedByAccountId,
+            telemetry,
+          });
         }
         pushedRosters += 1;
         this.logger.info(
@@ -462,6 +489,102 @@ export class MatchProcessor {
         playerSignals: {},
         telemetryDegraded: true,
       };
+    }
+  }
+
+  private recordDailyStatsSafely(params: {
+    matchId: string;
+    roster: PubgRoster;
+    rank: number;
+    totalTeams: number;
+    mapZh: string;
+    modeLabel: string;
+    startedAtMs: number;
+    finishedAtMs: number;
+    durationSec: number;
+    trackedByAccountId: ReadonlyMap<string, TrackedPlayer>;
+    telemetry: {
+      playerSignals: Record<string, PlayerTelemetrySignals>;
+      telemetryDegraded: boolean;
+    };
+  }): void {
+    if (!this.dailyStatsStore) {
+      return;
+    }
+
+    const gamingDate = getGamingDateKey(params.finishedAtMs, this.config.timezone);
+    const records: DailyMatchPlayerRecord[] = [];
+
+    for (const participant of params.roster.participants) {
+      const tracked = params.trackedByAccountId.get(participant.accountId);
+      if (!tracked) {
+        continue;
+      }
+
+      const signals = params.telemetry.telemetryDegraded
+        ? undefined
+        : params.telemetry.playerSignals[participant.accountId];
+      const deaths = participant.deathType
+        ? participant.deathType.toLowerCase() === 'alive'
+          ? 0
+          : 1
+        : params.rank === 1
+          ? 0
+          : 1;
+
+      records.push({
+        matchId: params.matchId,
+        accountId: participant.accountId,
+        gamingDate,
+        pubgName: participant.name || tracked.pubgName || participant.accountId,
+        displayName: tracked.displayName?.trim() || null,
+        rosterId: params.roster.rosterId,
+        rank: params.rank,
+        totalTeams: params.totalTeams,
+        won: params.rank === 1,
+        mapZh: params.mapZh,
+        modeLabel: params.modeLabel,
+        startedAtMs: params.startedAtMs,
+        finishedAtMs: params.finishedAtMs,
+        durationSec: params.durationSec,
+        kills: participant.kills,
+        assists: participant.assists,
+        deaths,
+        dbnos: participant.dbnos,
+        damageDealt: participant.damageDealt,
+        revives: participant.revives,
+        survivalTimeSec: participant.survivalTimeSec,
+        headshotKills: participant.headshotKills,
+        longestKill: participant.longestKill,
+        heals: participant.heals ?? 0,
+        boosts: participant.boosts ?? 0,
+        healAmount: signals?.healAmount ?? 0,
+        throwablePickups: signals?.throwablePickups ?? 0,
+        throwablesUsed: signals?.throwablesUsed ?? 0,
+        throwableDamage: signals?.throwableDamage ?? 0,
+        throwableKills: signals?.throwableKills ?? 0,
+        friendlyFireDamage: signals?.friendlyFireDamageDealt ?? 0,
+        diedOutsideSafeZone: signals?.diedOutsideSafeZone ?? false,
+        selfKilled: signals?.selfKilled ?? false,
+        telemetryDegraded: params.telemetry.telemetryDegraded,
+      });
+    }
+
+    if (records.length === 0) {
+      return;
+    }
+
+    try {
+      this.dailyStatsStore.recordMatchPlayerStats(records);
+    } catch (err) {
+      this.logger.warn(
+        {
+          matchId: params.matchId,
+          rosterId: params.roster.rosterId,
+          err: formatError(err),
+        },
+        'Failed to persist daily match stats; continuing',
+      );
     }
   }
 }

@@ -174,6 +174,9 @@ function createInitialSignals(accountId: string): PlayerTelemetrySignals {
     accountId,
     throwableDamage: 0,
     throwableKills: 0,
+    throwablePickups: 0,
+    throwablesUsed: 0,
+    healAmount: 0,
     vehicleKills: 0,
     meleeKills: 0,
     crossbowKills: 0,
@@ -391,6 +394,36 @@ export async function extractSquadTelemetry(
       continue;
     }
 
+    if (eventType === 'LogHeal') {
+      const char = extractCharacter(event.character);
+      if (!char || !squadAccountIds.has(char.accountId)) {
+        continue;
+      }
+      rememberSquadMemberName(char);
+      const amount = asFiniteNumber(event.healAmount ?? event.healamount);
+      if (amount !== null && amount > 0) {
+        playerSignals[char.accountId]!.healAmount += amount;
+      }
+      continue;
+    }
+
+    if (eventType === 'LogItemPickup') {
+      const char = extractCharacter(event.character);
+      if (!char || !squadAccountIds.has(char.accountId)) {
+        continue;
+      }
+      rememberSquadMemberName(char);
+      const item = asRecord(event.item);
+      const itemId = asString(item?.itemId);
+      const subCategory = asString(item?.subCategory);
+      if (isThrowableItemId(itemId, subCategory)) {
+        const stack = asFiniteNumber(item?.stackCount);
+        const qty = stack !== null && stack >= 1 ? Math.round(stack) : 1;
+        playerSignals[char.accountId]!.throwablePickups += qty;
+      }
+      continue;
+    }
+
     if (eventType === 'LogItemUse') {
       const char = extractCharacter(event.character);
       if (!char || !squadAccountIds.has(char.accountId)) {
@@ -401,8 +434,11 @@ export async function extractSquadTelemetry(
       const item = asRecord(event.item);
       const itemId = asString(item?.itemId);
       const subCategory = asString(item?.subCategory);
-      if (isThrowableItemId(itemId, subCategory) && isInEndgame(event, eventMs)) {
-        playerSignals[char.accountId]!.endgameThrowablesUsed += 1;
+      if (isThrowableItemId(itemId, subCategory)) {
+        playerSignals[char.accountId]!.throwablesUsed += 1;
+        if (isInEndgame(event, eventMs)) {
+          playerSignals[char.accountId]!.endgameThrowablesUsed += 1;
+        }
       }
       continue;
     }
@@ -417,8 +453,11 @@ export async function extractSquadTelemetry(
       const weapon = asRecord(event.weapon);
       const itemId = asString(weapon?.itemId);
       const subCategory = asString(weapon?.subCategory);
-      if (isThrowableItemId(itemId, subCategory) && isInEndgame(event, eventMs)) {
-        playerSignals[attacker.accountId]!.endgameThrowablesUsed += 1;
+      if (isThrowableItemId(itemId, subCategory)) {
+        playerSignals[attacker.accountId]!.throwablesUsed += 1;
+        if (isInEndgame(event, eventMs)) {
+          playerSignals[attacker.accountId]!.endgameThrowablesUsed += 1;
+        }
       }
       continue;
     }
@@ -555,10 +594,11 @@ export async function extractSquadTelemetry(
     }
   }
 
-  // Normalize floating-point accumulated damage fields
+  // Normalize floating-point accumulated damage and healing fields
   for (const signals of Object.values(playerSignals)) {
     signals.throwableDamage = roundTo2(signals.throwableDamage);
     signals.friendlyFireDamageDealt = roundTo2(signals.friendlyFireDamageDealt);
+    signals.healAmount = roundTo1(signals.healAmount);
   }
 
   const highlights: FunHighlight[] = [];

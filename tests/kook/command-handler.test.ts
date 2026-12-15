@@ -83,6 +83,9 @@ interface TestHarness {
   matchProcessor: {
     processMatch: ReturnType<typeof vi.fn>;
   };
+  dailySummaryService: {
+    pushDailySummary: ReturnType<typeof vi.fn>;
+  };
   poller: {
     bootstrapPlayerMatches: ReturnType<typeof vi.fn>;
     getScheduleStatus: ReturnType<typeof vi.fn>;
@@ -108,6 +111,7 @@ describe('KookCommandHandler', () => {
       startedAtMs?: () => number | null;
       nowMs?: () => number;
       appVersion?: string;
+      omitDailySummaryService?: boolean;
     } = {},
   ): TestHarness {
     const db = openDatabase(':memory:');
@@ -154,6 +158,15 @@ describe('KookCommandHandler', () => {
       ),
     };
 
+    const dailySummaryService = {
+      pushDailySummary: vi.fn(async () => ({
+        sent: true,
+        gamingDate: '2026-12-15',
+        matchCount: 3,
+        playerCount: 2,
+      })),
+    };
+
     const defaultScheduleStatus = {
       mode: 'fixed' as const,
       currentIntervalSec: 120,
@@ -195,6 +208,7 @@ describe('KookCommandHandler', () => {
       pubgClient,
       kookClient,
       matchProcessor,
+      ...(runtimeOverrides.omitDailySummaryService ? {} : { dailySummaryService }),
       poller,
       config,
       logger,
@@ -210,6 +224,7 @@ describe('KookCommandHandler', () => {
       pubgClient,
       kookClient,
       matchProcessor,
+      dailySummaryService,
       poller,
       logger,
       handler,
@@ -1139,7 +1154,7 @@ describe('KookCommandHandler', () => {
       expect(reply2).toContain('!pubg resume');
     });
 
-    it('returns help listing all 11 subcommands', async () => {
+    it('returns help listing all 12 subcommands including !pubg today', async () => {
       const h = createHarness();
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-h1', content: '!pubg help' }));
 
@@ -1151,6 +1166,7 @@ describe('KookCommandHandler', () => {
         'remove',
         'list',
         'last',
+        'today',
         'start',
         'pause',
         'resume',
@@ -1159,6 +1175,41 @@ describe('KookCommandHandler', () => {
       ]) {
         expect(helpText).toContain(`!pubg ${cmd}`);
       }
+    });
+
+    it('handles !pubg today for sent summary, no_matches, and unavailable service', async () => {
+      const h = createHarness();
+
+      // 1. Sent successfully -> calls pushDailySummary({ force: true }) and does not send extra text reply
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-t1', content: '!pubg today' }));
+      expect(h.dailySummaryService.pushDailySummary).toHaveBeenCalledWith({ force: true });
+      expect(h.kookClient.sendChannelMessage).not.toHaveBeenCalled();
+
+      // 2. No matches recorded today -> replies with clear Chinese prompt
+      h.dailySummaryService.pushDailySummary.mockResolvedValueOnce({
+        sent: false,
+        gamingDate: '2026-12-15',
+        matchCount: 0,
+        playerCount: 0,
+        skippedReason: 'no_matches',
+      });
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-t2', content: '!pubg today' }));
+      expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        expect.stringContaining('暂无已统计的对局记录'),
+        'msg-t2',
+      );
+
+      // 3. Service omitted -> replies with disabled message
+      const disabledHarness = createHarness({}, { omitDailySummaryService: true });
+      await disabledHarness.handler.handleEvent(
+        makeEvent({ msg_id: 'msg-t3', content: '!pubg today' }),
+      );
+      expect(disabledHarness.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        expect.stringContaining('暂未启用'),
+        'msg-t3',
+      );
     });
   });
 
@@ -1234,7 +1285,7 @@ describe('KookCommandHandler', () => {
         pollIntervalSec: 120,
         pollSchedule: [],
         pollScheduleFilePath: './data/poll-schedule.json',
-        pollActiveIdleMinutes: 16,
+        pollActiveIdleMinutes: 26,
         maxMatchAgeMinutes: 60,
         includeIbr: true,
         includeArcade: false,
@@ -1247,6 +1298,7 @@ describe('KookCommandHandler', () => {
         timezone: 'Asia/Shanghai',
         logLevel: 'silent',
         startupNotifyEnabled: true,
+        dailySummaryEnabled: true,
         updateCheckEnabled: true,
         updateCheckRepo: 'Lord2333/KookPUBGBot',
         updateCheckBranch: 'main',

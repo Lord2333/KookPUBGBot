@@ -1056,4 +1056,64 @@ describe('extractSquadTelemetry (fun highlights & rule signals)', () => {
     const result = await extractSquadTelemetry(toAsyncIterable(events), squad, 1500);
     expect(result.playerSignals['acc.alice']!.nearestAliveTeammateAtDeathM).toBe(10);
   });
+
+  it('tracks LogHeal healAmount, LogItemPickup throwablePickups (ignoring duplicate LogItemPickupFromLootBox and non-throwables), and total throwablesUsed', async () => {
+    const squad = new Set(['acc.alice']);
+    const events: Array<Record<string, unknown>> = [
+      { _T: 'LogMatchStart', _D: '2026-12-12T10:00:00.000Z' },
+      {
+        _T: 'LogHeal',
+        _D: '2026-12-12T10:02:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        healAmount: 42.34,
+      },
+      {
+        _T: 'LogHeal',
+        _D: '2026-12-12T10:04:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        healamount: 17.66,
+      },
+      // Non-throwables should be ignored
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-12T10:01:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Ammo_556mm_C', subCategory: 'None', stackCount: 30 },
+      },
+      // Ground throwable pickup (stackCount 2)
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-12T10:01:30.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Weapon_SmokeBomb_C', subCategory: 'Throwable', stackCount: 2 },
+      },
+      // Lootbox pickup emits BOTH LogItemPickup and LogItemPickupFromLootBox -> must only count once (stack 3)
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-12T10:05:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Weapon_Grenade_C', subCategory: 'Throwable', stackCount: 3 },
+      },
+      {
+        _T: 'LogItemPickupFromLootBox',
+        _D: '2026-12-12T10:05:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Weapon_Grenade_C', subCategory: 'Throwable', stackCount: 3 },
+      },
+      // Early-game throwable use (counted in throwablesUsed, not in endgameThrowablesUsed)
+      {
+        _T: 'LogPlayerAttack',
+        _D: '2026-12-12T10:03:00.000Z',
+        attacker: { accountId: 'acc.alice', name: 'Alice' },
+        weapon: { itemId: 'Item_Weapon_Grenade_C', subCategory: 'Throwable' },
+      },
+    ];
+
+    const result = await extractSquadTelemetry(toAsyncIterable(events), squad, 1500);
+    const sig = result.playerSignals['acc.alice']!;
+    expect(sig.healAmount).toBe(60);
+    expect(sig.throwablePickups).toBe(5);
+    expect(sig.throwablesUsed).toBe(1);
+    expect(sig.endgameThrowablesUsed).toBe(0);
+  });
 });

@@ -36,6 +36,48 @@ CREATE TABLE IF NOT EXISTS bot_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS daily_match_stats (
+  match_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  gaming_date TEXT NOT NULL,
+  pubg_name TEXT NOT NULL,
+  display_name TEXT,
+  roster_id TEXT NOT NULL,
+  rank INTEGER NOT NULL,
+  total_teams INTEGER NOT NULL,
+  won INTEGER NOT NULL DEFAULT 0,
+  map_zh TEXT NOT NULL,
+  mode_label TEXT NOT NULL,
+  started_at_ms INTEGER NOT NULL,
+  finished_at_ms INTEGER NOT NULL,
+  duration_sec INTEGER NOT NULL,
+  kills INTEGER NOT NULL DEFAULT 0,
+  assists INTEGER NOT NULL DEFAULT 0,
+  deaths INTEGER NOT NULL DEFAULT 1,
+  dbnos INTEGER NOT NULL DEFAULT 0,
+  damage_dealt REAL NOT NULL DEFAULT 0,
+  revives INTEGER NOT NULL DEFAULT 0,
+  survival_time_sec INTEGER NOT NULL DEFAULT 0,
+  headshot_kills INTEGER NOT NULL DEFAULT 0,
+  longest_kill REAL NOT NULL DEFAULT 0,
+  heals INTEGER NOT NULL DEFAULT 0,
+  boosts INTEGER NOT NULL DEFAULT 0,
+  heal_amount REAL NOT NULL DEFAULT 0,
+  throwable_pickups INTEGER NOT NULL DEFAULT 0,
+  throwables_used INTEGER NOT NULL DEFAULT 0,
+  throwable_damage REAL NOT NULL DEFAULT 0,
+  throwable_kills INTEGER NOT NULL DEFAULT 0,
+  friendly_fire_damage REAL NOT NULL DEFAULT 0,
+  died_outside_safe_zone INTEGER NOT NULL DEFAULT 0,
+  self_killed INTEGER NOT NULL DEFAULT 0,
+  telemetry_degraded INTEGER NOT NULL DEFAULT 0,
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (match_id, account_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_match_stats_gaming_date
+  ON daily_match_stats (gaming_date, finished_at_ms);
 `;
 
 export function openDatabase(dbPath: string): DatabaseSync {

@@ -591,6 +591,9 @@ export class PubgClient {
           headshotKills: asNumber(stats.headshotKills),
           longestKill: asNumber(stats.longestKill),
           winPlace: asNumber(stats.winPlace),
+          heals: asNumber(stats.heals),
+          boosts: asNumber(stats.boosts),
+          deathType: asString(stats.deathType),
         });
       } else if (item.type === 'roster') {
         rawRosterById.set(id, item);

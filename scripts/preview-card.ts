@@ -1,6 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { MatchReportViewModel } from '../src/render/card-html.js';
+import type { DailySummaryCardViewModel } from '../src/render/daily-card-html.js';
 import { PlaywrightCardRenderer } from '../src/render/card-renderer.js';
 
 const MOCK_CHICKEN_DINNER_MATCH: MatchReportViewModel = {
@@ -241,6 +242,261 @@ const MOCK_EARLY_DEATH_MATCH: MatchReportViewModel = {
   telemetryDegraded: false,
 };
 
+const MOCK_DAILY_SUMMARY: DailySummaryCardViewModel = {
+  gamingDate: '2026-12-15',
+  sessionRangeText: '19:42 ~ 23:18',
+  timezone: 'Asia/Shanghai',
+  totalMatches: 5,
+  totalWins: 1,
+  squadTotalKills: 34,
+  squadTotalDamage: 5428,
+  anyTelemetryDegraded: false,
+  matches: [
+    {
+      matchId: 'm-1',
+      mapZh: '艾伦格',
+      modeLabel: '四排 TPP',
+      rank: 4,
+      totalTeams: 26,
+      won: false,
+      startedAtMs: Date.parse('2026-12-15T11:42:00.000Z'),
+      finishedAtMs: Date.parse('2026-12-15T12:11:00.000Z'),
+      durationSec: 1740,
+      squadKills: 7,
+      squadDamage: 1120,
+      telemetryDegraded: false,
+    },
+    {
+      matchId: 'm-2',
+      mapZh: '泰戈',
+      modeLabel: '四排 TPP',
+      rank: 1,
+      totalTeams: 27,
+      won: true,
+      startedAtMs: Date.parse('2026-12-15T12:18:00.000Z'),
+      finishedAtMs: Date.parse('2026-12-15T12:47:00.000Z'),
+      durationSec: 1740,
+      squadKills: 13,
+      squadDamage: 1842,
+      telemetryDegraded: false,
+    },
+    {
+      matchId: 'm-3',
+      mapZh: '萨诺',
+      modeLabel: '四排 TPP',
+      rank: 21,
+      totalTeams: 25,
+      won: false,
+      startedAtMs: Date.parse('2026-12-15T12:55:00.000Z'),
+      finishedAtMs: Date.parse('2026-12-15T13:02:00.000Z'),
+      durationSec: 420,
+      squadKills: 1,
+      squadDamage: 245,
+      telemetryDegraded: false,
+    },
+    {
+      matchId: 'm-4',
+      mapZh: '米拉玛',
+      modeLabel: '四排 TPP',
+      rank: 2,
+      totalTeams: 26,
+      won: false,
+      startedAtMs: Date.parse('2026-12-15T13:12:00.000Z'),
+      finishedAtMs: Date.parse('2026-12-15T13:42:00.000Z'),
+      durationSec: 1800,
+      squadKills: 9,
+      squadDamage: 1521,
+      telemetryDegraded: false,
+    },
+    {
+      matchId: 'm-5',
+      mapZh: '荣都',
+      modeLabel: '激战模式 · TPP',
+      rank: 3,
+      totalTeams: 5,
+      won: false,
+      startedAtMs: Date.parse('2026-12-15T15:08:00.000Z'),
+      finishedAtMs: Date.parse('2026-12-15T15:18:00.000Z'),
+      durationSec: 600,
+      squadKills: 4,
+      squadDamage: 700,
+      telemetryDegraded: false,
+    },
+  ],
+  players: [
+    {
+      accountId: 'account.alpha',
+      pubgName: 'Ares_Sniper98k',
+      displayName: '阿强',
+      matchesPlayed: 5,
+      wins: 1,
+      top5Count: 4,
+      avgRank: 6.2,
+      bestRank: 1,
+      totalKills: 16,
+      totalAssists: 5,
+      totalDeaths: 4,
+      kda: 5.25,
+      totalDbnos: 14,
+      totalDamage: 2318,
+      avgDamage: 463.6,
+      totalRevives: 2,
+      totalSurvivalTimeSec: 5980,
+      avgSurvivalTimeSec: 1196,
+      headshotKills: 6,
+      longestKill: 264,
+      totalHeals: 11,
+      totalBoosts: 14,
+      totalHealAmount: 412,
+      totalThrowablePickups: 19,
+      totalThrowablesUsed: 14,
+      totalThrowableDamage: 286,
+      totalThrowableKills: 2,
+      totalFriendlyFireDamage: 0,
+      earlyDeathCount: 1,
+      bluezoneDeathCount: 0,
+      selfKillCount: 0,
+      telemetryMatchesCount: 5,
+      telemetryDegradedMatchesCount: 0,
+    },
+    {
+      accountId: 'account.bravo',
+      pubgName: 'LaoWang_Medic',
+      displayName: '老王',
+      matchesPlayed: 5,
+      wins: 1,
+      top5Count: 4,
+      avgRank: 6.2,
+      bestRank: 1,
+      totalKills: 9,
+      totalAssists: 8,
+      totalDeaths: 4,
+      kda: 4.25,
+      totalDbnos: 8,
+      totalDamage: 1482,
+      avgDamage: 296.4,
+      totalRevives: 6,
+      totalSurvivalTimeSec: 5890,
+      avgSurvivalTimeSec: 1178,
+      headshotKills: 2,
+      longestKill: 142,
+      totalHeals: 16,
+      totalBoosts: 15,
+      totalHealAmount: 635,
+      totalThrowablePickups: 16,
+      totalThrowablesUsed: 11,
+      totalThrowableDamage: 118,
+      totalThrowableKills: 1,
+      totalFriendlyFireDamage: 0,
+      earlyDeathCount: 1,
+      bluezoneDeathCount: 0,
+      selfKillCount: 0,
+      telemetryMatchesCount: 5,
+      telemetryDegradedMatchesCount: 0,
+    },
+    {
+      accountId: 'account.charlie',
+      pubgName: 'XiaoChen_RushB',
+      displayName: '小陈',
+      matchesPlayed: 5,
+      wins: 1,
+      top5Count: 4,
+      avgRank: 6.2,
+      bestRank: 1,
+      totalKills: 6,
+      totalAssists: 6,
+      totalDeaths: 5,
+      kda: 2.4,
+      totalDbnos: 5,
+      totalDamage: 1024,
+      avgDamage: 204.8,
+      totalRevives: 1,
+      totalSurvivalTimeSec: 4920,
+      avgSurvivalTimeSec: 984,
+      headshotKills: 1,
+      longestKill: 98,
+      totalHeals: 9,
+      totalBoosts: 10,
+      totalHealAmount: 318,
+      totalThrowablePickups: 14,
+      totalThrowablesUsed: 3,
+      totalThrowableDamage: 42,
+      totalThrowableKills: 0,
+      totalFriendlyFireDamage: 48,
+      earlyDeathCount: 2,
+      bluezoneDeathCount: 0,
+      selfKillCount: 0,
+      telemetryMatchesCount: 5,
+      telemetryDegradedMatchesCount: 0,
+    },
+    {
+      accountId: 'account.delta',
+      pubgName: '91_MrDeng',
+      displayName: '邓先森',
+      matchesPlayed: 4,
+      wins: 1,
+      top5Count: 3,
+      avgRank: 7.0,
+      bestRank: 1,
+      totalKills: 3,
+      totalAssists: 4,
+      totalDeaths: 3,
+      kda: 2.33,
+      totalDbnos: 3,
+      totalDamage: 604,
+      avgDamage: 151,
+      totalRevives: 1,
+      totalSurvivalTimeSec: 4180,
+      avgSurvivalTimeSec: 1045,
+      headshotKills: 1,
+      longestKill: 110,
+      totalHeals: 6,
+      totalBoosts: 8,
+      totalHealAmount: 244,
+      totalThrowablePickups: 9,
+      totalThrowablesUsed: 6,
+      totalThrowableDamage: 65,
+      totalThrowableKills: 0,
+      totalFriendlyFireDamage: 0,
+      earlyDeathCount: 0,
+      bluezoneDeathCount: 0,
+      selfKillCount: 0,
+      telemetryMatchesCount: 4,
+      telemetryDegradedMatchesCount: 0,
+    },
+  ],
+  overallHeadline: '今日共战 5 局成功吃鸡 1 次，全队合力拿下 34 淘汰与 5428 总伤害。',
+  reviews: [
+    {
+      accountId: 'account.alpha',
+      playerName: '阿强',
+      tags: ['火力核心', '道具大师'],
+      comment:
+        '今日合计打出 2318 伤害（KDA 5.25），稳居全队火力中坚。道具运用犀利，投掷物打出 286 伤害并拿下 2 个道具淘汰。',
+    },
+    {
+      accountId: 'account.bravo',
+      playerName: '老王',
+      tags: ['战地神医', '重伤常客'],
+      comment:
+        '全天完成 6 次救援，关键时刻稳住小队续航。今日累计回血 635 HP（消耗 31 份药/能量），抗压承伤较多，对枪时可多借掩体拉扯。',
+    },
+    {
+      accountId: 'account.charlie',
+      playerName: '小陈',
+      tags: ['仓鼠屯雷', '光速成盒', '友伤警戒'],
+      comment:
+        '捡了 14 件投掷物但只用了 3 件，接战与决赛圈不妨果断交道具。有 2 局落地 5 分钟内遗憾出局，前期跳点搜装节奏可以再稳一点。',
+    },
+    {
+      accountId: 'account.delta',
+      playerName: '邓先森',
+      tags: ['稳定发挥'],
+      comment: '今日出战 4 局收获 1 鸡，场均 151 伤害、KDA 2.33，攻防节奏稳健。',
+    },
+  ],
+};
+
 async function renderVariant(
   renderer: PlaywrightCardRenderer,
   vm: MatchReportViewModel,
@@ -260,11 +516,36 @@ async function renderVariant(
   );
 }
 
+async function renderDailyVariant(
+  renderer: PlaywrightCardRenderer,
+  vm: DailySummaryCardViewModel,
+  outputPath: string,
+): Promise<void> {
+  const startedAt = Date.now();
+  const pngBuffer = await renderer.renderDailySummary(vm);
+  await writeFile(outputPath, pngBuffer);
+
+  const width = pngBuffer.readUInt32BE(16);
+  const height = pngBuffer.readUInt32BE(20);
+  const elapsedMs = Date.now() - startedAt;
+  const sizeKb = (pngBuffer.length / 1024).toFixed(1);
+
+  console.log(
+    `Generated daily summary preview: ${outputPath} (${width}x${height}px, ${sizeKb} KB, ${elapsedMs}ms)`,
+  );
+}
+
 async function main(): Promise<void> {
   const arg = process.argv[2];
   const renderer = new PlaywrightCardRenderer({ idleTimeoutMs: 5_000 });
 
   try {
+    if (arg === '--daily') {
+      const outputPath = resolve(process.cwd(), process.argv[3] ?? 'preview-daily-summary.png');
+      await renderDailyVariant(renderer, MOCK_DAILY_SUMMARY, outputPath);
+      return;
+    }
+
     if (arg === '--all') {
       await renderVariant(renderer, MOCK_CHICKEN_DINNER_MATCH, resolve(process.cwd(), 'preview-card.png'));
       await renderVariant(
@@ -276,6 +557,11 @@ async function main(): Promise<void> {
         renderer,
         MOCK_EARLY_DEATH_MATCH,
         resolve(process.cwd(), 'preview-card-early-death.png'),
+      );
+      await renderDailyVariant(
+        renderer,
+        MOCK_DAILY_SUMMARY,
+        resolve(process.cwd(), 'preview-daily-summary.png'),
       );
       return;
     }

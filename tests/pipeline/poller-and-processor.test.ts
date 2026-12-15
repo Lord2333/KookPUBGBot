@@ -15,6 +15,7 @@ import type {
 } from '../../src/pubg/types.js';
 import type { MatchReportViewModel } from '../../src/render/card-html.js';
 import type { PlaywrightCardRenderer } from '../../src/render/card-renderer.js';
+import { DailyStatsStore } from '../../src/storage/daily-stats-store.js';
 import { openDatabase } from '../../src/storage/db.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
@@ -253,12 +254,14 @@ describe('MatchProcessor & MatchPoller', () => {
     db: DatabaseSync;
     rosterStore: RosterStore;
     matchStore: MatchStore;
+    dailyStatsStore: DailyStatsStore;
   } {
     const db = openDatabase(':memory:');
     openDbs.push(db);
     const rosterStore = new RosterStore(db, () => new Date(nowMs()).toISOString());
     const matchStore = new MatchStore(db, nowMs);
-    return { db, rosterStore, matchStore };
+    const dailyStatsStore = new DailyStatsStore(db, () => new Date(nowMs()).toISOString());
+    return { db, rosterStore, matchStore, dailyStatsStore };
   }
 
   function createHarness(overrides?: {
@@ -268,10 +271,11 @@ describe('MatchProcessor & MatchPoller', () => {
     pollSchedule?: MatchPollerOptions['pollSchedule'];
     timezone?: string;
     activeIdleMinutes?: number;
+    onSessionIdle?: MatchPollerOptions['onSessionIdle'];
     runImmediatelyOnStart?: boolean;
   }) {
     const nowMs = overrides?.nowMs ?? (() => BASE_NOW_MS);
-    const { db, rosterStore, matchStore } = createStores(nowMs);
+    const { db, rosterStore, matchStore, dailyStatsStore } = createStores(nowMs);
     const logger = createSilentLogger();
 
     const fetchPlayersByIds = vi.fn<
@@ -303,6 +307,7 @@ describe('MatchProcessor & MatchPoller', () => {
     const processorOpts: MatchProcessorOptions = {
       rosterStore,
       matchStore,
+      dailyStatsStore,
       pubgClient: { fetchMatch, openTelemetryStream },
       adviceProvider: new RuleBasedAdviceProvider(),
       cardRenderer: { render },
@@ -325,6 +330,7 @@ describe('MatchProcessor & MatchPoller', () => {
       ...(overrides?.activeIdleMinutes !== undefined
         ? { activeIdleMinutes: overrides.activeIdleMinutes }
         : {}),
+      ...(overrides?.onSessionIdle ? { onSessionIdle: overrides.onSessionIdle } : {}),
       logger,
       nowMs,
       runImmediatelyOnStart: overrides?.runImmediatelyOnStart ?? false,
@@ -337,6 +343,7 @@ describe('MatchProcessor & MatchPoller', () => {
       db,
       rosterStore,
       matchStore,
+      dailyStatsStore,
       logger,
       processor,
       poller,
@@ -1268,6 +1275,7 @@ describe('MatchProcessor & MatchPoller', () => {
       timezone: 'Asia/Shanghai',
       logLevel: 'silent',
       startupNotifyEnabled: true,
+      dailySummaryEnabled: true,
       updateCheckEnabled: true,
       updateCheckRepo: 'Lord2333/KookPUBGBot',
       updateCheckBranch: 'main',
@@ -1645,6 +1653,125 @@ describe('MatchProcessor & MatchPoller', () => {
     await h.poller.pollOnce();
     expect(h.poller.getScheduleStatus().mode).toBe('scheduled');
     expect(h.poller.getScheduleStatus().currentIntervalSec).toBe(1800);
+  });
+
+  it('persists tracked player stats to dailyStatsStore on push and triggers onSessionIdle after 26 min idle in both fixed and scheduled modes (never after matchless !pubg start)', async () => {
+    vi.useFakeTimers();
+    const startMs = Date.parse('2026-12-15T20:00:00+08:00');
+    vi.setSystemTime(startMs);
+
+    // 1. Fixed polling mode (no POLL_SCHEDULE): match completes -> recorded to dailyStatsStore -> 26 min idle fires onSessionIdle once
+    const onSessionIdleFixed = vi.fn(async (_refMs: number) => {});
+    const fixed = createHarness({
+      nowMs: () => Date.now(),
+      pollIntervalSec: 120,
+      activeIdleMinutes: 26,
+      onSessionIdle: onSessionIdleFixed,
+      runImmediatelyOnStart: false,
+    });
+    fixed.rosterStore.upsertPlayer({
+      accountId: 'account.alice',
+      pubgName: 'Alice',
+      displayName: '阿丽',
+      platform: 'steam',
+    });
+
+    fixed.mocks.fetchPlayersByIds.mockResolvedValueOnce([
+      { accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: ['match-daily-1'] },
+    ]);
+    fixed.mocks.fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-daily-1',
+        createdAt: new Date(startMs - 25 * 60_000).toISOString(),
+        durationSec: 1320,
+        rosters: [
+          makeRoster({
+            rosterId: 'r-1',
+            rank: 1,
+            participants: [
+              makeParticipant({
+                accountId: 'account.alice',
+                name: 'Alice',
+                kills: 5,
+                assists: 2,
+                damageDealt: 640,
+                heals: 4,
+                boosts: 5,
+                deathType: 'alive',
+              }),
+              makeParticipant({
+                accountId: 'account.random',
+                name: 'RandomMate',
+                kills: 1,
+                damageDealt: 100,
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+
+    await fixed.poller.pollOnce();
+
+    // Only tracked member Alice is stored in dailyStatsStore
+    const stored = fixed.dailyStatsStore.listByGamingDate('2026-12-15');
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({
+      matchId: 'match-daily-1',
+      accountId: 'account.alice',
+      displayName: '阿丽',
+      won: true,
+      deaths: 0,
+      kills: 5,
+      assists: 2,
+      damageDealt: 640,
+      heals: 4,
+      boosts: 5,
+    });
+
+    // Advance 24 minutes -> still within 26 min idle window, should NOT trigger yet
+    fixed.mocks.fetchPlayersByIds.mockResolvedValue([
+      { accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: ['match-daily-1'] },
+    ]);
+    vi.setSystemTime(startMs + 24 * 60_000);
+    await fixed.poller.pollOnce();
+    expect(onSessionIdleFixed).not.toHaveBeenCalled();
+
+    // Advance to 26 minutes -> triggers onSessionIdle once with referenceMatchMs === startMs
+    vi.setSystemTime(startMs + 26 * 60_000);
+    await fixed.poller.pollOnce();
+    expect(onSessionIdleFixed).toHaveBeenCalledTimes(1);
+    expect(onSessionIdleFixed).toHaveBeenCalledWith(startMs);
+
+    // Further idle polls do NOT fire again
+    vi.setSystemTime(startMs + 52 * 60_000);
+    await fixed.poller.pollOnce();
+    expect(onSessionIdleFixed).toHaveBeenCalledTimes(1);
+
+    // 2. Scheduled mode: manual !pubg start with ZERO matches played must NOT trigger onSessionIdle
+    const onSessionIdleScheduled = vi.fn(async (_refMs: number) => {});
+    const scheduled = createHarness({
+      nowMs: () => Date.now(),
+      pollIntervalSec: 120,
+      pollSchedule: [{ cron: '0 18 * * *', intervalSec: 300 }],
+      timezone: 'Asia/Shanghai',
+      activeIdleMinutes: 26,
+      onSessionIdle: onSessionIdleScheduled,
+      runImmediatelyOnStart: false,
+    });
+    scheduled.rosterStore.upsertPlayer({
+      accountId: 'account.alice',
+      pubgName: 'Alice',
+      platform: 'steam',
+    });
+    scheduled.mocks.fetchPlayersByIds.mockResolvedValue([
+      { accountId: 'account.alice', name: 'Alice', platform: 'steam', matchIds: [] },
+    ]);
+
+    scheduled.poller.activateFastPolling();
+    vi.setSystemTime(Date.now() + 26 * 60_000);
+    await scheduled.poller.pollOnce();
+    expect(onSessionIdleScheduled).not.toHaveBeenCalled();
   });
 });
 
