@@ -1,4 +1,4 @@
-import type { AppConfig } from '../config/env.js';
+import type { AppConfig, LlmScope, LlmStyle } from '../config/env.js';
 import type { DailySummaryService } from '../pipeline/daily-summary.js';
 import type { MatchProcessor } from '../pipeline/match-processor.js';
 import { formatIntervalChinese } from '../pipeline/poll-schedule.js';
@@ -14,6 +14,7 @@ import {
   type PubgClient,
 } from '../pubg/client.js';
 import type { PubgPlatform, PubgPlayerSummary } from '../pubg/types.js';
+import type { LlmSettingsStore } from '../storage/llm-settings-store.js';
 import type { MatchStore } from '../storage/match-store.js';
 import type { RosterStore, TrackedPlayer } from '../storage/roster-store.js';
 import { formatDisplayVersion } from '../version/version.js';
@@ -25,6 +26,11 @@ export type KookCommandHandlerConfig = Pick<
   'kookChannelId' | 'pubgPlatform' | 'adminKookIds' | 'interactionMode' | 'adviceMode'
 > & {
   timezone?: string;
+  llm?: {
+    model: string;
+    scope: LlmScope;
+    style: LlmStyle;
+  };
 };
 
 export interface KookCommandHandlerOptions {
@@ -41,6 +47,10 @@ export interface KookCommandHandlerOptions {
     | 'updatePubgName'
   >;
   matchStore: Pick<MatchStore, 'isAutoPushPaused' | 'setAutoPushPaused' | 'getStats'>;
+  llmSettingsStore?: Pick<
+    LlmSettingsStore,
+    'getEffectiveSettings' | 'setScopeOverride' | 'setStyleOverride' | 'clearOverrides'
+  >;
   pubgClient: Pick<PubgClient, 'fetchPlayersByNames' | 'fetchPlayersByIds'> & {
     checkApiStatus?: (timeoutMs?: number) => Promise<PubgApiHealthResult>;
   };
@@ -71,6 +81,84 @@ const NOOP_LOGGER: LoggerLike = {
   error: () => {},
   debug: () => {},
 };
+
+const LLM_SCOPE_LABELS: Record<LlmScope, string> = {
+  both: '每局 + 每日',
+  match: '仅每局点评',
+  daily: '仅每日点评',
+};
+
+const LLM_STYLE_LABELS: Record<LlmStyle, string> = {
+  tactical: '专业战术',
+  balanced: '平衡风格',
+  roast: '开黑互损',
+};
+
+const LLM_SCOPE_ALIASES: Readonly<Record<string, LlmScope>> = {
+  both: 'both',
+  all: 'both',
+  全部: 'both',
+  全部点评: 'both',
+  '每局+每日': 'both',
+  双开: 'both',
+  match: 'match',
+  single: 'match',
+  每局: 'match',
+  单局: 'match',
+  每局点评: 'match',
+  单局点评: 'match',
+  daily: 'daily',
+  today: 'daily',
+  每日: 'daily',
+  日汇总: 'daily',
+  今日: 'daily',
+  每日点评: 'daily',
+  今日战况: 'daily',
+};
+
+const LLM_STYLE_ALIASES: Readonly<Record<string, LlmStyle>> = {
+  tactical: 'tactical',
+  pro: 'tactical',
+  专业: 'tactical',
+  战术: 'tactical',
+  专业战术: 'tactical',
+  balanced: 'balanced',
+  normal: 'balanced',
+  default: 'balanced',
+  平衡: 'balanced',
+  平衡风格: 'balanced',
+  均衡: 'balanced',
+  roast: 'roast',
+  fun: 'roast',
+  banter: 'roast',
+  互损: 'roast',
+  开黑互损: 'roast',
+  锐评: 'roast',
+  吐槽: 'roast',
+};
+
+function parseLlmScope(value: string): LlmScope | null {
+  const key = value.trim().toLowerCase();
+  return Object.hasOwn(LLM_SCOPE_ALIASES, key) ? LLM_SCOPE_ALIASES[key]! : null;
+}
+
+function parseLlmStyle(value: string): LlmStyle | null {
+  const key = value.trim().toLowerCase();
+  return Object.hasOwn(LLM_STYLE_ALIASES, key) ? LLM_STYLE_ALIASES[key]! : null;
+}
+
+function formatLlmSourceLabel(source: 'override' | 'env'): string {
+  return source === 'override' ? '热切换' : '默认配置';
+}
+
+function buildAiUsageLines(): string[] {
+  return [
+    '- `!pubg ai` / `!pubg ai status`：查看当前 AI 配置与生效来源',
+    '- `!pubg ai scope <both|match|daily>`：切换点评范围（支持 `全部`/`每局`/`每日`，可简写 `!pubg ai 每日`）',
+    '- `!pubg ai style <tactical|balanced|roast>`：切换点评风格（支持 `专业战术`/`平衡风格`/`开黑互损`，可简写 `!pubg ai 互损`）',
+    '- `!pubg ai reset`：恢复为 `.env` 默认范围与风格',
+  ];
+}
 
 function parseCommand(content: string): ParsedCommand | null {
   const trimmed = content.trim();
@@ -231,6 +319,7 @@ function formatUserFacingError(err: unknown): string {
 export class KookCommandHandler {
   private readonly rosterStore: KookCommandHandlerOptions['rosterStore'];
   private readonly matchStore: KookCommandHandlerOptions['matchStore'];
+  private readonly llmSettingsStore?: KookCommandHandlerOptions['llmSettingsStore'];
   private readonly pubgClient: KookCommandHandlerOptions['pubgClient'];
   private readonly kookClient: KookCommandHandlerOptions['kookClient'];
   private readonly matchProcessor: KookCommandHandlerOptions['matchProcessor'];
@@ -246,6 +335,7 @@ export class KookCommandHandler {
   constructor(options: KookCommandHandlerOptions) {
     this.rosterStore = options.rosterStore;
     this.matchStore = options.matchStore;
+    this.llmSettingsStore = options.llmSettingsStore;
     this.pubgClient = options.pubgClient;
     this.kookClient = options.kookClient;
     this.matchProcessor = options.matchProcessor;
@@ -354,6 +444,10 @@ export class KookCommandHandler {
         return;
       case 'status':
         await this.handleStatus(event);
+        return;
+      case 'ai':
+      case 'llm':
+        await this.handleAi(event, authorId, parsed.argsRaw);
         return;
       case 'help':
         await this.handleHelp(event);
@@ -843,6 +937,22 @@ export class KookCommandHandler {
 
     const versionBadge = this.appVersion ? ` \`${formatDisplayVersion(this.appVersion)}\`` : '';
 
+    let adviceLine = `- **复盘建议模式**：\`${this.config.adviceMode}\``;
+    if (this.config.adviceMode === 'llm' && this.config.llm) {
+      const effective = this.llmSettingsStore
+        ? this.llmSettingsStore.getEffectiveSettings({
+            scope: this.config.llm.scope,
+            style: this.config.llm.style,
+          })
+        : {
+            scope: this.config.llm.scope,
+            style: this.config.llm.style,
+            scopeSource: 'env' as const,
+            styleSource: 'env' as const,
+          };
+      adviceLine = `- **复盘建议模式**：\`${this.config.adviceMode}\`（模型 \`${escapeKMarkdown(this.config.llm.model)}\` · 范围：${LLM_SCOPE_LABELS[effective.scope]} \`${effective.scope}\` · 风格：${LLM_STYLE_LABELS[effective.style]} \`${effective.style}\`）`;
+    }
+
     const lines = [
       `**📊 PUBG 战绩机器人运行状态**${versionBadge}`,
       '---',
@@ -853,11 +963,228 @@ export class KookCommandHandler {
       ...(scheduleLine ? [scheduleLine] : []),
       `- **监控玩家**：${activeCount} 人`,
       `- **已推送战报**：${stats.pushedCount} 场`,
-      `- **复盘建议模式**：\`${this.config.adviceMode}\``,
+      adviceLine,
       `- **上次轮询**：\`${lastPollText}\``,
     ];
 
     await this.replySafely(event, lines.join('\n'), 'status_ok');
+  }
+
+  private async handleAi(
+    event: KookEventPayload,
+    authorId: string,
+    argsRaw: string,
+  ): Promise<void> {
+    const trimmed = argsRaw.trim();
+    const tokens = trimmed.length > 0 ? trimmed.split(/\s+/) : [];
+    const action = tokens[0]?.toLowerCase();
+
+    if (tokens.length === 0 || (tokens.length === 1 && action === 'status')) {
+      await this.replyAiStatus(event);
+      return;
+    }
+
+    if (action === 'scope') {
+      if (!(await this.guardAiMutation(event, authorId))) {
+        return;
+      }
+      if (tokens.length !== 2) {
+        await this.replySafely(
+          event,
+          [
+            '用法：`!pubg ai scope <both|match|daily>`（支持 `全部` / `每局` / `每日`）。',
+            '也可以简写为：`!pubg ai 每日`、`!pubg ai 每局`、`!pubg ai 全部`。',
+          ].join('\n'),
+          'ai_scope_usage',
+        );
+        return;
+      }
+      const scope = parseLlmScope(tokens[1]!);
+      if (!scope) {
+        await this.replySafely(
+          event,
+          `未识别的点评范围「${escapeKMarkdown(tokens[1]!)}」，可选值：\`both\`（全部 / 每局+每日）、\`match\`（每局）、\`daily\`（每日）。`,
+          'ai_scope_invalid',
+        );
+        return;
+      }
+      await this.applyAiScopeChange(event, scope);
+      return;
+    }
+
+    if (action === 'style') {
+      if (!(await this.guardAiMutation(event, authorId))) {
+        return;
+      }
+      if (tokens.length !== 2) {
+        await this.replySafely(
+          event,
+          [
+            '用法：`!pubg ai style <tactical|balanced|roast>`（支持 `专业战术` / `平衡风格` / `开黑互损`）。',
+            '也可以简写为：`!pubg ai 专业`、`!pubg ai 平衡`、`!pubg ai 互损`。',
+          ].join('\n'),
+          'ai_style_usage',
+        );
+        return;
+      }
+      const style = parseLlmStyle(tokens[1]!);
+      if (!style) {
+        await this.replySafely(
+          event,
+          `未识别的点评风格「${escapeKMarkdown(tokens[1]!)}」，可选值：\`tactical\`（专业战术）、\`balanced\`（平衡风格）、\`roast\`（开黑互损）。`,
+          'ai_style_invalid',
+        );
+        return;
+      }
+      await this.applyAiStyleChange(event, style);
+      return;
+    }
+
+    if (action === 'reset') {
+      if (!(await this.guardAiMutation(event, authorId))) {
+        return;
+      }
+      if (tokens.length !== 1) {
+        await this.replySafely(event, '用法：`!pubg ai reset`', 'ai_reset_usage');
+        return;
+      }
+      this.llmSettingsStore!.clearOverrides();
+      const effective = this.llmSettingsStore!.getEffectiveSettings({
+        scope: this.config.llm!.scope,
+        style: this.config.llm!.style,
+      });
+      await this.replySafely(
+        event,
+        [
+          '已清除 AI 热切换覆盖，恢复为 `.env` 默认配置（立即生效）：',
+          `- **点评范围**：${LLM_SCOPE_LABELS[effective.scope]}（\`${effective.scope}\` · ${formatLlmSourceLabel(effective.scopeSource)}）`,
+          `- **点评风格**：${LLM_STYLE_LABELS[effective.style]}（\`${effective.style}\` · ${formatLlmSourceLabel(effective.styleSource)}）`,
+        ].join('\n'),
+        'ai_reset_ok',
+      );
+      return;
+    }
+
+    if (tokens.length === 1) {
+      const shorthandScope = parseLlmScope(tokens[0]!);
+      if (shorthandScope !== null) {
+        if (!(await this.guardAiMutation(event, authorId))) {
+          return;
+        }
+        await this.applyAiScopeChange(event, shorthandScope);
+        return;
+      }
+
+      const shorthandStyle = parseLlmStyle(tokens[0]!);
+      if (shorthandStyle !== null) {
+        if (!(await this.guardAiMutation(event, authorId))) {
+          return;
+        }
+        await this.applyAiStyleChange(event, shorthandStyle);
+        return;
+      }
+    }
+
+    await this.replySafely(
+      event,
+      [
+        `未识别的 AI 子指令「${escapeKMarkdown(trimmed)}」。`,
+        ...buildAiUsageLines(),
+      ].join('\n'),
+      'ai_unknown',
+    );
+  }
+
+  private async guardAiMutation(event: KookEventPayload, authorId: string): Promise<boolean> {
+    if (!this.isAdminAllowed(authorId)) {
+      await this.replySafely(
+        event,
+        '权限不足：修改 `!pubg ai` 设置仅限管理员使用。',
+        'ai_denied',
+      );
+      return false;
+    }
+
+    if (this.config.adviceMode !== 'llm' || !this.config.llm || !this.llmSettingsStore) {
+      const hint =
+        this.config.adviceMode !== 'llm' || !this.config.llm
+          ? `当前为 \`ADVICE_MODE=${this.config.adviceMode}\`，请先在 \`.env\` 中启用 \`ADVICE_MODE=llm\` 并配置 \`LLM_BASE_URL\`、\`LLM_API_KEY\`、\`LLM_MODEL\` 后再重启使用热切换。`
+          : '当前未挂载 AI 热切换存储，无法动态修改设置。';
+      await this.replySafely(event, hint, 'ai_disabled');
+      return false;
+    }
+
+    return true;
+  }
+
+  private async replyAiStatus(event: KookEventPayload): Promise<void> {
+    if (this.config.adviceMode !== 'llm' || !this.config.llm || !this.llmSettingsStore) {
+      const lines = [
+        '**🤖 AI 复盘点评设置**',
+        '---',
+        `- **当前模式**：\`ADVICE_MODE=${this.config.adviceMode}\`（${this.config.adviceMode === 'llm' && this.config.llm ? '热切换存储未启用' : 'AI 点评未启用'}）`,
+        ...(this.config.adviceMode === 'llm' && this.config.llm
+          ? [`- **模型**：\`${escapeKMarkdown(this.config.llm.model)}\``]
+          : []),
+        '- **启用方式**：在 `.env` 中配置 `ADVICE_MODE=llm`、`LLM_BASE_URL`、`LLM_API_KEY` 与 `LLM_MODEL` 后重启即可生效。',
+        '- **默认参数**：可选配置 `LLM_SCOPE`（`both`/`match`/`daily`）与 `LLM_STYLE`（`tactical`/`balanced`/`roast`），启用后支持频道热切换。',
+      ];
+      await this.replySafely(event, lines.join('\n'), 'ai_status_disabled');
+      return;
+    }
+
+    const effective = this.llmSettingsStore.getEffectiveSettings({
+      scope: this.config.llm.scope,
+      style: this.config.llm.style,
+    });
+    const lines = [
+      '**🤖 AI 复盘点评设置**',
+      '---',
+      `- **当前模式**：\`${this.config.adviceMode}\`（已启用）`,
+      `- **模型**：\`${escapeKMarkdown(this.config.llm.model)}\``,
+      `- **点评范围**：${LLM_SCOPE_LABELS[effective.scope]}（\`${effective.scope}\` · ${formatLlmSourceLabel(effective.scopeSource)}）`,
+      `- **点评风格**：${LLM_STYLE_LABELS[effective.style]}（\`${effective.style}\` · ${formatLlmSourceLabel(effective.styleSource)}）`,
+      '',
+      '指令用法（别名 `!pubg llm`，热切换即时生效并持久化至 SQLite）：',
+      ...buildAiUsageLines(),
+    ];
+    if (this.config.adminKookIds.length > 0) {
+      lines.push('注：修改范围 / 风格与 `reset` 仅限管理员执行。');
+    }
+
+    await this.replySafely(event, lines.join('\n'), 'ai_status_ok');
+  }
+
+  private async applyAiScopeChange(event: KookEventPayload, scope: LlmScope): Promise<void> {
+    this.llmSettingsStore!.setScopeOverride(scope);
+    const effective = this.llmSettingsStore!.getEffectiveSettings({
+      scope: this.config.llm!.scope,
+      style: this.config.llm!.style,
+    });
+    await this.replySafely(
+      event,
+      [
+        `已切换 AI 点评范围：**${LLM_SCOPE_LABELS[effective.scope]}**（\`${effective.scope}\` · ${formatLlmSourceLabel(effective.scopeSource)}，立即生效并已持久化）。`,
+        `- 当前点评风格：${LLM_STYLE_LABELS[effective.style]}（\`${effective.style}\` · ${formatLlmSourceLabel(effective.styleSource)}）`,
+      ].join('\n'),
+      'ai_scope_ok',
+    );
+  }
+
+  private async applyAiStyleChange(event: KookEventPayload, style: LlmStyle): Promise<void> {
+    this.llmSettingsStore!.setStyleOverride(style);
+    const effective = this.llmSettingsStore!.getEffectiveSettings({
+      scope: this.config.llm!.scope,
+      style: this.config.llm!.style,
+    });
+    await this.replySafely(
+      event,
+      [
+        `已切换 AI 点评风格：**${LLM_STYLE_LABELS[effective.style]}**（\`${effective.style}\` · ${formatLlmSourceLabel(effective.styleSource)}，立即生效并已持久化）。`,
+        `- 当前点评范围：${LLM_SCOPE_LABELS[effective.scope]}（\`${effective.scope}\` · ${formatLlmSourceLabel(effective.scopeSource)}）`,
+      ].join('\n'),
+      'ai_style_ok',
+    );
   }
 
   private async handleStart(event: KookEventPayload): Promise<void> {
@@ -938,10 +1265,11 @@ export class KookCommandHandler {
       '- `!pubg pause`：暂停定时自动推送',
       '- `!pubg resume`：恢复定时自动推送',
       '- `!pubg status`：查看机器人运行状态（运行时长、PUBG API 延迟与当前检测频率）',
+      '- `!pubg ai`：查看或热切换 AI 点评范围与风格（别名 `!pubg llm`，支持 `scope` / `style` / `reset`）',
       '- `!pubg help`：显示本帮助信息',
     ];
     if (this.config.adminKookIds.length > 0) {
-      lines.push('注：`remove` / `pause` / `resume` 仅限管理员执行。');
+      lines.push('注：`remove` / `pause` / `resume` / `ai`（修改操作）仅限管理员执行。');
     }
 
     await this.replySafely(event, lines.join('\n'), 'help_ok');

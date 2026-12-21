@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createDailySummaryReviewProvider,
   DAILY_REVIEW_TAGS,
+  LlmDailySummaryReviewProvider,
   NoopDailySummaryProvider,
   ReservedLlmDailySummaryProvider,
   RuleBasedDailySummaryProvider,
@@ -10,6 +11,8 @@ import type {
   DailyPlayerStats,
   DailySummaryReviewContext,
 } from '../../src/advice/daily-summary-types.js';
+import type { LlmConfig, LlmScope, LlmStyle } from '../../src/config/env.js';
+import { OpenAiCompatLlmClient } from '../../src/advice/llm-client.js';
 
 function makePlayer(overrides: Partial<DailyPlayerStats> = {}): DailyPlayerStats {
   return {
@@ -252,6 +255,329 @@ describe('DailySummaryReviewProvider', () => {
       expect(rulesProvider).toBeInstanceOf(RuleBasedDailySummaryProvider);
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+});
+
+function makeLlmConfig(overrides: Partial<LlmConfig> = {}): LlmConfig {
+  return {
+    baseUrl: 'https://relay.example.com/v1',
+    apiKey: 'sk-daily-secret-key-xyz',
+    model: 'deepseek-chat',
+    scope: 'both',
+    style: 'balanced',
+    timeoutMs: 15_000,
+    maxRetries: 1,
+    ...overrides,
+  };
+}
+
+describe('LlmDailySummaryReviewProvider and scope routing', () => {
+  it('generates overallHeadline and normalized playerReviews while omitting telemetry for non-telemetry players', async () => {
+    const completeJson = vi.fn().mockResolvedValueOnce({
+      data: {
+        overallHeadline: `今日开黑火热\n${'状态拉满连续上分节奏极佳'.repeat(4)}`,
+        playerReviews: [
+          {
+            accountId: 'acc-1',
+            tags: [' 火力核心 ', '火力核心', '超级超级长的标签内容超过八字', '道具大师', '多余'],
+            comment: `全天表现出色\n${'合计打出高额伤害并稳住团队节奏'.repeat(5)}`,
+          },
+          {
+            accountId: 'acc-2',
+            tags: ['稳定发挥'],
+            comment: '节奏稳健，继续保持。',
+          },
+        ],
+      },
+      model: 'deepseek-chat',
+      elapsedMs: 110,
+      usedJsonMode: true,
+    });
+    const logger = { warn: vi.fn() };
+    const provider = new LlmDailySummaryReviewProvider({
+      llmConfig: makeLlmConfig({ extraPrompt: '少用感叹号' }),
+      logger,
+      llmClient: { completeJson },
+    });
+
+    const result = await provider.generate(
+      makeContext([
+        makePlayer({ accountId: 'acc-1', pubgName: 'One', displayName: '一号位', telemetryMatchesCount: 4 }),
+        makePlayer({
+          accountId: 'acc-2',
+          pubgName: 'TwoRaw',
+          displayName: null,
+          telemetryMatchesCount: 0,
+          telemetryDegradedMatchesCount: 2,
+        }),
+      ]),
+    );
+
+    expect(result.provider).toBe('llm');
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    const call = completeJson.mock.calls[0]?.[0];
+    expect(call.messages[0].content).toContain('少用感叹号');
+    const payload = JSON.parse(call.messages[1].content);
+    expect(payload.players[0].hasTelemetry).toBe(true);
+    expect(payload.players[0]).toHaveProperty('telemetry');
+    expect(payload.players[1].hasTelemetry).toBe(false);
+    expect(payload.players[1]).not.toHaveProperty('telemetry');
+
+    expect(result.overallHeadline).not.toBeNull();
+    expect(result.overallHeadline).not.toContain('\n');
+    expect(Array.from(result.overallHeadline!).length).toBeLessThanOrEqual(50);
+    expect(result.overallHeadline!.endsWith('…')).toBe(true);
+
+    expect(result.playerReviews).toHaveLength(2);
+    expect(result.playerReviews[0].playerName).toBe('一号位');
+    expect(result.playerReviews[0].tags).toHaveLength(3);
+    expect(Array.from(result.playerReviews[0].tags[1]).length).toBeLessThanOrEqual(8);
+    expect(result.playerReviews[0].comment).not.toContain('\n');
+    expect(Array.from(result.playerReviews[0].comment).length).toBeLessThanOrEqual(85);
+    expect(result.playerReviews[1].playerName).toBe('TwoRaw');
+  });
+
+  it('fills missing headline or missing/banned players from RuleBasedDailySummaryProvider', async () => {
+    const ctx = makeContext([
+      makePlayer({ accountId: 'acc-1', pubgName: 'One', displayName: '一号位', totalDamage: 2000 }),
+      makePlayer({ accountId: 'acc-2', pubgName: 'Two', displayName: '二号位', totalDamage: 400 }),
+      makePlayer({ accountId: 'acc-3', pubgName: 'Three', displayName: '三号位', totalDamage: 300 }),
+    ]);
+    const ruleFallback = await new RuleBasedDailySummaryProvider().generate(ctx);
+    const completeJson = vi.fn().mockResolvedValueOnce({
+      data: {
+        overallHeadline: '疑似封号风波的一天', // banned wording -> fallback headline
+        playerReviews: [
+          {
+            accountId: 'acc-1',
+            tags: ['火力核心'],
+            comment: '火力拉满，稳居全队伤害第一。',
+          },
+          {
+            accountId: 'acc-2',
+            tags: ['稳定发挥'],
+            comment: '打得像透视一样离谱。', // banned wording -> fallback player
+          },
+          // acc-3 omitted -> fallback player
+        ],
+      },
+      model: 'deepseek-chat',
+      elapsedMs: 80,
+      usedJsonMode: true,
+    });
+
+    const provider = new LlmDailySummaryReviewProvider({
+      llmConfig: makeLlmConfig(),
+      logger: { warn: vi.fn() },
+      llmClient: { completeJson },
+    });
+
+    const result = await provider.generate(ctx);
+    expect(result.provider).toBe('llm');
+    expect(result.overallHeadline).toBe(ruleFallback.overallHeadline);
+    expect(result.playerReviews[0]).toEqual({
+      accountId: 'acc-1',
+      playerName: '一号位',
+      tags: ['火力核心'],
+      comment: '火力拉满，稳居全队伤害第一。',
+    });
+    expect(result.playerReviews[1]).toEqual(ruleFallback.playerReviews[1]);
+    expect(result.playerReviews[2]).toEqual(ruleFallback.playerReviews[2]);
+  });
+
+  it('falls back fully to rules without throwing or leaking apiKey on errors or invalid output', async () => {
+    const apiKey = 'sk-daily-secret-key-xyz';
+    const ctx = makeContext([makePlayer()]);
+    const expected = await new RuleBasedDailySummaryProvider().generate(ctx);
+
+    const scenarios = [
+      vi.fn().mockRejectedValueOnce(new Error(`timeout with ${apiKey}`)),
+      vi.fn().mockResolvedValueOnce({ data: 'not-an-object', model: 'm', elapsedMs: 1, usedJsonMode: true }),
+      vi.fn().mockResolvedValueOnce({
+        data: { overallHeadline: '', playerReviews: [] },
+        model: 'm',
+        elapsedMs: 1,
+        usedJsonMode: true,
+      }),
+    ];
+
+    for (const completeJson of scenarios) {
+      const warn = vi.fn();
+      const provider = new LlmDailySummaryReviewProvider({
+        llmConfig: makeLlmConfig({ apiKey }),
+        logger: { warn },
+        llmClient: { completeJson },
+      });
+
+      const result = await provider.generate(ctx);
+      expect(result).toEqual(expected);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain(apiKey);
+    }
+  });
+
+  it('honors hot-switched scope and style from getRuntimeSettings immediately', async () => {
+    let runtime: { scope: LlmScope; style: LlmStyle } = { scope: 'match', style: 'balanced' };
+    const completeJson = vi.fn().mockResolvedValue({
+      data: {
+        overallHeadline: '今日稳健发挥。',
+        playerReviews: [{ accountId: 'acc-1', tags: ['稳定发挥'], comment: '状态良好。' }],
+      },
+      model: 'deepseek-chat',
+      elapsedMs: 40,
+      usedJsonMode: true,
+    });
+    const warn = vi.fn();
+    const provider = createDailySummaryReviewProvider('llm', { warn }, makeLlmConfig(), {
+      getRuntimeSettings: () => runtime,
+      llmClient: { completeJson },
+    });
+
+    expect(provider).toBeInstanceOf(LlmDailySummaryReviewProvider);
+    const ctx = makeContext([makePlayer()]);
+
+    // scope=match -> skips LLM cleanly with zero warnings
+    const fallbackRes = await provider.generate(ctx);
+    expect(fallbackRes.provider).toBe('rules');
+    expect(completeJson).toHaveBeenCalledTimes(0);
+    expect(warn).not.toHaveBeenCalled();
+
+    // Hot-switch to daily + roast
+    runtime = { scope: 'daily', style: 'roast' };
+    const roastRes = await provider.generate(ctx);
+    expect(roastRes.provider).toBe('llm');
+    expect(completeJson).toHaveBeenCalledTimes(1);
+    expect(completeJson.mock.calls[0]?.[0].messages[0].content).toContain('开黑互损');
+
+    // Hot-switch to both + tactical
+    runtime = { scope: 'both', style: 'tactical' };
+    await provider.generate(ctx);
+    expect(completeJson).toHaveBeenCalledTimes(2);
+    expect(completeJson.mock.calls[1]?.[0].messages[0].content).toContain('专业战术');
+  });
+
+  it('routes static factory scope for match / daily / both when getRuntimeSettings is absent', () => {
+    const logger = { warn: vi.fn() };
+    const matchOnly = createDailySummaryReviewProvider('llm', logger, makeLlmConfig({ scope: 'match' }), {
+      llmClient: { completeJson: vi.fn() },
+    });
+    const dailyOnly = createDailySummaryReviewProvider('llm', logger, makeLlmConfig({ scope: 'daily' }), {
+      llmClient: { completeJson: vi.fn() },
+    });
+    const both = createDailySummaryReviewProvider('llm', logger, makeLlmConfig({ scope: 'both' }), {
+      llmClient: { completeJson: vi.fn() },
+    });
+
+    expect(matchOnly).toBeInstanceOf(RuleBasedDailySummaryProvider);
+    expect(dailyOnly).toBeInstanceOf(LlmDailySummaryReviewProvider);
+    expect(both).toBeInstanceOf(LlmDailySummaryReviewProvider);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('falls back per-player and for non-string overallHeadline when one entry fails validation', async () => {
+    const ctx = makeContext([
+      makePlayer({ accountId: 'acc-1', pubgName: 'One', displayName: '一号位', totalDamage: 1800 }),
+      makePlayer({ accountId: 'acc-2', pubgName: 'Two', displayName: '二号位', totalDamage: 500 }),
+    ]);
+    const ruleFallback = await new RuleBasedDailySummaryProvider().generate(ctx);
+    const completeJson = vi.fn().mockResolvedValueOnce({
+      data: {
+        overallHeadline: 12345, // non-string -> fallback headline
+        playerReviews: [
+          {
+            accountId: 'acc-1',
+            tags: ['火力核心', 999],
+            comment: '用好 bandage 拉扯进 urban shack 拿下关键击杀。',
+          },
+          {
+            accountId: 'acc-2',
+            tags: null,
+            comment: null, // invalid -> fallback only for acc-2
+          },
+          'garbage-item',
+        ],
+      },
+      model: 'deepseek-chat',
+      elapsedMs: 65,
+      usedJsonMode: true,
+    });
+    const provider = new LlmDailySummaryReviewProvider({
+      llmConfig: makeLlmConfig(),
+      logger: { warn: vi.fn() },
+      llmClient: { completeJson },
+    });
+
+    const result = await provider.generate(ctx);
+    expect(result.provider).toBe('llm');
+    expect(result.overallHeadline).toBe(ruleFallback.overallHeadline);
+    expect(result.playerReviews[0]).toEqual({
+      accountId: 'acc-1',
+      playerName: '一号位',
+      tags: ['火力核心'],
+      comment: '用好 bandage 拉扯进 urban shack 拿下关键击杀。',
+    });
+    expect(result.playerReviews[1]).toEqual(ruleFallback.playerReviews[1]);
+  });
+
+  it('guards throwing getRuntimeSettings without leaking apiKey or escaping generate()', async () => {
+    const apiKey = 'sk-daily-secret-key-xyz';
+    const warn = vi.fn();
+    const completeJson = vi.fn().mockResolvedValueOnce({
+      data: {
+        overallHeadline: '默认配置兜底成功。',
+        playerReviews: [{ accountId: 'acc-1', tags: ['稳定发挥'], comment: '稳健输出。' }],
+      },
+      model: 'deepseek-chat',
+      elapsedMs: 30,
+      usedJsonMode: true,
+    });
+    const provider = new LlmDailySummaryReviewProvider({
+      llmConfig: makeLlmConfig({ apiKey, scope: 'both', style: 'balanced' }),
+      logger: { warn },
+      llmClient: { completeJson },
+      getRuntimeSettings: () => {
+        throw new Error(`db locked ${apiKey}`);
+      },
+    });
+
+    const result = await provider.generate(makeContext([makePlayer()]));
+    expect(result.provider).toBe('llm');
+    expect(result.overallHeadline).toBe('默认配置兜底成功。');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).not.toContain(apiKey);
+  });
+
+  it('closes only an internally created OpenAiCompatLlmClient and never closes an injected client', async () => {
+    const closeSpy = vi.spyOn(OpenAiCompatLlmClient.prototype, 'close').mockResolvedValue(undefined);
+    try {
+      const ownedProvider = new LlmDailySummaryReviewProvider({
+        llmConfig: makeLlmConfig(),
+        logger: { warn: vi.fn() },
+      });
+      await ownedProvider.close();
+      await ownedProvider.close();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+
+      const injectedClose = vi.fn().mockResolvedValue(undefined);
+      const sharedClient = Object.assign(
+        new OpenAiCompatLlmClient({
+          baseUrl: 'https://relay.example.com/v1',
+          apiKey: 'sk-daily-secret-key-xyz',
+          model: 'deepseek-chat',
+        }),
+        { close: injectedClose },
+      );
+      const borrowingProvider = new LlmDailySummaryReviewProvider({
+        llmConfig: makeLlmConfig(),
+        logger: { warn: vi.fn() },
+        llmClient: sharedClient,
+      });
+      await borrowingProvider.close();
+      expect(injectedClose).not.toHaveBeenCalled();
+    } finally {
+      closeSpy.mockRestore();
     }
   });
 });

@@ -6,6 +6,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- **OpenAI 兼容 V1 大模型中转站接入（`ADVICE_MODE=llm`）**：
+  - 新增零重型依赖的 `OpenAiCompatLlmClient`（基于 Node 22 原生 `fetch` 与 `undici` `ProxyAgent`），支持 OneAPI / New API 等标准 `/v1/chat/completions` 接口及多种 `LLM_BASE_URL` 形态自动规范化、JSON 模式不兼容时自动单次降级重试、短暂错误退避重试与严格密钥脱敏；
+  - 打通单局战报复盘（`LlmAdviceProvider`）与「今日战况」日汇总复盘（`LlmDailySummaryReviewProvider`）双链路，支持漏返单人补齐与异常/超时全量平滑回退至内置规则引擎，绝不阻塞战报发送；
+  - 新增 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、`LLM_SCOPE`、`LLM_STYLE`、`LLM_EXTRA_PROMPT`、`LLM_TIMEOUT_MS`、`LLM_MAX_RETRIES`、`LLM_HTTP_PROXY` 环境变量校验与 `.env.example` 配置模板（`ADVICE_MODE=rules`/`off` 保持 100% 向后兼容；`LLM_HTTP_PROXY` 不继承 `PUBG_HTTP_PROXY`/`HTTPS_PROXY`）。
+- **频道热切换指令 `!pubg ai`（别名 `!pubg llm`）**：
+  - 基于 SQLite 现有 `bot_meta` 表实现 `LlmSettingsStore`（零 DDL 变更），支持免重启实时热切换 AI **点评范围**（`both`/`match`/`daily`，支持中文别名与简写）与 **点评风格**（`tactical`/`balanced`/`roast`，支持中文别名与简写）以及 `reset` 恢复 `.env` 默认值，并持久化跨重启生效；
+  - 变更操作遵循 `ADMIN_KOOK_IDS` 权限控制（留空全员可用，填写后仅限管理员），`!pubg ai` / `!pubg status` / 启动日志仅展示非敏感字段（模型、范围、风格、主机名），绝不泄露密钥。
+- **卡片预览 `--llm` 实测选项**：`scripts/preview-card.ts` 支持可选 `--llm` 参数从环境变量读取中转站配置并渲染真实 AI 点评预览图；默认 / `--daily` / `--all` 仍保持 100% 离线渲染。
+
+### Changed
+
+- Mode B 频道 `!pubg` 指令扩展至 13 条（新增 `!pubg ai` / 别名 `!pubg llm`），`!pubg help` 与 `!pubg status` 同步更新（启用 LLM 时展示模型、生效范围与风格）。
+
 ## [1.0.2] - 2026-12-13
 
 ### Added

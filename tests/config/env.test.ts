@@ -70,6 +70,9 @@ describe('loadConfig', () => {
         PUBG_PLATFORM: 'kakao',
         INTERACTION_MODE: 'interactive',
         ADVICE_MODE: 'llm',
+        LLM_BASE_URL: 'https://relay.example.com/v1',
+        LLM_API_KEY: 'sk-test-relay-key',
+        LLM_MODEL: 'gpt-4o-mini',
         POLL_INTERVAL_SEC: '45',
         MAX_MATCH_AGE_MINUTES: '30',
         INCLUDE_ARCADE: 'true',
@@ -87,6 +90,15 @@ describe('loadConfig', () => {
     expect(config.pubgPlatform).toBe('kakao');
     expect(config.interactionMode).toBe('interactive');
     expect(config.adviceMode).toBe('llm');
+    expect(config.llm).toEqual({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey: 'sk-test-relay-key',
+      model: 'gpt-4o-mini',
+      scope: 'both',
+      style: 'balanced',
+      timeoutMs: 15000,
+      maxRetries: 1,
+    });
     expect(config.pollIntervalSec).toBe(45);
     expect(config.maxMatchAgeMinutes).toBe(30);
     expect(config.includeArcade).toBe(true);
@@ -372,5 +384,268 @@ describe('loadConfig', () => {
     expect(() =>
       loadConfig({ ...BASE_ENV, POLL_ACTIVE_IDLE_MINUTES: '0' }, makeTempDir()),
     ).toThrow(/POLL_ACTIVE_IDLE_MINUTES/);
+  });
+
+  it('succeeds without LLM_* vars when ADVICE_MODE is rules or off and leaves config.llm undefined', () => {
+    const cwd = makeTempDir();
+
+    const rulesConfig = loadConfig({ ...BASE_ENV, ADVICE_MODE: 'rules' }, cwd);
+    expect(rulesConfig.adviceMode).toBe('rules');
+    expect(rulesConfig.llm).toBeUndefined();
+
+    const offConfig = loadConfig({ ...BASE_ENV, ADVICE_MODE: 'off' }, cwd);
+    expect(offConfig.adviceMode).toBe('off');
+    expect(offConfig.llm).toBeUndefined();
+
+    const rulesWithValidLlm = loadConfig(
+      {
+        ...BASE_ENV,
+        ADVICE_MODE: 'rules',
+        LLM_BASE_URL: 'https://relay.example.com/v1',
+        LLM_API_KEY: 'sk-unused-in-rules',
+        LLM_MODEL: 'deepseek-chat',
+      },
+      cwd,
+    );
+    expect(rulesWithValidLlm.llm).toBeUndefined();
+  });
+
+  it('fails fast when ADVICE_MODE=llm is missing required LLM vars without leaking secrets', () => {
+    const cwd = makeTempDir();
+
+    let missingAllErr: Error | undefined;
+    try {
+      loadConfig({ ...BASE_ENV, ADVICE_MODE: 'llm' }, cwd);
+    } catch (err) {
+      missingAllErr = err as Error;
+    }
+    expect(missingAllErr).toBeInstanceOf(Error);
+    expect(missingAllErr?.message).toMatch(/LLM_BASE_URL/);
+    expect(missingAllErr?.message).toMatch(/LLM_API_KEY/);
+    expect(missingAllErr?.message).toMatch(/LLM_MODEL/);
+
+    const secretKey = 'sk-never-leak-this-secret-98765';
+    let missingSomeErr: Error | undefined;
+    try {
+      loadConfig(
+        {
+          ...BASE_ENV,
+          ADVICE_MODE: 'llm',
+          LLM_API_KEY: secretKey,
+        },
+        cwd,
+      );
+    } catch (err) {
+      missingSomeErr = err as Error;
+    }
+    expect(missingSomeErr).toBeInstanceOf(Error);
+    expect(missingSomeErr?.message).toMatch(/LLM_BASE_URL/);
+    expect(missingSomeErr?.message).toMatch(/LLM_MODEL/);
+    expect(missingSomeErr?.message).not.toContain(secretKey);
+
+    expect(() =>
+      loadConfig(
+        {
+          ...BASE_ENV,
+          ADVICE_MODE: 'llm',
+          LLM_BASE_URL: 'https://relay.example.com/v1',
+          LLM_API_KEY: '   ',
+          LLM_MODEL: 'deepseek-chat',
+        },
+        cwd,
+      ),
+    ).toThrow(/LLM_API_KEY/);
+  });
+
+  it('parses LLM_* defaults, overrides, boundary values, and does not inherit PUBG_HTTP_PROXY or HTTPS_PROXY', () => {
+    const cwd = makeTempDir();
+
+    const defaultsWithGlobalProxy = loadConfig(
+      {
+        ...BASE_ENV,
+        ADVICE_MODE: 'llm',
+        LLM_BASE_URL: '  https://relay.example.com/v1  ',
+        LLM_API_KEY: '  sk-relay-key  ',
+        LLM_MODEL: '  deepseek-chat  ',
+        PUBG_HTTP_PROXY: 'http://pubg-proxy.local:8080',
+        HTTPS_PROXY: 'http://general-proxy.local:3128',
+      },
+      cwd,
+    );
+    expect(defaultsWithGlobalProxy.pubgHttpProxy).toBe('http://pubg-proxy.local:8080');
+    expect(defaultsWithGlobalProxy.llm).toEqual({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey: 'sk-relay-key',
+      model: 'deepseek-chat',
+      scope: 'both',
+      style: 'balanced',
+      timeoutMs: 15000,
+      maxRetries: 1,
+    });
+    expect(defaultsWithGlobalProxy.llm?.httpProxy).toBeUndefined();
+    expect(defaultsWithGlobalProxy.llm?.extraPrompt).toBeUndefined();
+
+    const maxExtraPrompt = '角'.repeat(300);
+    const overridden = loadConfig(
+      {
+        ...BASE_ENV,
+        ADVICE_MODE: 'llm',
+        LLM_BASE_URL: 'http://127.0.0.1:3000/openai/v1',
+        LLM_API_KEY: 'sk-custom',
+        LLM_MODEL: 'gemini-2.5-flash',
+        LLM_SCOPE: 'daily',
+        LLM_STYLE: 'roast',
+        LLM_EXTRA_PROMPT: `  ${maxExtraPrompt}  `,
+        LLM_TIMEOUT_MS: '3000',
+        LLM_MAX_RETRIES: '0',
+        LLM_HTTP_PROXY: 'http://llm-proxy.local:7890',
+        PUBG_HTTP_PROXY: 'http://pubg-proxy.local:8080',
+      },
+      cwd,
+    );
+    expect(overridden.llm).toEqual({
+      baseUrl: 'http://127.0.0.1:3000/openai/v1',
+      apiKey: 'sk-custom',
+      model: 'gemini-2.5-flash',
+      scope: 'daily',
+      style: 'roast',
+      extraPrompt: maxExtraPrompt,
+      timeoutMs: 3000,
+      maxRetries: 0,
+      httpProxy: 'http://llm-proxy.local:7890',
+    });
+
+    const upperBounds = loadConfig(
+      {
+        ...BASE_ENV,
+        ADVICE_MODE: 'llm',
+        LLM_BASE_URL: 'https://relay.example.com',
+        LLM_API_KEY: 'sk-upper',
+        LLM_MODEL: 'gpt-4o-mini',
+        LLM_SCOPE: 'match',
+        LLM_STYLE: 'tactical',
+        LLM_TIMEOUT_MS: '60000',
+        LLM_MAX_RETRIES: '2',
+      },
+      cwd,
+    );
+    expect(upperBounds.llm).toMatchObject({
+      scope: 'match',
+      style: 'tactical',
+      timeoutMs: 60000,
+      maxRetries: 2,
+    });
+  });
+
+  it('validates invalid LLM_* URLs, enums, numeric bounds, extraPrompt length, and redacts proxy/URL secrets', () => {
+    const cwd = makeTempDir();
+    const validLlmBase = {
+      ...BASE_ENV,
+      ADVICE_MODE: 'llm',
+      LLM_BASE_URL: 'https://relay.example.com/v1',
+      LLM_API_KEY: 'sk-safe-check-token',
+      LLM_MODEL: 'gpt-4o-mini',
+    };
+
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_BASE_URL: 'ftp://relay.example.com/v1' }, cwd),
+    ).toThrow(/LLM_BASE_URL/);
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_BASE_URL: 'not-a-url' }, cwd),
+    ).toThrow(/LLM_BASE_URL/);
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_BASE_URL: 'http://' }, cwd),
+    ).toThrow(/LLM_BASE_URL/);
+
+    // Invalid LLM_BASE_URL redacts credentials and strips query params
+    let badBaseErr: Error | undefined;
+    try {
+      loadConfig(
+        {
+          ...validLlmBase,
+          LLM_BASE_URL: 'ftp://alice:url-secret@relay.example.com/v1?api_key=query-secret',
+        },
+        cwd,
+      );
+    } catch (err) {
+      badBaseErr = err as Error;
+    }
+    expect(badBaseErr?.message).toMatch(/LLM_BASE_URL/);
+    expect(badBaseErr?.message).not.toContain('alice');
+    expect(badBaseErr?.message).not.toContain('url-secret');
+    expect(badBaseErr?.message).not.toContain('query-secret');
+
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_SCOPE: 'weekly' }, cwd),
+    ).toThrow(/LLM_SCOPE/);
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_STYLE: 'angry' }, cwd),
+    ).toThrow(/LLM_STYLE/);
+
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_TIMEOUT_MS: '2999' }, cwd),
+    ).toThrow(/LLM_TIMEOUT_MS/);
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_TIMEOUT_MS: '60001' }, cwd),
+    ).toThrow(/LLM_TIMEOUT_MS/);
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_TIMEOUT_MS: '-1' }, cwd),
+    ).toThrow(/LLM_TIMEOUT_MS/);
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_TIMEOUT_MS: '15.5' }, cwd),
+    ).toThrow(/LLM_TIMEOUT_MS/);
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_TIMEOUT_MS: 'fast' }, cwd),
+    ).toThrow(/LLM_TIMEOUT_MS/);
+
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_MAX_RETRIES: '-1' }, cwd),
+    ).toThrow(/LLM_MAX_RETRIES/);
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_MAX_RETRIES: '3' }, cwd),
+    ).toThrow(/LLM_MAX_RETRIES/);
+    expect(() =>
+      loadConfig({ ...validLlmBase, LLM_MAX_RETRIES: 'once' }, cwd),
+    ).toThrow(/LLM_MAX_RETRIES/);
+
+    // Extra prompt > 300 chars fails without echoing prompt content
+    const tooLongPrompt = `PRIVATE_PROMPT_${'x'.repeat(290)}`;
+    let promptErr: Error | undefined;
+    try {
+      loadConfig({ ...validLlmBase, LLM_EXTRA_PROMPT: tooLongPrompt }, cwd);
+    } catch (err) {
+      promptErr = err as Error;
+    }
+    expect(promptErr?.message).toMatch(/LLM_EXTRA_PROMPT/);
+    expect(promptErr?.message).not.toContain('PRIVATE_PROMPT_');
+
+    // Invalid LLM_HTTP_PROXY redacts credentials
+    let badProxyErr: Error | undefined;
+    try {
+      loadConfig(
+        {
+          ...validLlmBase,
+          LLM_HTTP_PROXY: 'socks5://bob:llm-proxy-secret@proxy.local:1080',
+        },
+        cwd,
+      );
+    } catch (err) {
+      badProxyErr = err as Error;
+    }
+    expect(badProxyErr?.message).toMatch(/LLM_HTTP_PROXY/);
+    expect(badProxyErr?.message).toContain('***@');
+    expect(badProxyErr?.message).not.toContain('bob');
+    expect(badProxyErr?.message).not.toContain('llm-proxy-secret');
+
+    // Explicitly provided invalid LLM_* values fail even when ADVICE_MODE=rules
+    expect(() =>
+      loadConfig({ ...BASE_ENV, ADVICE_MODE: 'rules', LLM_SCOPE: 'invalid' }, cwd),
+    ).toThrow(/LLM_SCOPE/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, ADVICE_MODE: 'rules', LLM_TIMEOUT_MS: '100' }, cwd),
+    ).toThrow(/LLM_TIMEOUT_MS/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, ADVICE_MODE: 'rules', LLM_BASE_URL: 'ftp://bad.local' }, cwd),
+    ).toThrow(/LLM_BASE_URL/);
   });
 });

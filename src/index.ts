@@ -6,10 +6,13 @@ import pino from 'pino';
 import { createDailySummaryReviewProvider } from './advice/daily-summary-provider.js';
 import type { DailySummaryReviewProvider } from './advice/daily-summary-types.js';
 import { createAdviceProvider } from './advice/factory.js';
+import { OpenAiCompatLlmClient } from './advice/llm-client.js';
 import type { AdviceLogger, AdviceProvider } from './advice/types.js';
 import {
   loadConfig,
   type AppConfig,
+  type LlmScope,
+  type LlmStyle,
   type PubgPlatform,
   type SeedPlayerInput,
 } from './config/env.js';
@@ -34,6 +37,7 @@ import type { PubgPlayerSummary } from './pubg/types.js';
 import { PlaywrightCardRenderer } from './render/card-renderer.js';
 import { DailyStatsStore } from './storage/daily-stats-store.js';
 import { openDatabase } from './storage/db.js';
+import { LlmSettingsStore } from './storage/llm-settings-store.js';
 import { MatchStore } from './storage/match-store.js';
 import {
   RosterStore,
@@ -53,6 +57,10 @@ export type AppPubgClient = Pick<
   close?: () => Promise<void>;
 };
 
+export type AppLlmClient = Pick<OpenAiCompatLlmClient, 'completeJson'> & {
+  close?: () => Promise<void>;
+};
+
 export type AppKookRestClient = Pick<
   KookRestClient,
   'uploadAsset' | 'sendChannelImage' | 'sendChannelMessage' | 'getGatewayUrl'
@@ -69,6 +77,7 @@ export interface AppOverrides {
   db?: DatabaseSync;
   logger?: AppLogger;
   pubgClient?: AppPubgClient;
+  llmClient?: AppLlmClient;
   kookClient?: AppKookRestClient;
   cardRenderer?: AppCardRenderer;
   adviceProvider?: AdviceProvider;
@@ -96,6 +105,12 @@ export interface StartupOnlineNoticeInput {
   scheduleStatus: PollScheduleStatus;
   startedAtIso: string;
   timezone: string;
+  adviceMode?: AppConfig['adviceMode'];
+  llm?: {
+    model: string;
+    scope: LlmScope;
+    style: LlmStyle;
+  };
 }
 
 export function buildStartupOnlineMessage(input: StartupOnlineNoticeInput): string {
@@ -112,6 +127,11 @@ export function buildStartupOnlineMessage(input: StartupOnlineNoticeInput): stri
     `- **监控玩家**：${input.activePlayers} 人`,
     `- **检测频率**：${formatScheduleStatusSummary(input.scheduleStatus)}`,
     `- **激战模式 (IBR)**：${input.includeIbr ? '已开启' : '已关闭'}`,
+    ...(input.adviceMode === 'llm' && input.llm
+      ? [
+          `- **AI 复盘**：\`${input.llm.model}\`（范围 \`${input.llm.scope}\` · 风格 \`${input.llm.style}\`）`,
+        ]
+      : []),
     `- **上线时间**：\`${startedText}\``,
   ];
 
@@ -256,7 +276,9 @@ export async function createApp(
   let rosterStore: RosterStore;
   let matchStore: MatchStore;
   let dailyStatsStore: DailyStatsStore;
+  let llmSettingsStore: LlmSettingsStore;
   let pubgClient: AppPubgClient;
+  let llmClient: AppLlmClient | null = null;
   let kookClient: AppKookRestClient;
   let adviceProvider: AdviceProvider;
   let dailySummaryReviewProvider: DailySummaryReviewProvider;
@@ -274,6 +296,7 @@ export async function createApp(
     rosterStore = new RosterStore(db, nowIso);
     matchStore = new MatchStore(db, nowMs);
     dailyStatsStore = new DailyStatsStore(db, nowIso);
+    llmSettingsStore = new LlmSettingsStore(db);
 
     pubgClient =
       overrides?.pubgClient ??
@@ -288,12 +311,52 @@ export async function createApp(
         botToken: config.kookBotToken,
       });
 
+    const llmRuntimeConfig =
+      config.adviceMode === 'llm' && config.llm !== undefined ? config.llm : undefined;
+    let getRuntimeLlmSettings: (() => { scope: LlmScope; style: LlmStyle }) | null = null;
+
+    if (llmRuntimeConfig) {
+      const runtimeConfig = llmRuntimeConfig;
+      getRuntimeLlmSettings = () => {
+        const effective = llmSettingsStore.getEffectiveSettings({
+          scope: runtimeConfig.scope,
+          style: runtimeConfig.style,
+        });
+        return { scope: effective.scope, style: effective.style };
+      };
+
+      if (overrides?.llmClient) {
+        llmClient = overrides.llmClient;
+      } else if (!overrides?.adviceProvider || !overrides?.dailySummaryReviewProvider) {
+        llmClient = new OpenAiCompatLlmClient({
+          baseUrl: runtimeConfig.baseUrl,
+          apiKey: runtimeConfig.apiKey,
+          model: runtimeConfig.model,
+          timeoutMs: runtimeConfig.timeoutMs,
+          maxRetries: runtimeConfig.maxRetries,
+          ...(runtimeConfig.httpProxy ? { httpProxy: runtimeConfig.httpProxy } : {}),
+          logger,
+        });
+      }
+    }
+
+    const llmProviderOptions =
+      llmRuntimeConfig && llmClient && getRuntimeLlmSettings
+        ? { llmClient, getRuntimeSettings: getRuntimeLlmSettings }
+        : undefined;
+
     adviceProvider =
-      overrides?.adviceProvider ?? createAdviceProvider(config.adviceMode, logger);
+      overrides?.adviceProvider ??
+      createAdviceProvider(config.adviceMode, logger, llmRuntimeConfig, llmProviderOptions);
 
     dailySummaryReviewProvider =
       overrides?.dailySummaryReviewProvider ??
-      createDailySummaryReviewProvider(config.adviceMode, logger);
+      createDailySummaryReviewProvider(
+        config.adviceMode,
+        logger,
+        llmRuntimeConfig,
+        llmProviderOptions,
+      );
 
     cardRenderer =
       overrides?.cardRenderer ??
@@ -374,6 +437,7 @@ export async function createApp(
       const commandHandler = new KookCommandHandler({
         rosterStore,
         matchStore,
+        llmSettingsStore,
         pubgClient,
         kookClient,
         matchProcessor,
@@ -386,6 +450,15 @@ export async function createApp(
           interactionMode: config.interactionMode,
           adviceMode: config.adviceMode,
           timezone: config.timezone,
+          ...(llmRuntimeConfig
+            ? {
+                llm: {
+                  model: llmRuntimeConfig.model,
+                  scope: llmRuntimeConfig.scope,
+                  style: llmRuntimeConfig.style,
+                },
+              }
+            : {}),
         },
         logger,
         startedAtMs: () => startedAtMs,
@@ -412,6 +485,9 @@ export async function createApp(
         : new KookWsClient(wsOptions);
     }
   } catch (err) {
+    if (llmClient !== null && typeof llmClient.close === 'function') {
+      await llmClient.close().catch(() => undefined);
+    }
     if (ownsDb) {
       try {
         db.close();
@@ -643,12 +719,37 @@ export async function createApp(
         startedAtMs = nowMs();
         const activePlayers = rosterStore.listActive().length;
         const scheduleStatus = poller.getScheduleStatus();
+        const llmEnabled = Boolean(config.adviceMode === 'llm' && config.llm);
+        const effectiveLlm =
+          llmEnabled && config.llm
+            ? llmSettingsStore.getEffectiveSettings({
+                scope: config.llm.scope,
+                style: config.llm.style,
+              })
+            : null;
+        let llmBaseHost: string | undefined;
+        if (llmEnabled && config.llm) {
+          try {
+            llmBaseHost = new URL(config.llm.baseUrl).host;
+          } catch {
+            llmBaseHost = undefined;
+          }
+        }
         logger.info(
           {
             version: currentVersion,
             interactionMode: config.interactionMode,
             pubgPlatform: config.pubgPlatform,
             adviceMode: config.adviceMode,
+            llmEnabled,
+            ...(llmEnabled && config.llm && effectiveLlm
+              ? {
+                  llmModel: config.llm.model,
+                  llmScope: effectiveLlm.scope,
+                  llmStyle: effectiveLlm.style,
+                  ...(llmBaseHost ? { llmBaseHost } : {}),
+                }
+              : {}),
             pollIntervalSec: config.pollIntervalSec,
             pollScheduleRules: config.pollSchedule.length,
             activePlayers,
@@ -670,6 +771,16 @@ export async function createApp(
             scheduleStatus,
             startedAtIso: new Date(startedAtMs).toISOString(),
             timezone: config.timezone,
+            adviceMode: config.adviceMode,
+            ...(llmEnabled && config.llm && effectiveLlm
+              ? {
+                  llm: {
+                    model: config.llm.model,
+                    scope: effectiveLlm.scope,
+                    style: effectiveLlm.style,
+                  },
+                }
+              : {}),
           });
           try {
             await kookClient.sendChannelMessage(config.kookChannelId, onlineMessage);
@@ -751,6 +862,14 @@ export async function createApp(
           await pubgClient.close();
         } catch (err) {
           logger.warn({ err: formatError(err) }, 'Error while closing PubgClient');
+        }
+      }
+
+      if (llmClient !== null && typeof llmClient.close === 'function') {
+        try {
+          await llmClient.close();
+        } catch (err) {
+          logger.warn({ err: formatError(err) }, 'Error while closing OpenAiCompatLlmClient');
         }
       }
 

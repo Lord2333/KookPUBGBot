@@ -1416,5 +1416,356 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       activeApps.pop();
       expect(vi.getTimerCount()).toBe(0);
     });
+
+    it('wires ADVICE_MODE=llm shared llmClient, logs only non-sensitive metadata, hot-switches scope/style immediately via !pubg ai, persists across restart, and closes llmClient on stop()', async () => {
+      vi.useFakeTimers();
+      const startMs = Date.parse('2026-12-16T20:00:00+08:00');
+      vi.setSystemTime(startMs);
+
+      const dbPath = createTempDbPath();
+      const secretKey = 'sk-super-secret-relay-key-never-log';
+      const extraPromptSentinel = 'PRIVATE_EXTRA_PROMPT_SENTINEL_XYZ';
+
+      const llmConfig = {
+        baseUrl: 'https://relay.example.com/v1',
+        apiKey: secretKey,
+        model: 'gpt-4o-mini',
+        scope: 'both' as const,
+        style: 'balanced' as const,
+        extraPrompt: extraPromptSentinel,
+        timeoutMs: 15_000,
+        maxRetries: 1,
+      };
+
+      const sampleMatch: PubgMatchDetail = {
+        matchId: 'match-llm-1',
+        platform: 'steam',
+        createdAt: new Date(startMs - 20 * 60_000).toISOString(),
+        durationSec: 1140,
+        mapName: 'Baltic_Main',
+        gameMode: 'squad',
+        matchType: 'official',
+        isCustomMatch: false,
+        telemetryUrl: null,
+        rosters: [
+          {
+            rosterId: 'roster-llm-1',
+            teamId: 1,
+            rank: 1,
+            won: true,
+            participants: [
+              {
+                accountId: 'acc-alice',
+                name: 'Alice',
+                kills: 6,
+                assists: 2,
+                dbnos: 5,
+                damageDealt: 780,
+                revives: 1,
+                survivalTimeSec: 1140,
+                headshotKills: 2,
+                longestKill: 210,
+                winPlace: 1,
+                heals: 4,
+                boosts: 5,
+                deathType: 'alive',
+              },
+            ],
+          },
+        ],
+      };
+
+      // First boot (ADVICE_MODE=llm, default scope=both, style=balanced)
+      const boot1 = makeMockClients();
+      boot1.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
+        { accountId: 'acc-alice', name: 'Alice', platform: 'steam', matchIds: [] },
+      ]);
+      boot1.pubgClient.fetchPlayersByIds.mockResolvedValue([
+        { accountId: 'acc-alice', name: 'Alice', platform: 'steam', matchIds: ['match-llm-1'] },
+      ]);
+      boot1.pubgClient.fetchMatch.mockResolvedValue(sampleMatch);
+
+      const llmClient1 = {
+        completeJson: vi.fn(async (req: { messages: Array<{ role: string; content: string }> }) => {
+          const isDaily = req.messages.some((m) => m.content.includes('今日战况'));
+          if (isDaily) {
+            return {
+              data: {
+                overallHeadline: 'AI 今日吃鸡 1 局状态火热',
+                playerReviews: [
+                  {
+                    accountId: 'acc-alice',
+                    tags: ['火力核心'],
+                    comment: 'AI 日评：全场 780 伤害稳定输出。',
+                  },
+                ],
+              },
+              model: 'gpt-4o-mini',
+              elapsedMs: 120,
+              usedJsonMode: true,
+            };
+          }
+          return {
+            data: {
+              advices: [
+                {
+                  accountId: 'acc-alice',
+                  tags: ['输出核心'],
+                  summary: 'AI 单局评：6 杀 780 伤害成功吃鸡。',
+                },
+              ],
+            },
+            model: 'gpt-4o-mini',
+            elapsedMs: 110,
+            usedJsonMode: true,
+          };
+        }),
+        close: vi.fn(async () => {}),
+      };
+
+      const logger1 = createSilentLogger();
+      let capturedOnEvent1: KookWsClientOptions['onEvent'] | null = null;
+
+      const app1 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'interactive',
+          adviceMode: 'llm',
+          llm: llmConfig,
+          startupNotifyEnabled: true,
+          dailySummaryEnabled: true,
+          seedPlayers: [{ pubgName: 'Alice', displayName: '阿丽' }],
+        }),
+        {
+          logger: logger1,
+          pubgClient: boot1.pubgClient,
+          llmClient: llmClient1,
+          kookClient: boot1.kookClient,
+          cardRenderer: boot1.cardRenderer,
+          createKookWsClient: (wsOpts) => {
+            capturedOnEvent1 = wsOpts.onEvent;
+            return {
+              start: vi.fn(async () => {}),
+              stop: vi.fn(async () => {}),
+            };
+          },
+          runPollerImmediatelyOnStart: true,
+          nowMs: () => Date.now(),
+        },
+      );
+      activeApps.push(app1);
+
+      await app1.start();
+      // 1. Let the immediate startup poll process match-llm-1 -> invokes shared llmClient & persists daily stats
+      await vi.advanceTimersByTimeAsync(0);
+      expect(capturedOnEvent1).not.toBeNull();
+
+      // Verify startup log has non-sensitive LLM metadata and NEVER leaks secrets/extraPrompt
+      const startedCall = logger1.info.mock.calls.find(
+        (call) => call[1] === 'KookPUBGBot started',
+      );
+      expect(startedCall?.[0]).toMatchObject({
+        adviceMode: 'llm',
+        llmEnabled: true,
+        llmModel: 'gpt-4o-mini',
+        llmScope: 'both',
+        llmStyle: 'balanced',
+        llmBaseHost: 'relay.example.com',
+      });
+      const allLogsBoot1 = JSON.stringify(logger1.info.mock.calls) + JSON.stringify(logger1.warn.mock.calls);
+      expect(allLogsBoot1).not.toContain(secretKey);
+      expect(allLogsBoot1).not.toContain(extraPromptSentinel);
+
+      // Verify startup online message mentions model/scope/style without secrets
+      const onlineMsg = boot1.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      expect(onlineMsg).toContain('gpt-4o-mini');
+      expect(onlineMsg).toContain('both');
+      expect(onlineMsg).toContain('balanced');
+      expect(onlineMsg).not.toContain(secretKey);
+      expect(onlineMsg).not.toContain(extraPromptSentinel);
+
+      expect(llmClient1.completeJson).toHaveBeenCalledTimes(1);
+      expect(boot1.cardRenderer.render).toHaveBeenCalledTimes(1);
+      expect(boot1.cardRenderer.render.mock.calls[0]?.[0].advices[0]?.summary).toContain(
+        'AI 单局评',
+      );
+
+      // 2. Trigger !pubg today -> invokes shared llmClient for daily summary review (balanced prompt)
+      await capturedOnEvent1!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'chan-pubg-1',
+        author_id: 'user-1',
+        content: '!pubg today',
+        msg_id: 'msg-today-llm-1',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, author: { id: 'user-1', bot: false } },
+      });
+      expect(llmClient1.completeJson).toHaveBeenCalledTimes(2);
+      const initialDailySystemPrompt = llmClient1.completeJson.mock.calls[1]![0].messages.find(
+        (m) => m.role === 'system',
+      )?.content as string;
+      expect(boot1.cardRenderer.renderDailySummary).toHaveBeenCalledTimes(1);
+
+      // 3. Hot-switch scope to daily and style to roast via KOOK commands (NO restart!)
+      await capturedOnEvent1!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'chan-pubg-1',
+        author_id: 'user-1',
+        content: '!pubg ai 每日',
+        msg_id: 'msg-ai-scope-daily',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, author: { id: 'user-1', bot: false } },
+      });
+      await capturedOnEvent1!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'chan-pubg-1',
+        author_id: 'user-1',
+        content: '!pubg ai 互损',
+        msg_id: 'msg-ai-style-roast',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, author: { id: 'user-1', bot: false } },
+      });
+
+      // 4. Subsequent !pubg last Alice must skip LLM (scope=daily) and fall back to rules
+      await capturedOnEvent1!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'chan-pubg-1',
+        author_id: 'user-1',
+        content: '!pubg last Alice',
+        msg_id: 'msg-last-llm-2',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, author: { id: 'user-1', bot: false } },
+      });
+      expect(llmClient1.completeJson).toHaveBeenCalledTimes(2);
+      expect(boot1.cardRenderer.render).toHaveBeenCalledTimes(2);
+      expect(boot1.cardRenderer.render.mock.calls[1]?.[0].advices[0]?.summary).not.toContain(
+        'AI 单局评',
+      );
+
+      // 5. Subsequent !pubg today must call LLM with updated roast system prompt
+      await capturedOnEvent1!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'chan-pubg-1',
+        author_id: 'user-1',
+        content: '!pubg today',
+        msg_id: 'msg-today-llm-2',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, author: { id: 'user-1', bot: false } },
+      });
+      expect(llmClient1.completeJson).toHaveBeenCalledTimes(3);
+      const updatedDailySystemPrompt = llmClient1.completeJson.mock.calls[2]![0].messages.find(
+        (m) => m.role === 'system',
+      )?.content as string;
+      expect(updatedDailySystemPrompt).not.toBe(initialDailySystemPrompt);
+
+      await app1.stop();
+      activeApps.pop();
+      expect(llmClient1.close).toHaveBeenCalledTimes(1);
+
+      // Second boot on same SQLite DB: hot-switched scope=daily & style=roast MUST persist
+      const boot2 = makeMockClients();
+      const llmClient2 = {
+        completeJson: vi.fn(),
+        close: vi.fn(async () => {}),
+      };
+      const logger2 = createSilentLogger();
+      let capturedOnEvent2: KookWsClientOptions['onEvent'] | null = null;
+
+      const app2 = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'interactive',
+          adviceMode: 'llm',
+          llm: llmConfig,
+          startupNotifyEnabled: false,
+          dailySummaryEnabled: true,
+        }),
+        {
+          logger: logger2,
+          pubgClient: boot2.pubgClient,
+          llmClient: llmClient2,
+          kookClient: boot2.kookClient,
+          cardRenderer: boot2.cardRenderer,
+          createKookWsClient: (wsOpts) => {
+            capturedOnEvent2 = wsOpts.onEvent;
+            return {
+              start: vi.fn(async () => {}),
+              stop: vi.fn(async () => {}),
+            };
+          },
+          runPollerImmediatelyOnStart: false,
+          nowMs: () => Date.now(),
+        },
+      );
+      activeApps.push(app2);
+
+      await app2.start();
+      const startedCall2 = logger2.info.mock.calls.find(
+        (call) => call[1] === 'KookPUBGBot started',
+      );
+      expect(startedCall2?.[0]).toMatchObject({
+        adviceMode: 'llm',
+        llmEnabled: true,
+        llmModel: 'gpt-4o-mini',
+        llmScope: 'daily',
+        llmStyle: 'roast',
+        llmBaseHost: 'relay.example.com',
+      });
+
+      await capturedOnEvent2!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'chan-pubg-1',
+        author_id: 'user-1',
+        content: '!pubg ai status',
+        msg_id: 'msg-ai-status-boot2',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, author: { id: 'user-1', bot: false } },
+      });
+      const statusAfterRestart = boot2.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
+      expect(statusAfterRestart).toContain('仅每日点评（`daily` · 热切换）');
+      expect(statusAfterRestart).toContain('开黑互损（`roast` · 热切换）');
+      expect(statusAfterRestart).not.toContain(secretKey);
+      expect(statusAfterRestart).not.toContain(extraPromptSentinel);
+
+      await app2.stop();
+      activeApps.pop();
+      expect(llmClient2.close).toHaveBeenCalledTimes(1);
+
+      // ADVICE_MODE=rules startup log reports llmEnabled=false without llm* metadata
+      const bootRules = makeMockClients();
+      const loggerRules = createSilentLogger();
+      const appRules = await createApp(
+        makeConfig(createTempDbPath(), {
+          interactionMode: 'push_only',
+          adviceMode: 'rules',
+          startupNotifyEnabled: false,
+        }),
+        {
+          logger: loggerRules,
+          pubgClient: bootRules.pubgClient,
+          kookClient: bootRules.kookClient,
+          cardRenderer: bootRules.cardRenderer,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(appRules);
+      await appRules.start();
+      const startedRules = loggerRules.info.mock.calls.find(
+        (call) => call[1] === 'KookPUBGBot started',
+      )?.[0] as Record<string, unknown>;
+      expect(startedRules.llmEnabled).toBe(false);
+      expect(startedRules).not.toHaveProperty('llmModel');
+      expect(startedRules).not.toHaveProperty('llmScope');
+      expect(startedRules).not.toHaveProperty('llmStyle');
+      expect(startedRules).not.toHaveProperty('llmBaseHost');
+
+      await appRules.stop();
+      activeApps.pop();
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });

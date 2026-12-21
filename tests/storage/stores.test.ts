@@ -11,8 +11,9 @@ import {
 } from '../../src/storage/daily-stats-store.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
+import { LlmSettingsStore } from '../../src/storage/llm-settings-store.js';
 
-describe('SQLite database, RosterStore, MatchStore, and DailyStatsStore', () => {
+describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSettingsStore', () => {
   const openDbs: DatabaseSync[] = [];
   const tempDirs: string[] = [];
 
@@ -554,6 +555,150 @@ describe('SQLite database, RosterStore, MatchStore, and DailyStatsStore', () => 
       // Summary sent again with updated full-day watermark
       daily.markDailySummarySent('2026-12-15', eveningEnd);
       expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(false);
+    });
+  });
+
+  describe('LlmSettingsStore', () => {
+    it('returns null overrides and env defaults on a fresh database', () => {
+      const db = createMemoryDb();
+      const settings = new LlmSettingsStore(db);
+
+      expect(settings.getScopeOverride()).toBeNull();
+      expect(settings.getStyleOverride()).toBeNull();
+      expect(settings.getEffectiveSettings({ scope: 'both', style: 'balanced' })).toEqual({
+        scope: 'both',
+        style: 'balanced',
+        scopeSource: 'env',
+        styleSource: 'env',
+      });
+    });
+
+    it('persists hot-switched scope and style overrides in bot_meta across restarts without adding tables', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'kook-pubg-llm-settings-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'bot.sqlite');
+
+      const db1 = openDatabase(dbPath);
+      const tablesBefore = (
+        db1
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+          .all() as Array<{ name: string }>
+      ).map((row) => row.name);
+
+      const settings1 = new LlmSettingsStore(db1);
+      settings1.setScopeOverride('daily');
+      expect(settings1.getEffectiveSettings({ scope: 'both', style: 'balanced' })).toEqual({
+        scope: 'daily',
+        style: 'balanced',
+        scopeSource: 'override',
+        styleSource: 'env',
+      });
+
+      settings1.setStyleOverride('roast');
+      const tablesAfter = (
+        db1
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+          .all() as Array<{ name: string }>
+      ).map((row) => row.name);
+      expect(tablesAfter).toEqual(tablesBefore);
+
+      const scopeRow = db1
+        .prepare("SELECT value FROM bot_meta WHERE key = 'llm_scope_override'")
+        .get() as { value: string } | undefined;
+      const styleRow = db1
+        .prepare("SELECT value FROM bot_meta WHERE key = 'llm_style_override'")
+        .get() as { value: string } | undefined;
+      expect(scopeRow?.value).toBe('daily');
+      expect(styleRow?.value).toBe('roast');
+      db1.close();
+
+      // Reopen DB to verify persistence across restarts
+      const db2 = openDatabase(dbPath);
+      openDbs.push(db2);
+      const settings2 = new LlmSettingsStore(db2);
+      expect(settings2.getScopeOverride()).toBe('daily');
+      expect(settings2.getStyleOverride()).toBe('roast');
+      expect(settings2.getEffectiveSettings({ scope: 'match', style: 'tactical' })).toEqual({
+        scope: 'daily',
+        style: 'roast',
+        scopeSource: 'override',
+        styleSource: 'override',
+      });
+
+      // Overwrite existing overrides
+      settings2.setScopeOverride('match');
+      settings2.setStyleOverride('tactical');
+      expect(settings2.getEffectiveSettings({ scope: 'both', style: 'balanced' })).toEqual({
+        scope: 'match',
+        style: 'tactical',
+        scopeSource: 'override',
+        styleSource: 'override',
+      });
+    });
+
+    it('safely ignores corrupted or unrecognized values stored in bot_meta', () => {
+      const db = createMemoryDb();
+      const settings = new LlmSettingsStore(db);
+
+      db.prepare('INSERT INTO bot_meta (key, value) VALUES (?, ?)').run(
+        'llm_scope_override',
+        'weekly',
+      );
+      db.prepare('INSERT INTO bot_meta (key, value) VALUES (?, ?)').run(
+        'llm_style_override',
+        'corrupted-value',
+      );
+
+      expect(settings.getScopeOverride()).toBeNull();
+      expect(settings.getStyleOverride()).toBeNull();
+      expect(settings.getEffectiveSettings({ scope: 'daily', style: 'tactical' })).toEqual({
+        scope: 'daily',
+        style: 'tactical',
+        scopeSource: 'env',
+        styleSource: 'env',
+      });
+    });
+
+    it('clears only LLM override keys and preserves unrelated bot_meta entries', () => {
+      const db = createMemoryDb();
+      const matches = new MatchStore(db);
+      const settings = new LlmSettingsStore(db);
+
+      matches.setAutoPushPaused(true);
+      db.prepare('INSERT INTO bot_meta (key, value) VALUES (?, ?)').run(
+        'initial_seed_completed',
+        '1',
+      );
+      settings.setScopeOverride('daily');
+      settings.setStyleOverride('roast');
+
+      settings.clearOverrides();
+
+      expect(settings.getScopeOverride()).toBeNull();
+      expect(settings.getStyleOverride()).toBeNull();
+      expect(settings.getEffectiveSettings({ scope: 'both', style: 'balanced' })).toEqual({
+        scope: 'both',
+        style: 'balanced',
+        scopeSource: 'env',
+        styleSource: 'env',
+      });
+      expect(matches.isAutoPushPaused()).toBe(true);
+      const seedMeta = db
+        .prepare("SELECT value FROM bot_meta WHERE key = 'initial_seed_completed'")
+        .get() as { value: string } | undefined;
+      expect(seedMeta?.value).toBe('1');
+    });
+
+    it('rejects invalid runtime values passed to setters without corrupting bot_meta', () => {
+      const db = createMemoryDb();
+      const settings = new LlmSettingsStore(db);
+
+      expect(() => settings.setScopeOverride('invalid' as 'both')).toThrow(/Invalid LLM scope/);
+      expect(() => settings.setStyleOverride('invalid' as 'balanced')).toThrow(
+        /Invalid LLM style/,
+      );
+      expect(settings.getScopeOverride()).toBeNull();
+      expect(settings.getStyleOverride()).toBeNull();
     });
   });
 });

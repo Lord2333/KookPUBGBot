@@ -9,7 +9,7 @@
 - **自动发现与开黑去重**：定时批量查询监控名单（遵守 PUBG `/players` 10 人/批、10 次/分钟限流），SQLite 按 `(match_id, roster_id)` 原子去重，多名好友同局开黑**严格只发一张战绩图**；首次录入自动基线化历史对局，不刷屏。
 - **双模式部署期解耦**：通过 `INTERACTION_MODE` 自由切换纯推送模式（Mode A `push_only`）或 WebSocket 频道指令模式（Mode B `interactive`）。
 - **流式 Telemetry 彩蛋提取**：边解压边解析 gzip 遥测 JSON 数组（80 MB 体积保护），按需展示投掷/爆破物、载具击杀、近战、弩箭、友伤警告、150m+ 超远狙杀及离奇阵亡；遥测缺失或异常时自动降级为仅基础战绩图。
-- **个人复盘建议与「今日战况」停局汇总（预留 LLM 接口）**：默认内置零费用规则引擎（`rules`），支持关闭（`off`）；单局复盘预留 `AdviceProvider` 接口，打完游戏停局（默认连续 26 分钟无新对局）自动统计全天 **KDA、总伤害、总治疗、道具拾取量、道具伤害**并生成「今日战况」汇总长图与个人简评，同时完整预留 `DailySummaryReviewProvider` 接口供未来接入大模型生成详细复盘（v1 不发起任何外部 LLM HTTP 请求）。
+- **个人复盘建议与「今日战况」停局汇总（支持接入大模型中转站）**：默认内置零费用规则引擎（`rules`），支持关闭（`off`）或接入 OpenAI 兼容 V1 中转站（`ADVICE_MODE=llm`，如 OneAPI / New API），自动生成单局与「今日战况」AI 复盘点评，并在超时/限流/异常时平滑回退至内置规则引擎；Mode B 频道内支持通过 `!pubg ai` **免重启热切换**点评范围与文案风格并持久化至 SQLite。打完游戏停局（默认连续 26 分钟无新对局）自动统计全天 **KDA、总伤害、总治疗、道具拾取量、道具伤害**并生成「今日战况」汇总长图与个人简评。
 - **低资源单容器自托管**：Node.js 22 内置 `node:sqlite` + 串行 Playwright Chromium（并发度 1 + 空闲自动关闭）+ 容器内置 `Noto Sans CJK` 离线中文字体，适合 1–2 GB 内存 Linux VPS 或家庭 NAS 长期运行。
 
 ---
@@ -22,7 +22,7 @@
 |---|---|---|
 | 定时轮询 + 自动发图 | 开启 | 开启 |
 | KOOK WebSocket 长连接 | **不建立**（零网关请求） | 开启（含心跳、断线重连、`sn` 顺序去重） |
-| 频道 `!pubg` 指令交互 | 不支持 | 支持全部 12 条 `!pubg` 指令 |
+| 频道 `!pubg` 指令交互 | 不支持 | 支持全部 13 条 `!pubg` 指令 |
 | 玩家名单真源 | **声明式配置**（`data/players.json` 或 `SEED_PLAYERS`） | **SQLite 运行时真源**（通过频道指令增删改） |
 | 重启时的名单同步行为 | 每次启动按配置文件同步：新增并基线化、移除则停用 | 配置文件**仅首次启动导入一次**（写入 `initial_seed_completed='1'`），后续重启不再覆盖 |
 | KOOK 开发者后台设置 | 仅需 Bot Token 与频道发言/上传权限 | 需在后台将连接模式设为 **WebSocket**，并授予频道消息读取权限 |
@@ -174,7 +174,7 @@ PUBG_HTTP_PROXY=http://host.docker.internal:7890
 
 ---
 
-## Mode B 频道指令清单（全部 12 条）
+## Mode B 频道指令清单（全部 13 条）
 
 仅在 `INTERACTION_MODE=interactive` 时生效，且仅响应 `KOOK_CHANNEL_ID` 频道内普通成员发送的消息（自动忽略其他频道、私信及 Bot 消息）：
 
@@ -190,10 +190,11 @@ PUBG_HTTP_PROXY=http://host.docker.internal:7890
 | `!pubg start` | 开打时手动立即切换至高频检测模式（按 `POLL_INTERVAL_SEC`，默认 2 分钟/次；若连续 `POLL_ACTIVE_IDLE_MINUTES` 分钟无新对局结束自动恢复计划频率） | 全员 |
 | `!pubg pause` | 暂停定时自动推送（持久化到 SQLite，不影响手动 `!pubg last`） | 全员 / 管理员* |
 | `!pubg resume` | 恢复定时自动推送 | 全员 / 管理员* |
-| `!pubg status` | 以 Markdown 富文本查看运行状态（本次运行时长、PUBG API 连通性与延迟、当前检测频率/计划档位、交互模式、自动推送状态、监控人数、已推送场数、建议模式、上次轮询时间） | 全员 |
+| `!pubg status` | 以 Markdown 富文本查看运行状态（本次运行时长、PUBG API 连通性与延迟、当前检测频率/计划档位、交互模式、自动推送状态、监控人数、已推送场数、建议模式及 AI 模型/范围/风格、上次轮询时间） | 全员 |
+| `!pubg ai` | 查看当前 AI 配置，或热切换点评范围与风格并持久化到 SQLite（别名 `!pubg llm`，支持 `scope` / `style` / `reset` 及中英文简写） | 查看全员 / 修改全员或管理员* |
 | `!pubg help` | 显示指令帮助说明 | 全员 |
 
-> `*` 当 `.env` 中 `ADMIN_KOOK_IDS` 留空时，频道内所有成员均可使用全部指令；填写管理员 KOOK ID 后，`remove` / `pause` / `resume` 仅允许管理员执行。
+> `*` 当 `.env` 中 `ADMIN_KOOK_IDS` 留空时，频道内所有成员均可使用全部指令；填写管理员 KOOK ID 后，`remove` / `pause` / `resume` 以及 `!pubg ai` 的修改操作（`scope` / `style` / `reset` / 简写切换）仅允许管理员执行。
 
 ---
 
@@ -233,45 +234,61 @@ PUBG_HTTP_PROXY=http://host.docker.internal:7890
 
 ---
 
-## 复盘建议引擎与未来 LLM 扩展指南
+## 复盘建议引擎与 OpenAI V1 大模型中转站接入
 
-通过 `.env` 的 `ADVICE_MODE` 控制战绩图底部的个人复盘建议板块：
+通过 `.env` 的 `ADVICE_MODE` 控制单局战绩图与「今日战况」长图底部的复盘建议板块：
 
-- `rules`（默认）：内置 `RuleBasedAdviceProvider`，基于客观战斗与生存数据（伤害、淘汰、救援、存活阶段、毒圈/离队信号、决赛圈道具使用等）为每位监控好友生成 1–2 个短标签与简短中文建议，**零外部费用与网络延迟**。
-- `off`：使用 `NoopAdviceProvider`，关闭建议计算并在战绩图中隐藏复盘板块。
-- `llm`：**v1 预留占位模式**。v1 **不包含任何外部 LLM HTTP 调用**；若配置为 `llm`，启动时会打印清晰警告并使用 `ReservedLlmAdviceProvider` 安全回退到内置规则引擎，不影响正常播报。
+- `rules`（默认）：内置 `RuleBasedAdviceProvider` / `RuleBasedDailySummaryProvider`，基于客观战斗与生存数据生成短标签与中文建议，**零外部费用与网络延迟**。
+- `off`：使用 Noop Provider，关闭建议计算并隐藏复盘板块。
+- `llm`：接入支持 **OpenAI 兼容 V1 协议（`/v1/chat/completions`）** 的大模型中转站（如 OneAPI / New API / 官方兼容接口）。若中转站超时、限流、返回异常或字段校验失败，单人漏返会由规则引擎局部补齐，整体异常会自动平滑回退至内置规则引擎，**绝不阻塞战报发送**。
 
-### 如何在未来版本接入自定义 LLM `AdviceProvider`
+### 配置示例（OneAPI / New API / OpenAI V1 中转站）
 
-所有核心类型定义在 [`src/advice/types.ts`](src/advice/types.ts)，工厂注册位于 [`src/advice/factory.ts`](src/advice/factory.ts)。无需改动轮询管线或卡片渲染模板，只需两步：
+```env
+ADVICE_MODE=llm
+# 支持填写站点根地址、/v1、/v1/、/openai/v1 或完整 /v1/chat/completions 地址
+LLM_BASE_URL=https://relay.example.com/v1
+LLM_API_KEY=sk-你的中转站密钥
+LLM_MODEL=gpt-4o-mini
 
-1. 新建实现类（如 `src/advice/llm-provider.ts`）实现 `AdviceProvider` 接口：
-
-```ts
-import type { AdviceProvider, MatchAdviceContext, PlayerAdvice } from './types.js';
-
-export class CustomLlmAdviceProvider implements AdviceProvider {
-  readonly name = 'llm';
-
-  async generate(context: MatchAdviceContext): Promise<PlayerAdvice[]> {
-    // context 仅包含脱敏后的客观战绩、趣味彩蛋与规则信号（match / squad / highlights / ruleFindings）
-    // 调用你的大模型 API，并确保超时/失败时回退到 RuleBasedAdviceProvider
-    return [];
-  }
-}
+# 可选默认值（Mode B 启用后支持在 KOOK 频道热切换并持久化至 SQLite）
+LLM_SCOPE=both
+LLM_STYLE=balanced
+# 可选补充风格提示词（最多 300 字符）
+# LLM_EXTRA_PROMPT=语言简练，多肯定配合亮点
+# 可选超时、重试与独立代理（LLM_HTTP_PROXY 不会继承 PUBG_HTTP_PROXY / HTTPS_PROXY）
+LLM_TIMEOUT_MS=15000
+LLM_MAX_RETRIES=1
+# LLM_HTTP_PROXY=http://host.docker.internal:7890
 ```
 
-2. 在 `src/advice/factory.ts` 的 `createAdviceProvider(mode, logger)` 中将 `case 'llm':` 替换为你的实现类即可。
+> **安全说明**：`LLM_API_KEY` 与 `LLM_EXTRA_PROMPT` 严禁出现在日志、报错信息、启动通知及频道指令回复中；`LLM_HTTP_PROXY` 独立于 `PUBG_HTTP_PROXY` / `HTTPS_PROXY`，避免影响直连中转站。若某中转站或模型不支持 `response_format: { type: "json_object" }`（返回 `400`/`422`），客户端会自动去掉该参数重试一次。
 
-### 「今日战况」停局自动汇总与未来大模型接口
+### 频道热切换 AI 范围与风格（`!pubg ai`，别名 `!pubg llm`）
+
+在 Mode B（`INTERACTION_MODE=interactive`）且 `ADVICE_MODE=llm` 时，修改结果会立即生效并持久化至 SQLite 现有 `bot_meta` 表（零表结构变更，重启后继续生效）：
+
+- 查看当前设置与生效来源（`热切换` / `默认配置`）：`!pubg ai` 或 `!pubg ai status`
+- 切换点评范围（支持中英文与简写）：
+  - `!pubg ai scope both`（别名：`all` / `全部` / `全部点评` / `每局+每日` / `双开`，可简写 `!pubg ai 全部`）
+  - `!pubg ai scope match`（别名：`single` / `每局` / `单局` / `每局点评` / `单局点评`，可简写 `!pubg ai 每局`）
+  - `!pubg ai scope daily`（别名：`today` / `每日` / `日汇总` / `今日` / `每日点评` / `今日战况`，可简写 `!pubg ai 每日`）
+- 切换点评风格（支持中英文与简写）：
+  - `!pubg ai style tactical`（别名：`pro` / `专业` / `战术` / `专业战术`，可简写 `!pubg ai 专业战术`）
+  - `!pubg ai style balanced`（别名：`normal` / `default` / `平衡` / `平衡风格` / `均衡`，可简写 `!pubg ai 平衡`）
+  - `!pubg ai style roast`（别名：`fun` / `banter` / `互损` / `开黑互损` / `锐评` / `吐槽`，可简写 `!pubg ai 互损`）
+- 清除覆盖恢复 `.env` 默认值：`!pubg ai reset`
+
+> 若 `ADVICE_MODE` 未设为 `llm`，`!pubg ai` 会明确提示当前未启用 AI 模式及启用方式，不会静默伪造生效状态。
+
+### 「今日战况」停局自动汇总
 
 当开启 `DAILY_SUMMARY_ENABLED=true`（默认开启）时，机器人会在每局战报成功推送后自动把每位监控好友的当日数据写入 SQLite `daily_match_stats` 表（以本地时区凌晨 `06:00` 为游戏日分界，跨零点夜场自动归属同一天）：
 
 - **自动触发时机**：在完成至少一局对局后，若连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 `26` 分钟）未检测到新对局完成，判定今日开黑结束，自动汇总当日从首局到末局的全员数据（**KDA、总伤害、总治疗 HP / 药能与救援、道具拾取与使用量、道具伤害与淘汰**等）及战局轨迹，离线渲染 `960px @ 2x DPR` **「今日战况」**长图并推送到频道（含幂等水位线防重复发送；若当晚再次开黑结束后会自动更新发送全天汇总）。
 - **手动查询**：在 Mode B 频道中随时可发送 `!pubg today` 立即生成并推送当日「今日战况」。
-- **预留大模型详细复盘接口**：当日简评默认由离线规则引擎 `RuleBasedDailySummaryProvider` 生成；所有脱敏后的全天上下文类型与标准接口定义在 [`src/advice/daily-summary-types.ts`](src/advice/daily-summary-types.ts)（`DailySummaryReviewContext` / `DailySummaryReviewProvider`），工厂与占位实现位于 [`src/advice/daily-summary-provider.ts`](src/advice/daily-summary-provider.ts)（`ReservedLlmDailySummaryProvider`），未来只需实现 `DailySummaryReviewProvider` 即可无缝接入大模型深度复盘。
 
-> **重要内容边界约束**：无论规则引擎还是未来接入的 LLM Provider，**严禁**在提示词、规则文案或输出建议中提及、推断或暗示任何外挂、作弊、封禁相关内容，复盘建议必须严格聚焦于团队配合、交战节奏、走位转移与道具使用等客观技战术维度。
+> **重要内容边界约束**：无论规则引擎还是 LLM Provider，**严禁**在提示词、规则文案或输出建议中提及、推断或暗示任何外挂、作弊、封禁相关内容，复盘建议必须严格聚焦于团队配合、交战节奏、走位转移与道具使用等客观技战术维度。
 
 ---
 
@@ -284,7 +301,16 @@ export class CustomLlmAdviceProvider implements AdviceProvider {
 | `PUBG_API_KEY` | 是 | — | PUBG Developer API Key |
 | `PUBG_PLATFORM` | 否 | `steam` | 默认平台：`steam` / `kakao` / `xbox` / `psn` |
 | `INTERACTION_MODE` | 否 | `push_only` | `push_only`（Mode A）或 `interactive`（Mode B） |
-| `ADVICE_MODE` | 否 | `rules` | `rules` / `off` / `llm`（v1 回退至 `rules`） |
+| `ADVICE_MODE` | 否 | `rules` | `rules`（默认规则）/ `off`（关闭）/ `llm`（OpenAI V1 中转站 + 自动回退规则） |
+| `LLM_BASE_URL` | `llm` 时必填 | — | OpenAI 兼容 V1 中转站地址（`http://` 或 `https://`，自动规范化 `/v1/chat/completions`） |
+| `LLM_API_KEY` | `llm` 时必填 | — | 中转站 Bearer API Key（严禁出现在日志/报错/频道回复） |
+| `LLM_MODEL` | `llm` 时必填 | — | 目标模型名（如 `gpt-4o-mini`、`deepseek-chat`） |
+| `LLM_SCOPE` | 否 | `both` | 默认 AI 点评范围：`both` / `match` / `daily`（可通过 `!pubg ai scope` 热切换） |
+| `LLM_STYLE` | 否 | `balanced` | 默认 AI 点评风格：`balanced` / `tactical` / `roast`（可通过 `!pubg ai style` 热切换） |
+| `LLM_EXTRA_PROMPT` | 否 | 空 | 追加到 System Prompt 末尾的自定义补充提示词（最多 300 字符） |
+| `LLM_TIMEOUT_MS` | 否 | `15000` | 单次 LLM HTTP 请求超时毫秒数（`3000..60000`） |
+| `LLM_MAX_RETRIES` | 否 | `1` | 网络错误 / 超时 / `429` / `5xx` 退避重试次数（`0..2`） |
+| `LLM_HTTP_PROXY` | 否 | 空 | LLM 专用 HTTP/HTTPS 代理（**不继承** `PUBG_HTTP_PROXY` 或 `HTTPS_PROXY`） |
 | `POLL_INTERVAL_SEC` | 否 | `120` | 基础轮询间隔（秒，正整数）；启用 `POLL_SCHEDULE` 时作为完局或 `!pubg start` 后的高频检测间隔 |
 | `POLL_SCHEDULE` | 否 | 空 | 分时段动态检测计划表 JSON（`{"cron":"分钟"}`），留空则按 `POLL_INTERVAL_SEC` 固定轮询 |
 | `POLL_SCHEDULE_FILE_PATH` | 否 | `./data/poll-schedule.json` | 计划表 JSON 文件路径（存在时优先于 `POLL_SCHEDULE`，示例见 `data/poll-schedule.example.json`） |
@@ -322,14 +348,18 @@ npm install
 # 安装 Playwright Chromium（若本机尚未安装系统 Chromium）
 npx playwright install chromium
 
-# 使用模拟吃鸡对局本地渲染战绩卡片（输出 ./preview-card.png）
+# 使用模拟吃鸡对局本地离线渲染战绩卡片（输出 ./preview-card.png，零网络请求）
 npm run preview:card
 
-# 单独预览「今日战况」汇总长图（输出 ./preview-daily-summary.png）
+# 单独离线预览「今日战况」汇总长图（输出 ./preview-daily-summary.png）
 npm run preview:card -- --daily
 
-# 一次渲染全部卡片预览（吃鸡 / 第 2 名遗憾 / 5 分钟内落地成盒 / 今日战况）
+# 一次离线渲染全部卡片预览（吃鸡 / 第 2 名遗憾 / 5 分钟内落地成盒 / 今日战况）
 npm run preview:card -- --all
+
+# 可选：加载 .env 中的 LLM_* 配置渲染真实 AI 点评预览图（支持与 --daily / --all 组合）
+node --env-file=.env --import tsx scripts/preview-card.ts --llm
+node --env-file=.env --import tsx scripts/preview-card.ts --daily --llm
 
 # 运行 TypeScript 编译与全部测试
 npm run build
@@ -339,7 +369,7 @@ npm test
 npm run dev
 ```
 
-执行 `npm run preview:card` 后会在项目根目录生成 `preview-card.png`（`--daily` 生成 `preview-daily-summary.png`，`--all` 还会生成 `preview-card-runner-up.png` 与 `preview-card-early-death.png`，均已加入 `.gitignore`），可直接打开检查中文字体、三级头鸡顶部特效、数值对齐、高光彩蛋与复盘建议排版效果。
+执行 `npm run preview:card` 后会在项目根目录生成 `preview-card.png`（`--daily` 生成 `preview-daily-summary.png`，`--all` 还会生成 `preview-card-runner-up.png` 与 `preview-card-early-death.png`，均已加入 `.gitignore`），可直接打开检查中文字体、三级头鸡顶部特效、数值对齐、高光彩蛋与复盘建议排版效果。默认不传 `--llm` 时完全离线运行；传入 `--llm` 时读取环境变量中的 `LLM_*`（缺失则直接报错并退出非零）。
 
 ---
 

@@ -1,3 +1,8 @@
+import type { LlmConfig } from '../config/env.js';
+import {
+  LlmAdviceProvider,
+  type LlmProviderRuntimeOptions,
+} from './llm-advice-provider.js';
 import { RuleBasedAdviceProvider } from './rule-provider.js';
 import type {
   AdviceLogger,
@@ -6,6 +11,8 @@ import type {
   MatchAdviceContext,
   PlayerAdvice,
 } from './types.js';
+
+export { LlmAdviceProvider, type LlmProviderRuntimeOptions };
 
 export class NoopAdviceProvider implements AdviceProvider {
   readonly name = 'off';
@@ -18,11 +25,10 @@ export class NoopAdviceProvider implements AdviceProvider {
 /**
  * Placeholder provider reserved for future LLM integration.
  *
- * In v1, this provider intentionally makes zero external network calls and
- * delegates review generation to the built-in RuleBasedAdviceProvider so
- * match reporting continues seamlessly if ADVICE_MODE=llm is configured.
- * Future versions can swap in an LLM implementation adhering to AdviceProvider
- * using the sanitized MatchAdviceContext.
+ * When ADVICE_MODE=llm is configured without LLM connection settings, this
+ * provider intentionally makes zero external network calls and delegates review
+ * generation to the built-in RuleBasedAdviceProvider so match reporting
+ * continues seamlessly.
  */
 export class ReservedLlmAdviceProvider implements AdviceProvider {
   readonly name = 'llm-reserved';
@@ -37,17 +43,33 @@ export class ReservedLlmAdviceProvider implements AdviceProvider {
   }
 }
 
-export function createAdviceProvider(mode: AdviceMode, logger: AdviceLogger): AdviceProvider {
+export function createAdviceProvider(
+  mode: AdviceMode,
+  logger: AdviceLogger,
+  llmConfig?: LlmConfig,
+  options?: LlmProviderRuntimeOptions,
+): AdviceProvider {
   switch (mode) {
     case 'rules':
       return new RuleBasedAdviceProvider();
     case 'off':
       return new NoopAdviceProvider();
     case 'llm':
-      logger.warn(
-        'ADVICE_MODE=llm is reserved for future versions and not enabled in v1; falling back to built-in rule-based advice provider.',
-      );
-      return new ReservedLlmAdviceProvider();
+      if (!llmConfig) {
+        logger.warn(
+          'ADVICE_MODE=llm is configured without LLM settings; falling back to built-in rule-based advice provider.',
+        );
+        return new ReservedLlmAdviceProvider();
+      }
+      if (!options?.getRuntimeSettings && llmConfig.scope === 'daily') {
+        return new RuleBasedAdviceProvider();
+      }
+      return new LlmAdviceProvider({
+        llmConfig,
+        logger,
+        fallback: new RuleBasedAdviceProvider(),
+        ...(options ?? {}),
+      });
     default: {
       const unexpected: never = mode;
       throw new Error(`Unsupported advice mode: ${String(unexpected)}`);

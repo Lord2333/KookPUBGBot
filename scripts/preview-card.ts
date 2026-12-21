@@ -1,5 +1,12 @@
 import { writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { z } from 'zod';
+import { createDailySummaryReviewProvider } from '../src/advice/daily-summary-provider.js';
+import type { DailySummaryReviewContext } from '../src/advice/daily-summary-types.js';
+import { createAdviceProvider } from '../src/advice/factory.js';
+import { OpenAiCompatLlmClient } from '../src/advice/llm-client.js';
+import type { MatchAdviceContext } from '../src/advice/types.js';
+import { LLM_SCOPES, LLM_STYLES, type LlmConfig } from '../src/config/env.js';
 import type { MatchReportViewModel } from '../src/render/card-html.js';
 import type { DailySummaryCardViewModel } from '../src/render/daily-card-html.js';
 import { PlaywrightCardRenderer } from '../src/render/card-renderer.js';
@@ -535,45 +542,287 @@ async function renderDailyVariant(
   );
 }
 
+const previewLogger = {
+  warn: (msg: string): void => {
+    console.warn(`[preview-llm] ${msg}`);
+  },
+};
+
+function trimToUndefined(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.hostname.trim().length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+function redactUrlForError(value: string): string {
+  try {
+    const parsed = new URL(value);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
+function parseIntInRange(
+  name: string,
+  raw: string | undefined,
+  defaultValue: number,
+  min: number,
+  max: number,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const trimmed = trimToUndefined(raw);
+  if (trimmed === undefined) {
+    return { ok: true, value: defaultValue };
+  }
+  if (!/^-?\d+$/.test(trimmed)) {
+    return { ok: false, error: `- ${name}: expected integer in ${min}..${max}` };
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    return { ok: false, error: `- ${name}: must be an integer between ${min} and ${max}` };
+  }
+  return { ok: true, value: parsed };
+}
+
+function loadPreviewLlmConfig(env: NodeJS.ProcessEnv): LlmConfig {
+  const errors: string[] = [];
+  const baseUrl = trimToUndefined(env.LLM_BASE_URL);
+  const apiKey = trimToUndefined(env.LLM_API_KEY);
+  const model = trimToUndefined(env.LLM_MODEL);
+  const extraPrompt = trimToUndefined(env.LLM_EXTRA_PROMPT);
+  const httpProxy = trimToUndefined(env.LLM_HTTP_PROXY);
+
+  if (!baseUrl) {
+    errors.push('- LLM_BASE_URL: is required when --llm is specified');
+  } else if (!isValidHttpUrl(baseUrl)) {
+    errors.push(`- LLM_BASE_URL: invalid URL "${redactUrlForError(baseUrl)}"`);
+  }
+  if (!apiKey) {
+    errors.push('- LLM_API_KEY: is required when --llm is specified');
+  }
+  if (!model) {
+    errors.push('- LLM_MODEL: is required when --llm is specified');
+  }
+  if (extraPrompt !== undefined && extraPrompt.length > 300) {
+    errors.push(`- LLM_EXTRA_PROMPT: must be at most 300 characters (got ${extraPrompt.length})`);
+  }
+  if (httpProxy !== undefined && !isValidHttpUrl(httpProxy)) {
+    errors.push(`- LLM_HTTP_PROXY: invalid proxy URL "${redactUrlForError(httpProxy)}"`);
+  }
+
+  const scopeResult = z
+    .enum(LLM_SCOPES)
+    .default('both')
+    .safeParse(trimToUndefined(env.LLM_SCOPE));
+  if (!scopeResult.success) {
+    errors.push(`- LLM_SCOPE: must be one of ${LLM_SCOPES.join(', ')}`);
+  }
+
+  const styleResult = z
+    .enum(LLM_STYLES)
+    .default('balanced')
+    .safeParse(trimToUndefined(env.LLM_STYLE));
+  if (!styleResult.success) {
+    errors.push(`- LLM_STYLE: must be one of ${LLM_STYLES.join(', ')}`);
+  }
+
+  const timeoutResult = parseIntInRange('LLM_TIMEOUT_MS', env.LLM_TIMEOUT_MS, 15_000, 3_000, 60_000);
+  if (!timeoutResult.ok) {
+    errors.push(timeoutResult.error);
+  }
+
+  const retriesResult = parseIntInRange('LLM_MAX_RETRIES', env.LLM_MAX_RETRIES, 1, 0, 2);
+  if (!retriesResult.ok) {
+    errors.push(retriesResult.error);
+  }
+
+  if (errors.length > 0) {
+    throw new Error(
+      `Missing or invalid LLM environment variables for --llm preview:\n${errors.join('\n')}\nTip: run with \`node --env-file=.env --import tsx scripts/preview-card.ts --llm\` or export LLM_* vars first.`,
+    );
+  }
+
+  return {
+    baseUrl: baseUrl!,
+    apiKey: apiKey!,
+    model: model!,
+    scope: scopeResult.data!,
+    style: styleResult.data!,
+    timeoutMs: timeoutResult.ok ? timeoutResult.value : 15_000,
+    maxRetries: retriesResult.ok ? retriesResult.value : 1,
+    ...(extraPrompt !== undefined ? { extraPrompt } : {}),
+    ...(httpProxy !== undefined ? { httpProxy } : {}),
+  };
+}
+
+function toMatchAdviceContext(vm: MatchReportViewModel): MatchAdviceContext {
+  return {
+    match: {
+      matchId: vm.matchId,
+      mapZh: vm.mapZh,
+      mapEn: vm.mapEn,
+      modeLabel: vm.modeLabel,
+      rank: vm.rank,
+      totalTeams: vm.totalTeams,
+      durationSec: vm.durationSec,
+    },
+    squad: vm.members.map((member) => ({
+      accountId: member.accountId,
+      playerName: member.pubgName,
+      ...(member.displayName !== undefined ? { displayName: member.displayName } : {}),
+      isTracked: member.isTracked,
+      kills: member.kills,
+      assists: member.assists,
+      dbnos: member.dbnos,
+      damageDealt: member.damageDealt,
+      revives: member.revives,
+      survivalTimeSec: member.survivalTimeSec,
+      headshotKills: member.headshotKills,
+      longestKill: member.longestKill,
+    })),
+    highlights: vm.highlights,
+    ruleFindings: [],
+    telemetryDegraded: vm.telemetryDegraded,
+  };
+}
+
+function toDailySummaryReviewContext(vm: DailySummaryCardViewModel): DailySummaryReviewContext {
+  const firstMatch = vm.matches[0];
+  const lastMatch = vm.matches[vm.matches.length - 1];
+  return {
+    gamingDate: vm.gamingDate,
+    timezone: vm.timezone,
+    sessionStartMs: firstMatch?.startedAtMs ?? 0,
+    sessionEndMs: lastMatch?.finishedAtMs ?? 0,
+    totalMatches: vm.totalMatches,
+    totalWins: vm.totalWins,
+    squadTotalKills: vm.squadTotalKills,
+    squadTotalDamage: vm.squadTotalDamage,
+    anyTelemetryDegraded: vm.anyTelemetryDegraded,
+    matches: vm.matches,
+    players: vm.players,
+  };
+}
+
 async function main(): Promise<void> {
-  const arg = process.argv[2];
+  const args = process.argv.slice(2);
+  const useLlm = args.includes('--llm');
+  const isDaily = args.includes('--daily');
+  const isAll = args.includes('--all');
+  const positionalArg = args.find((arg) => arg !== '--llm' && arg !== '--daily' && arg !== '--all');
+
+  let llmClient: OpenAiCompatLlmClient | null = null;
+  let adviceProvider: ReturnType<typeof createAdviceProvider> | null = null;
+  let dailyProvider: ReturnType<typeof createDailySummaryReviewProvider> | null = null;
+
+  if (useLlm) {
+    const llmConfig = loadPreviewLlmConfig(process.env);
+    const previewLlmConfig: LlmConfig = { ...llmConfig, scope: 'both' };
+    llmClient = new OpenAiCompatLlmClient({
+      baseUrl: previewLlmConfig.baseUrl,
+      apiKey: previewLlmConfig.apiKey,
+      model: previewLlmConfig.model,
+      timeoutMs: previewLlmConfig.timeoutMs,
+      maxRetries: previewLlmConfig.maxRetries,
+      ...(previewLlmConfig.httpProxy ? { httpProxy: previewLlmConfig.httpProxy } : {}),
+      logger: previewLogger,
+    });
+    adviceProvider = createAdviceProvider('llm', previewLogger, previewLlmConfig, { llmClient });
+    dailyProvider = createDailySummaryReviewProvider('llm', previewLogger, previewLlmConfig, {
+      llmClient,
+    });
+    console.log(
+      `Generating live LLM preview reviews (model=${previewLlmConfig.model}, style=${previewLlmConfig.style}, endpoint=${llmClient.endpointForLog})...`,
+    );
+  }
+
   const renderer = new PlaywrightCardRenderer({ idleTimeoutMs: 5_000 });
 
+  const resolveMatchVm = async (vm: MatchReportViewModel): Promise<MatchReportViewModel> => {
+    if (!adviceProvider) {
+      return vm;
+    }
+    const advices = await adviceProvider.generate(toMatchAdviceContext(vm));
+    return { ...vm, advices };
+  };
+
+  const resolveDailyVm = async (
+    vm: DailySummaryCardViewModel,
+  ): Promise<DailySummaryCardViewModel> => {
+    if (!dailyProvider) {
+      return vm;
+    }
+    const review = await dailyProvider.generate(toDailySummaryReviewContext(vm));
+    return {
+      ...vm,
+      overallHeadline: review.overallHeadline ?? vm.overallHeadline,
+      reviews: review.playerReviews.map((item) => ({
+        accountId: item.accountId,
+        playerName: item.playerName,
+        tags: item.tags,
+        comment: item.comment,
+      })),
+    };
+  };
+
   try {
-    if (arg === '--daily') {
-      const outputPath = resolve(process.cwd(), process.argv[3] ?? 'preview-daily-summary.png');
-      await renderDailyVariant(renderer, MOCK_DAILY_SUMMARY, outputPath);
+    if (isDaily) {
+      const outputPath = resolve(process.cwd(), positionalArg ?? 'preview-daily-summary.png');
+      const vm = await resolveDailyVm(MOCK_DAILY_SUMMARY);
+      await renderDailyVariant(renderer, vm, outputPath);
       return;
     }
 
-    if (arg === '--all') {
-      await renderVariant(renderer, MOCK_CHICKEN_DINNER_MATCH, resolve(process.cwd(), 'preview-card.png'));
+    if (isAll) {
       await renderVariant(
         renderer,
-        MOCK_RUNNER_UP_MATCH,
+        await resolveMatchVm(MOCK_CHICKEN_DINNER_MATCH),
+        resolve(process.cwd(), 'preview-card.png'),
+      );
+      await renderVariant(
+        renderer,
+        await resolveMatchVm(MOCK_RUNNER_UP_MATCH),
         resolve(process.cwd(), 'preview-card-runner-up.png'),
       );
       await renderVariant(
         renderer,
-        MOCK_EARLY_DEATH_MATCH,
+        await resolveMatchVm(MOCK_EARLY_DEATH_MATCH),
         resolve(process.cwd(), 'preview-card-early-death.png'),
       );
       await renderDailyVariant(
         renderer,
-        MOCK_DAILY_SUMMARY,
+        await resolveDailyVm(MOCK_DAILY_SUMMARY),
         resolve(process.cwd(), 'preview-daily-summary.png'),
       );
       return;
     }
 
-    const outputPath = resolve(process.cwd(), arg ?? 'preview-card.png');
-    await renderVariant(renderer, MOCK_CHICKEN_DINNER_MATCH, outputPath);
+    const outputPath = resolve(process.cwd(), positionalArg ?? 'preview-card.png');
+    const vm = await resolveMatchVm(MOCK_CHICKEN_DINNER_MATCH);
+    await renderVariant(renderer, vm, outputPath);
   } finally {
     await renderer.close();
+    if (llmClient) {
+      await llmClient.close();
+    }
   }
 }
 
 main().catch((err: unknown) => {
-  console.error('Failed to render preview card:', err);
+  console.error('Failed to render preview card:', err instanceof Error ? err.message : err);
   process.exitCode = 1;
 });

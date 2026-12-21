@@ -17,6 +17,24 @@ export type InteractionMode = (typeof INTERACTION_MODES)[number];
 export const ADVICE_MODES = ['rules', 'off', 'llm'] as const;
 export type AdviceMode = (typeof ADVICE_MODES)[number];
 
+export const LLM_SCOPES = ['both', 'daily', 'match'] as const;
+export type LlmScope = (typeof LLM_SCOPES)[number];
+
+export const LLM_STYLES = ['balanced', 'tactical', 'roast'] as const;
+export type LlmStyle = (typeof LLM_STYLES)[number];
+
+export interface LlmConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  scope: LlmScope;
+  style: LlmStyle;
+  extraPrompt?: string;
+  timeoutMs: number;
+  maxRetries: number;
+  httpProxy?: string;
+}
+
 export const LOG_LEVELS = [
   'fatal',
   'error',
@@ -41,6 +59,7 @@ export interface AppConfig {
   pubgPlatform: PubgPlatform;
   interactionMode: InteractionMode;
   adviceMode: AdviceMode;
+  llm?: LlmConfig;
   pollIntervalSec: number;
   pollSchedule: PollScheduleEntry[];
   pollScheduleFilePath: string;
@@ -150,6 +169,34 @@ function positiveIntEnvSchema(envName: string, defaultValue: number) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: `${envName} must be >= 1, got "${raw}"`,
+        });
+        return z.NEVER;
+      }
+      return parsed;
+    });
+}
+
+function intRangeEnvSchema(envName: string, defaultValue: number, min: number, max: number) {
+  return z
+    .string()
+    .optional()
+    .transform((raw, ctx) => {
+      const normalized = trimToUndefined(raw);
+      if (normalized === undefined) {
+        return defaultValue;
+      }
+      if (!/^\d+$/.test(normalized)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${envName} must be an integer between ${min} and ${max}, got "${raw}"`,
+        });
+        return z.NEVER;
+      }
+      const parsed = Number.parseInt(normalized, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${envName} must be an integer between ${min} and ${max}, got "${raw}"`,
         });
         return z.NEVER;
       }
@@ -305,6 +352,15 @@ const rawEnvSchema = z.object({
   PUBG_PLATFORM: optionalEnumEnvSchema(PUBG_PLATFORMS, 'steam'),
   INTERACTION_MODE: optionalEnumEnvSchema(INTERACTION_MODES, 'push_only'),
   ADVICE_MODE: optionalEnumEnvSchema(ADVICE_MODES, 'rules'),
+  LLM_BASE_URL: z.string().optional(),
+  LLM_API_KEY: z.string().optional(),
+  LLM_MODEL: z.string().optional(),
+  LLM_SCOPE: optionalEnumEnvSchema(LLM_SCOPES, 'both'),
+  LLM_STYLE: optionalEnumEnvSchema(LLM_STYLES, 'balanced'),
+  LLM_EXTRA_PROMPT: z.string().optional(),
+  LLM_TIMEOUT_MS: intRangeEnvSchema('LLM_TIMEOUT_MS', 15000, 3000, 60000),
+  LLM_MAX_RETRIES: intRangeEnvSchema('LLM_MAX_RETRIES', 1, 0, 2),
+  LLM_HTTP_PROXY: z.string().optional(),
   POLL_INTERVAL_SEC: positiveIntEnvSchema('POLL_INTERVAL_SEC', 120),
   POLL_SCHEDULE: z.string().optional(),
   POLL_SCHEDULE_FILE_PATH: z.preprocess(
@@ -385,6 +441,59 @@ export function loadConfig(
     );
   }
 
+  const llmBaseUrl = trimToUndefined(data.LLM_BASE_URL);
+  const llmApiKey = trimToUndefined(data.LLM_API_KEY);
+  const llmModel = trimToUndefined(data.LLM_MODEL);
+  const llmExtraPrompt = trimToUndefined(data.LLM_EXTRA_PROMPT);
+  const llmHttpProxy = trimToUndefined(data.LLM_HTTP_PROXY);
+
+  const llmErrors: string[] = [];
+  if (data.ADVICE_MODE === 'llm') {
+    if (!llmBaseUrl) {
+      llmErrors.push('- LLM_BASE_URL: is required when ADVICE_MODE=llm');
+    }
+    if (!llmApiKey) {
+      llmErrors.push('- LLM_API_KEY: is required when ADVICE_MODE=llm');
+    }
+    if (!llmModel) {
+      llmErrors.push('- LLM_MODEL: is required when ADVICE_MODE=llm');
+    }
+  }
+  if (llmBaseUrl !== undefined && !validateProxyUrl(llmBaseUrl)) {
+    const safeUrl = redactProxyUrl(llmBaseUrl).split(/[?#]/)[0] ?? '';
+    llmErrors.push(
+      `- LLM_BASE_URL: invalid URL "${safeUrl}" (must be http:// or https:// with a non-empty hostname)`,
+    );
+  }
+  if (llmExtraPrompt !== undefined && llmExtraPrompt.length > 300) {
+    llmErrors.push(
+      `- LLM_EXTRA_PROMPT: must be at most 300 characters (got ${llmExtraPrompt.length})`,
+    );
+  }
+  if (llmHttpProxy !== undefined && !validateProxyUrl(llmHttpProxy)) {
+    llmErrors.push(
+      `- LLM_HTTP_PROXY: invalid proxy URL "${redactProxyUrl(llmHttpProxy)}"`,
+    );
+  }
+  if (llmErrors.length > 0) {
+    throw new Error(`Invalid configuration:\n${llmErrors.join('\n')}`);
+  }
+
+  let llm: LlmConfig | undefined;
+  if (data.ADVICE_MODE === 'llm') {
+    llm = {
+      baseUrl: llmBaseUrl!,
+      apiKey: llmApiKey!,
+      model: llmModel!,
+      scope: data.LLM_SCOPE,
+      style: data.LLM_STYLE,
+      timeoutMs: data.LLM_TIMEOUT_MS,
+      maxRetries: data.LLM_MAX_RETRIES,
+      ...(llmExtraPrompt !== undefined ? { extraPrompt: llmExtraPrompt } : {}),
+      ...(llmHttpProxy !== undefined ? { httpProxy: llmHttpProxy } : {}),
+    };
+  }
+
   const seedPlayers = loadSeedPlayers(data.PLAYERS_FILE_PATH, data.SEED_PLAYERS, cwd);
   const pollSchedule = loadPollSchedule(data.POLL_SCHEDULE_FILE_PATH, data.POLL_SCHEDULE, cwd);
 
@@ -395,6 +504,7 @@ export function loadConfig(
     pubgPlatform: data.PUBG_PLATFORM,
     interactionMode: data.INTERACTION_MODE,
     adviceMode: data.ADVICE_MODE,
+    ...(llm !== undefined ? { llm } : {}),
     pollIntervalSec: data.POLL_INTERVAL_SEC,
     pollSchedule,
     pollScheduleFilePath: data.POLL_SCHEDULE_FILE_PATH,

@@ -1,3 +1,6 @@
+import type { LlmConfig } from '../config/env.js';
+import type { LlmProviderRuntimeOptions } from './llm-advice-provider.js';
+import { LlmDailySummaryReviewProvider } from './llm-daily-summary-provider.js';
 import type {
   AdviceLogger,
   AdviceMode,
@@ -7,6 +10,8 @@ import type {
   DailySummaryReviewProvider,
   DailySummaryReviewResult,
 } from './daily-summary-types.js';
+
+export { LlmDailySummaryReviewProvider, type LlmProviderRuntimeOptions };
 
 export const DAILY_REVIEW_THRESHOLDS = {
   FIREPOWER_MIN_TOTAL_DAMAGE: 400,
@@ -272,11 +277,10 @@ export class NoopDailySummaryProvider implements DailySummaryReviewProvider {
 /**
  * Placeholder daily-summary review provider reserved for future LLM integration.
  *
- * Intentionally makes zero external network calls in this release and delegates
- * review generation to `RuleBasedDailySummaryProvider` so daily battle summaries
- * keep working seamlessly when `ADVICE_MODE=llm` is configured.
- * Future versions can replace this body with an LLM prompt call consuming the
- * sanitized `DailySummaryReviewContext`.
+ * When ADVICE_MODE=llm is configured without LLM connection settings, this
+ * provider intentionally makes zero external network calls and delegates review
+ * generation to `RuleBasedDailySummaryProvider` so daily battle summaries keep
+ * working seamlessly.
  */
 export class ReservedLlmDailySummaryProvider implements DailySummaryReviewProvider {
   readonly name = 'llm-reserved';
@@ -298,6 +302,8 @@ export class ReservedLlmDailySummaryProvider implements DailySummaryReviewProvid
 export function createDailySummaryReviewProvider(
   mode: AdviceMode,
   logger: AdviceLogger,
+  llmConfig?: LlmConfig,
+  options?: LlmProviderRuntimeOptions,
 ): DailySummaryReviewProvider {
   switch (mode) {
     case 'rules':
@@ -305,10 +311,21 @@ export function createDailySummaryReviewProvider(
     case 'off':
       return new NoopDailySummaryProvider();
     case 'llm':
-      logger.warn(
-        'ADVICE_MODE=llm is reserved for future LLM daily summary reviews; falling back to built-in rule-based daily summary reviewer.',
-      );
-      return new ReservedLlmDailySummaryProvider();
+      if (!llmConfig) {
+        logger.warn(
+          'ADVICE_MODE=llm is configured without LLM settings for daily summary reviews; falling back to built-in rule-based daily summary reviewer.',
+        );
+        return new ReservedLlmDailySummaryProvider();
+      }
+      if (!options?.getRuntimeSettings && llmConfig.scope === 'match') {
+        return new RuleBasedDailySummaryProvider();
+      }
+      return new LlmDailySummaryReviewProvider({
+        llmConfig,
+        logger,
+        fallback: new RuleBasedDailySummaryProvider(),
+        ...(options ?? {}),
+      });
     default: {
       const unexpected: never = mode;
       throw new Error(`Unsupported advice mode: ${String(unexpected)}`);

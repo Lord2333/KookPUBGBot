@@ -2,9 +2,12 @@ import pino from 'pino';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createAdviceProvider,
+  LlmAdviceProvider,
   NoopAdviceProvider,
   ReservedLlmAdviceProvider,
 } from '../../src/advice/factory.js';
+import { OpenAiCompatLlmClient } from '../../src/advice/llm-client.js';
+import type { LlmConfig, LlmScope, LlmStyle } from '../../src/config/env.js';
 import {
   ADVICE_TAGS,
   RULE_THRESHOLDS,
@@ -793,5 +796,372 @@ describe('createAdviceProvider factory and reserved LLM fallback', () => {
     const advices = await provider.generate(makeContext());
     expect(advices).toHaveLength(1);
     assertNoBannedWords(advices);
+  });
+});
+
+function makeLlmConfig(overrides: Partial<LlmConfig> = {}): LlmConfig {
+  return {
+    baseUrl: 'https://relay.example.com/v1',
+    apiKey: 'sk-match-secret-key-xyz',
+    model: 'gpt-4o-mini',
+    scope: 'both',
+    style: 'balanced',
+    timeoutMs: 15_000,
+    maxRetries: 1,
+    ...overrides,
+  };
+}
+
+describe('LlmAdviceProvider and scope routing', () => {
+  it('maps displayName || playerName, normalizes tags/length, and strips telemetry signals when degraded', async () => {
+    const completeJson = vi.fn().mockResolvedValueOnce({
+      data: {
+        advices: [
+          {
+            accountId: 'account.alice',
+            tags: ['  输出核心 ', '输出核心', '超级长到需要截断的标签文字', '救人先锋', '多余标签'],
+            summary: `火力全开\n打出 520 伤害并拿下 4 淘汰，${'继续稳住推进节奏与掩体配合'.repeat(4)}`,
+          },
+        ],
+      },
+      model: 'gpt-4o-mini',
+      elapsedMs: 120,
+      usedJsonMode: true,
+    });
+    const logger = { warn: vi.fn() };
+    const provider = new LlmAdviceProvider({
+      llmConfig: makeLlmConfig({ extraPrompt: '语气更简洁一些' }),
+      logger,
+      llmClient: { completeJson },
+    });
+
+    const advices = await provider.generate(
+      makeContext({
+        telemetryDegraded: true,
+        squad: [
+          makeMember({
+            accountId: 'account.alice',
+            playerName: 'AliceRaw',
+            displayName: '阿狸',
+            damageDealt: 520,
+            kills: 4,
+            isTracked: true,
+          }),
+          makeMember({
+            accountId: 'account.random',
+            playerName: 'RandomGuy',
+            isTracked: false,
+          }),
+        ],
+        highlights: [
+          {
+            category: 'throwable',
+            title: '雷神降世',
+            description: '一颗手雷淘汰 2 人',
+            playerName: '阿狸',
+            accountId: 'account.alice',
+          },
+        ],
+        ruleFindings: [
+          {
+            accountId: 'account.alice',
+            signals: makeSignals('account.alice', { diedOutsideSafeZone: true }),
+          },
+        ],
+      }),
+    );
+
+    expect(provider.name).toBe('llm');
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(completeJson).toHaveBeenCalledTimes(1);
+
+    const request = completeJson.mock.calls[0]?.[0];
+    expect(request.messages[0].content).toContain('语气更简洁一些');
+    const userPayload = JSON.parse(request.messages[1].content);
+    expect(userPayload.telemetryDegraded).toBe(true);
+    expect(userPayload.trackedAccountIds).toEqual(['account.alice']);
+    expect(userPayload.squad[0]).not.toHaveProperty('signals');
+    expect(userPayload.highlights[0].description).toBe('一颗手雷淘汰 2 人');
+
+    expect(advices).toHaveLength(1);
+    expect(advices[0].accountId).toBe('account.alice');
+    expect(advices[0].playerName).toBe('阿狸');
+    expect(advices[0].tags).toHaveLength(3);
+    expect(advices[0].tags[0]).toBe('输出核心');
+    expect(Array.from(advices[0].tags[1]).length).toBeLessThanOrEqual(8);
+    expect(advices[0].summary).not.toContain('\n');
+    expect(Array.from(advices[0].summary).length).toBeLessThanOrEqual(70);
+    expect(advices[0].summary.endsWith('…')).toBe(true);
+    assertNoBannedWords(advices);
+  });
+
+  it('returns [] immediately with zero LLM calls when no tracked players exist', async () => {
+    const completeJson = vi.fn();
+    const provider = new LlmAdviceProvider({
+      llmConfig: makeLlmConfig(),
+      logger: { warn: vi.fn() },
+      llmClient: { completeJson },
+    });
+
+    const advices = await provider.generate(
+      makeContext({
+        squad: [makeMember({ accountId: 'acc.untracked', isTracked: false })],
+      }),
+    );
+
+    expect(advices).toEqual([]);
+    expect(completeJson).not.toHaveBeenCalled();
+  });
+
+  it('fills missing or disallowed-wording players from RuleBasedAdviceProvider while keeping valid LLM entries', async () => {
+    const completeJson = vi.fn().mockResolvedValueOnce({
+      data: {
+        advices: [
+          {
+            accountId: 'account.alice',
+            tags: ['输出核心'],
+            summary: '本局打出 520 伤害，枪线稳健压制对手。',
+          },
+          {
+            accountId: 'account.bob',
+            tags: ['发挥稳定'],
+            summary: '对手像开挂一样离谱，疑似外挂。',
+          },
+          // account.charlie intentionally omitted
+        ],
+      },
+      model: 'gpt-4o-mini',
+      elapsedMs: 90,
+      usedJsonMode: true,
+    });
+    const ctx = makeContext({
+      squad: [
+        makeMember({ accountId: 'account.alice', playerName: 'Alice', displayName: '爱丽丝', damageDealt: 520, kills: 4 }),
+        makeMember({ accountId: 'account.bob', playerName: 'Bob', damageDealt: 200, kills: 1 }),
+        makeMember({ accountId: 'account.charlie', playerName: 'Charlie', damageDealt: 50, kills: 0, survivalTimeSec: 120 }),
+      ],
+      ruleFindings: [],
+    });
+    const expectedRules = await new RuleBasedAdviceProvider().generate(ctx);
+    const provider = new LlmAdviceProvider({
+      llmConfig: makeLlmConfig(),
+      logger: { warn: vi.fn() },
+      llmClient: { completeJson },
+    });
+
+    const advices = await provider.generate(ctx);
+    expect(advices).toHaveLength(3);
+    expect(advices[0]).toEqual({
+      accountId: 'account.alice',
+      playerName: '爱丽丝',
+      tags: ['输出核心'],
+      summary: '本局打出 520 伤害，枪线稳健压制对手。',
+    });
+    expect(advices[1]).toEqual(expectedRules[1]);
+    expect(advices[2]).toEqual(expectedRules[2]);
+    assertNoBannedWords(advices);
+  });
+
+  it('falls back completely to rules without throwing or leaking apiKey on errors, malformed schema, or empty valid set', async () => {
+    const apiKey = 'sk-match-secret-key-xyz';
+    const ctx = makeContext();
+    const expectedRules = await new RuleBasedAdviceProvider().generate(ctx);
+
+    const scenarios = [
+      vi.fn().mockRejectedValueOnce(new Error(`boom ${apiKey}`)),
+      vi.fn().mockResolvedValueOnce({ data: { wrong: true }, model: 'm', elapsedMs: 1, usedJsonMode: true }),
+      vi.fn().mockResolvedValueOnce({
+        data: { advices: [{ accountId: 'unknown', tags: ['稳'], summary: '无关玩家' }] },
+        model: 'm',
+        elapsedMs: 1,
+        usedJsonMode: true,
+      }),
+    ];
+
+    for (const completeJson of scenarios) {
+      const warn = vi.fn();
+      const provider = new LlmAdviceProvider({
+        llmConfig: makeLlmConfig({ apiKey }),
+        logger: { warn },
+        llmClient: { completeJson },
+      });
+
+      const advices = await provider.generate(ctx);
+      expect(advices).toEqual(expectedRules);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain(apiKey);
+    }
+  });
+
+  it('honors hot-switched scope and style from getRuntimeSettings immediately without warnings', async () => {
+    let runtime: { scope: LlmScope; style: LlmStyle } = { scope: 'daily', style: 'balanced' };
+    const completeJson = vi.fn().mockResolvedValue({
+      data: {
+        advices: [
+          {
+            accountId: 'account.alice',
+            tags: ['发挥稳定'],
+            summary: '站位合理，发挥稳定。',
+          },
+        ],
+      },
+      model: 'gpt-4o-mini',
+      elapsedMs: 50,
+      usedJsonMode: true,
+    });
+    const warn = vi.fn();
+    const provider = createAdviceProvider('llm', { warn }, makeLlmConfig(), {
+      getRuntimeSettings: () => runtime,
+      llmClient: { completeJson },
+    });
+
+    expect(provider).toBeInstanceOf(LlmAdviceProvider);
+    const ctx = makeContext();
+
+    // scope=daily -> skips LLM cleanly with zero warnings
+    const ruleRes = await provider.generate(ctx);
+    expect(completeJson).toHaveBeenCalledTimes(0);
+    expect(warn).not.toHaveBeenCalled();
+    expect(ruleRes).toEqual(await new RuleBasedAdviceProvider().generate(ctx));
+
+    // Hot-switch to match + tactical
+    runtime = { scope: 'match', style: 'tactical' };
+    await provider.generate(ctx);
+    expect(completeJson).toHaveBeenCalledTimes(1);
+    expect(completeJson.mock.calls[0]?.[0].messages[0].content).toContain('专业战术');
+
+    // Hot-switch to both + roast
+    runtime = { scope: 'both', style: 'roast' };
+    await provider.generate(ctx);
+    expect(completeJson).toHaveBeenCalledTimes(2);
+    expect(completeJson.mock.calls[1]?.[0].messages[0].content).toContain('开黑互损');
+  });
+
+  it('routes static factory scope for daily / match / both when getRuntimeSettings is absent', () => {
+    const logger = { warn: vi.fn() };
+    const dailyOnly = createAdviceProvider('llm', logger, makeLlmConfig({ scope: 'daily' }), {
+      llmClient: { completeJson: vi.fn() },
+    });
+    const matchOnly = createAdviceProvider('llm', logger, makeLlmConfig({ scope: 'match' }), {
+      llmClient: { completeJson: vi.fn() },
+    });
+    const both = createAdviceProvider('llm', logger, makeLlmConfig({ scope: 'both' }), {
+      llmClient: { completeJson: vi.fn() },
+    });
+
+    expect(dailyOnly).toBeInstanceOf(RuleBasedAdviceProvider);
+    expect(matchOnly).toBeInstanceOf(LlmAdviceProvider);
+    expect(both).toBeInstanceOf(LlmAdviceProvider);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('falls back per-player when one item fails field validation while keeping valid entries and filtering non-string tags', async () => {
+    const completeJson = vi.fn().mockResolvedValueOnce({
+      data: {
+        advices: [
+          {
+            accountId: 'account.alice',
+            tags: ['输出核心', 123, null],
+            summary: '打完 bandage 后绕 urban shack 反杀两人。',
+          },
+          {
+            accountId: 'account.bob',
+            tags: null,
+            summary: '', // invalid empty summary -> fallback only for Bob
+          },
+          {
+            accountId: 'account.charlie',
+            tags: ['稳健'],
+            summary: 'he was clearly a cheater and got banned', // English word boundary match -> fallback only for Charlie
+          },
+          null,
+        ],
+      },
+      model: 'gpt-4o-mini',
+      elapsedMs: 60,
+      usedJsonMode: true,
+    });
+    const ctx = makeContext({
+      squad: [
+        makeMember({ accountId: 'account.alice', playerName: 'Alice', damageDealt: 450, kills: 3 }),
+        makeMember({ accountId: 'account.bob', playerName: 'Bob', damageDealt: 180, kills: 1 }),
+        makeMember({ accountId: 'account.charlie', playerName: 'Charlie', damageDealt: 80, kills: 0, survivalTimeSec: 120 }),
+      ],
+      ruleFindings: [],
+    });
+    const expectedRules = await new RuleBasedAdviceProvider().generate(ctx);
+    const provider = new LlmAdviceProvider({
+      llmConfig: makeLlmConfig(),
+      logger: { warn: vi.fn() },
+      llmClient: { completeJson },
+    });
+
+    const advices = await provider.generate(ctx);
+    expect(advices[0]).toEqual({
+      accountId: 'account.alice',
+      playerName: 'Alice',
+      tags: ['输出核心'],
+      summary: '打完 bandage 后绕 urban shack 反杀两人。',
+    });
+    expect(advices[1]).toEqual(expectedRules[1]);
+    expect(advices[2]).toEqual(expectedRules[2]);
+  });
+
+  it('guards throwing getRuntimeSettings and never leaks apiKey or escapes generate()', async () => {
+    const apiKey = 'sk-match-secret-key-xyz';
+    const warn = vi.fn();
+    const completeJson = vi.fn().mockResolvedValueOnce({
+      data: {
+        advices: [{ accountId: 'account.alice', tags: ['发挥稳定'], summary: '正常回退至默认配置。' }],
+      },
+      model: 'gpt-4o-mini',
+      elapsedMs: 40,
+      usedJsonMode: true,
+    });
+    const provider = new LlmAdviceProvider({
+      llmConfig: makeLlmConfig({ apiKey, scope: 'both', style: 'balanced' }),
+      logger: { warn },
+      llmClient: { completeJson },
+      getRuntimeSettings: () => {
+        throw new Error(`sqlite busy ${apiKey}`);
+      },
+    });
+
+    const advices = await provider.generate(makeContext());
+    expect(advices[0].summary).toBe('正常回退至默认配置。');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).not.toContain(apiKey);
+  });
+
+  it('closes only an internally created OpenAiCompatLlmClient and never closes an injected client', async () => {
+    const closeSpy = vi.spyOn(OpenAiCompatLlmClient.prototype, 'close').mockResolvedValue(undefined);
+    try {
+      const ownedProvider = new LlmAdviceProvider({
+        llmConfig: makeLlmConfig(),
+        logger: { warn: vi.fn() },
+      });
+      await ownedProvider.close();
+      await ownedProvider.close();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+
+      const injectedClose = vi.fn().mockResolvedValue(undefined);
+      const sharedClient = Object.assign(
+        new OpenAiCompatLlmClient({
+          baseUrl: 'https://relay.example.com/v1',
+          apiKey: 'sk-match-secret-key-xyz',
+          model: 'gpt-4o-mini',
+        }),
+        { close: injectedClose },
+      );
+      const borrowingProvider = new LlmAdviceProvider({
+        llmConfig: makeLlmConfig(),
+        logger: { warn: vi.fn() },
+        llmClient: sharedClient,
+      });
+      await borrowingProvider.close();
+      expect(injectedClose).not.toHaveBeenCalled();
+    } finally {
+      closeSpy.mockRestore();
+    }
   });
 });

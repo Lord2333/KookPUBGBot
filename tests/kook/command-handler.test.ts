@@ -18,6 +18,7 @@ import type { MatchPoller } from '../../src/pipeline/poller.js';
 import { PubgApiError, PubgNotFoundError, type PubgClient } from '../../src/pubg/client.js';
 import type { PubgPlatform, PubgPlayerSummary } from '../../src/pubg/types.js';
 import { openDatabase } from '../../src/storage/db.js';
+import { LlmSettingsStore } from '../../src/storage/llm-settings-store.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
 
@@ -72,6 +73,7 @@ interface TestHarness {
   db: DatabaseSync;
   rosterStore: RosterStore;
   matchStore: MatchStore;
+  llmSettingsStore: LlmSettingsStore;
   pubgClient: {
     fetchPlayersByNames: ReturnType<typeof vi.fn>;
     fetchPlayersByIds: ReturnType<typeof vi.fn>;
@@ -112,12 +114,14 @@ describe('KookCommandHandler', () => {
       nowMs?: () => number;
       appVersion?: string;
       omitDailySummaryService?: boolean;
+      omitLlmSettingsStore?: boolean;
     } = {},
   ): TestHarness {
     const db = openDatabase(':memory:');
     openDbs.push(db);
     const rosterStore = new RosterStore(db);
     const matchStore = new MatchStore(db);
+    const llmSettingsStore = new LlmSettingsStore(db);
 
     const pubgClient = {
       fetchPlayersByNames: vi.fn(
@@ -205,6 +209,7 @@ describe('KookCommandHandler', () => {
     const handler = new KookCommandHandler({
       rosterStore,
       matchStore,
+      ...(runtimeOverrides.omitLlmSettingsStore ? {} : { llmSettingsStore }),
       pubgClient,
       kookClient,
       matchProcessor,
@@ -221,6 +226,7 @@ describe('KookCommandHandler', () => {
       db,
       rosterStore,
       matchStore,
+      llmSettingsStore,
       pubgClient,
       kookClient,
       matchProcessor,
@@ -1154,7 +1160,7 @@ describe('KookCommandHandler', () => {
       expect(reply2).toContain('!pubg resume');
     });
 
-    it('returns help listing all 12 subcommands including !pubg today', async () => {
+    it('returns help listing all 13 subcommands including !pubg today and !pubg ai', async () => {
       const h = createHarness();
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-h1', content: '!pubg help' }));
 
@@ -1171,10 +1177,12 @@ describe('KookCommandHandler', () => {
         'pause',
         'resume',
         'status',
+        'ai',
         'help',
       ]) {
         expect(helpText).toContain(`!pubg ${cmd}`);
       }
+      expect(helpText).toContain('!pubg llm');
     });
 
     it('handles !pubg today for sent summary, no_matches, and unavailable service', async () => {
@@ -1210,6 +1218,261 @@ describe('KookCommandHandler', () => {
         expect.stringContaining('暂未启用'),
         'msg-t3',
       );
+    });
+  });
+
+  describe('!pubg ai / !pubg llm', () => {
+    it('shows non-sensitive status via !pubg ai, !pubg ai status, and !pubg llm, and enhances !pubg status with effective AI settings', async () => {
+      const h = createHarness({
+        adviceMode: 'llm',
+        llm: {
+          model: 'gpt-4o-mini',
+          scope: 'both',
+          style: 'balanced',
+        },
+      });
+
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-ai-1', content: '!pubg ai' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-ai-2', content: '!pubg ai status' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-ai-3', content: '!pubg llm' }));
+      await h.handler.handleEvent(makeEvent({ msg_id: 'msg-st-ai', content: '!pubg status' }));
+
+      for (let i = 0; i < 3; i += 1) {
+        const reply = h.kookClient.sendChannelMessage.mock.calls[i]?.[1] as string;
+        expect(reply).toContain('**🤖 AI 复盘点评设置**');
+        expect(reply).toContain('`gpt-4o-mini`');
+        expect(reply).toContain('每局 + 每日（`both` · 默认配置）');
+        expect(reply).toContain('平衡风格（`balanced` · 默认配置）');
+        expect(reply).not.toMatch(/sk-|apiKey|Authorization/i);
+      }
+
+      const statusReply = h.kookClient.sendChannelMessage.mock.calls[3]?.[1] as string;
+      expect(statusReply).toContain('**复盘建议模式**：`llm`');
+      expect(statusReply).toContain('`gpt-4o-mini`');
+      expect(statusReply).toContain('每局 + 每日 `both`');
+      expect(statusReply).toContain('平衡风格 `balanced`');
+      expect(statusReply).not.toMatch(/sk-|apiKey|Authorization/i);
+    });
+
+    it('hot-switches scope and style using English, Chinese, case-insensitive aliases, shorthands, and resets back to defaults', async () => {
+      const h = createHarness({
+        adviceMode: 'llm',
+        llm: {
+          model: 'deepseek-chat',
+          scope: 'both',
+          style: 'balanced',
+        },
+      });
+      const defaults = { scope: 'both' as const, style: 'balanced' as const };
+
+      const scopeCases: Array<{ cmd: string; expected: 'both' | 'match' | 'daily'; label: string }> = [
+        { cmd: '!pubg ai scope daily', expected: 'daily', label: '仅每日点评' },
+        { cmd: '!pubg ai scope SINGLE', expected: 'match', label: '仅每局点评' },
+        { cmd: '!pubg ai scope ALL', expected: 'both', label: '每局 + 每日' },
+        { cmd: '!pubg llm scope 每日点评', expected: 'daily', label: '仅每日点评' },
+        { cmd: '!pubg ai scope 每局+每日', expected: 'both', label: '每局 + 每日' },
+        { cmd: '!pubg ai scope 双开', expected: 'both', label: '每局 + 每日' },
+        { cmd: '!pubg ai scope 单局', expected: 'match', label: '仅每局点评' },
+        { cmd: '!pubg ai 每日', expected: 'daily', label: '仅每日点评' },
+        { cmd: '!pubg llm match', expected: 'match', label: '仅每局点评' },
+        { cmd: '!pubg ai 全部点评', expected: 'both', label: '每局 + 每日' },
+        { cmd: '!pubg ai 今日战况', expected: 'daily', label: '仅每日点评' },
+      ];
+
+      for (const testCase of scopeCases) {
+        await h.handler.handleEvent(makeEvent({ content: testCase.cmd }));
+        const reply = h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
+        expect(h.llmSettingsStore.getEffectiveSettings(defaults)).toMatchObject({
+          scope: testCase.expected,
+          scopeSource: 'override',
+        });
+        expect(reply).toContain(testCase.label);
+        expect(reply).toContain(`\`${testCase.expected}\``);
+        expect(reply).toContain('热切换');
+      }
+
+      const styleCases: Array<{
+        cmd: string;
+        expected: 'tactical' | 'balanced' | 'roast';
+        label: string;
+      }> = [
+        { cmd: '!pubg ai style tactical', expected: 'tactical', label: '专业战术' },
+        { cmd: '!pubg ai style NORMAL', expected: 'balanced', label: '平衡风格' },
+        { cmd: '!pubg ai style BANTER', expected: 'roast', label: '开黑互损' },
+        { cmd: '!pubg llm style 专业战术', expected: 'tactical', label: '专业战术' },
+        { cmd: '!pubg ai style 均衡', expected: 'balanced', label: '平衡风格' },
+        { cmd: '!pubg ai style 吐槽', expected: 'roast', label: '开黑互损' },
+        { cmd: '!pubg ai 互损', expected: 'roast', label: '开黑互损' },
+        { cmd: '!pubg llm PRO', expected: 'tactical', label: '专业战术' },
+        { cmd: '!pubg ai 平衡风格', expected: 'balanced', label: '平衡风格' },
+        { cmd: '!pubg ai 锐评', expected: 'roast', label: '开黑互损' },
+      ];
+
+      for (const testCase of styleCases) {
+        await h.handler.handleEvent(makeEvent({ content: testCase.cmd }));
+        const reply = h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
+        expect(h.llmSettingsStore.getEffectiveSettings(defaults)).toMatchObject({
+          style: testCase.expected,
+          styleSource: 'override',
+        });
+        expect(reply).toContain(testCase.label);
+        expect(reply).toContain(`\`${testCase.expected}\``);
+        expect(reply).toContain('热切换');
+      }
+
+      // !pubg status immediately reflects hot-switched values
+      await h.handler.handleEvent(makeEvent({ content: '!pubg status' }));
+      const updatedStatus = h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
+      expect(updatedStatus).toContain('仅每日点评 `daily`');
+      expect(updatedStatus).toContain('开黑互损 `roast`');
+
+      // !pubg ai reset restores .env defaults
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai reset' }));
+      const resetReply = h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
+      expect(h.llmSettingsStore.getEffectiveSettings(defaults)).toEqual({
+        scope: 'both',
+        style: 'balanced',
+        scopeSource: 'env',
+        styleSource: 'env',
+      });
+      expect(resetReply).toContain('默认配置');
+      expect(resetReply).toContain('`both`');
+      expect(resetReply).toContain('`balanced`');
+    });
+
+    it('enforces admin gating on mutations when adminKookIds is set while allowing read-only status', async () => {
+      const h = createHarness({
+        adviceMode: 'llm',
+        adminKookIds: ['admin-1'],
+        llm: {
+          model: 'gpt-4o-mini',
+          scope: 'both',
+          style: 'balanced',
+        },
+      });
+      const defaults = { scope: 'both' as const, style: 'balanced' as const };
+
+      // Non-admin can view status
+      await h.handler.handleEvent(makeEvent({ author_id: 'member-1', content: '!pubg ai' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('`gpt-4o-mini`');
+
+      // Non-admin rejected for scope, style, reset, and shorthand mutations
+      for (const cmd of [
+        '!pubg ai scope daily',
+        '!pubg ai style roast',
+        '!pubg ai reset',
+        '!pubg ai 每日',
+        '!pubg llm 互损',
+      ]) {
+        await h.handler.handleEvent(makeEvent({ author_id: 'member-1', content: cmd }));
+        expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('管理员');
+      }
+      expect(h.llmSettingsStore.getEffectiveSettings(defaults)).toEqual({
+        scope: 'both',
+        style: 'balanced',
+        scopeSource: 'env',
+        styleSource: 'env',
+      });
+
+      // Admin succeeds
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'admin-1', content: '!pubg ai scope daily' }),
+      );
+      await h.handler.handleEvent(makeEvent({ author_id: 'admin-1', content: '!pubg ai 互损' }));
+      expect(h.llmSettingsStore.getEffectiveSettings(defaults)).toEqual({
+        scope: 'daily',
+        style: 'roast',
+        scopeSource: 'override',
+        styleSource: 'override',
+      });
+    });
+
+    it('guards disabled mode and missing store cleanly without pretending hot-switch succeeded', async () => {
+      const disabledRules = createHarness({ adviceMode: 'rules' });
+      await disabledRules.handler.handleEvent(makeEvent({ content: '!pubg ai' }));
+      expect(disabledRules.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain(
+        'ADVICE_MODE=rules',
+      );
+      expect(disabledRules.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain(
+        'ADVICE_MODE=llm',
+      );
+
+      for (const cmd of ['!pubg ai scope daily', '!pubg ai style roast', '!pubg ai reset', '!pubg ai 每日']) {
+        await disabledRules.handler.handleEvent(makeEvent({ content: cmd }));
+        expect(disabledRules.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain(
+          'ADVICE_MODE=llm',
+        );
+      }
+      expect(disabledRules.llmSettingsStore.getScopeOverride()).toBeNull();
+      expect(disabledRules.llmSettingsStore.getStyleOverride()).toBeNull();
+
+      const missingStore = createHarness(
+        {
+          adviceMode: 'llm',
+          llm: { model: 'gpt-4o-mini', scope: 'both', style: 'balanced' },
+        },
+        { omitLlmSettingsStore: true },
+      );
+      await missingStore.handler.handleEvent(makeEvent({ content: '!pubg ai' }));
+      expect(missingStore.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain(
+        '热切换存储未启用',
+      );
+      await missingStore.handler.handleEvent(makeEvent({ content: '!pubg ai scope daily' }));
+      expect(missingStore.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain(
+        '未挂载 AI 热切换存储',
+      );
+    });
+
+    it('replies with usage syntax and escapes KMarkdown on unknown or malformed sub-arguments', async () => {
+      const h = createHarness({
+        adviceMode: 'llm',
+        llm: { model: 'gpt-4o-mini', scope: 'both', style: 'balanced' },
+      });
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai (met)all(met)' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain(
+        '\\(met\\)all\\(met\\)',
+      );
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('!pubg ai scope');
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai scope' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain(
+        '!pubg ai scope <both|match|daily>',
+      );
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai scope bogus' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('未识别的点评范围');
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai style' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain(
+        '!pubg ai style <tactical|balanced|roast>',
+      );
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai style bogus' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('未识别的点评风格');
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai reset extra' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('!pubg ai reset');
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai 每日 extra' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('未识别的 AI 子指令');
+
+      // Prototype property names must be rejected cleanly instead of throwing inside LlmSettingsStore
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai constructor' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('未识别的 AI 子指令');
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai scope __proto__' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('未识别的点评范围');
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai style constructor' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('未识别的点评风格');
+
+      await h.handler.handleEvent(makeEvent({ content: '!pubg ai toString' }));
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('未识别的 AI 子指令');
+
+      expect(h.logger.error).not.toHaveBeenCalled();
+      expect(h.llmSettingsStore.getScopeOverride()).toBeNull();
+      expect(h.llmSettingsStore.getStyleOverride()).toBeNull();
     });
   });
 
