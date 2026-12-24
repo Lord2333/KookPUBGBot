@@ -1,383 +1,306 @@
 # KookPUBGBot
 
-自托管、面向好友开黑频道的 **KOOK PUBG 战绩图片播报机器人**。
+自托管、面向好友开黑频道与社区的 **多频道 KOOK PUBG 战绩图片播报机器人**（当前版本 `v1.0.3`）。
 
-每局 PUBG 对局结束后自动拉取结算数据与 Telemetry 遥测流，离线渲染高清深色战术 HUD 中文战绩长图（`960px @ 2x DPR`），并自动推送至指定 KOOK 文字频道。
+单容器、单 KOOK Bot 实例同时服务多个服务器与文字频道。每局 PUBG 对局结束后自动拉取结算数据与 Telemetry 遥测流，离线渲染高清深色战术 HUD 中文战绩长图（`960px @ 2x DPR`），并自动推送至对应频道。
 
 ## 核心特性
 
-- **自动发现与开黑去重**：定时批量查询监控名单（遵守 PUBG `/players` 10 人/批、10 次/分钟限流），SQLite 按 `(match_id, roster_id)` 原子去重，多名好友同局开黑**严格只发一张战绩图**；首次录入自动基线化历史对局，不刷屏。
-- **双模式部署期解耦**：通过 `INTERACTION_MODE` 自由切换纯推送模式（Mode A `push_only`）或 WebSocket 频道指令模式（Mode B `interactive`）。
-- **流式 Telemetry 彩蛋提取**：边解压边解析 gzip 遥测 JSON 数组（80 MB 体积保护），按需展示投掷/爆破物、载具击杀、近战、弩箭、友伤警告、150m+ 超远狙杀及离奇阵亡；遥测缺失或异常时自动降级为仅基础战绩图。
-- **个人复盘建议与「今日战况」停局汇总（支持接入大模型中转站）**：默认内置零费用规则引擎（`rules`），支持关闭（`off`）或接入 OpenAI 兼容 V1 中转站（`ADVICE_MODE=llm`，如 OneAPI / New API），自动生成单局与「今日战况」AI 复盘点评，并在超时/限流/异常时平滑回退至内置规则引擎；Mode B 频道内支持通过 `!pubg ai` **免重启热切换**点评范围与文案风格并持久化至 SQLite。打完游戏停局（默认连续 26 分钟无新对局）自动统计全天 **KDA、总伤害、总治疗、道具拾取量、道具伤害**并生成「今日战况」汇总长图与个人简评。
-- **低资源单容器自托管**：Node.js 22 内置 `node:sqlite` + 串行 Playwright Chromium（并发度 1 + 空闲自动关闭）+ 容器内置 `Noto Sans CJK` 离线中文字体，适合 1–2 GB 内存 Linux VPS 或家庭 NAS 长期运行。
+- **多频道全链路隔离**：按确定性优先级合并三种配置源——`data/channels.json`（`file`，最高）> 旧 `.env` 单频道兼容层（`legacy_env`）> SQLite 动态频道（`dynamic`）。每个频道独立维护监控玩家名单、KOOK 1:1 绑定、动态轮询计划表、`!pubg start` 活跃加速、对局过滤、「今日战况」日汇总、管理员名单、暂停态及 LLM 中转站/风格。
+- **PUBG Key 分桶限流与跨频道只读复用**：严格按 `sha256(apiKey)` 指纹池化双车道滑动窗口限流器（`interactive` 手动指令优先于 `background` 轮询，杜绝共用 Key 叠加触发 429），共享 `ProxyAgent` 引用计数回收；对 Match 详情（L1 60 局/20m）与精简 Telemetry 提取结果（L2 80 条/15m）做跨频道 LRU + Single-Flight 复用。
+- **纯 KOOK 私信自助开通向导（双入口）+ 可选邀请码**：管理员在目标文字频道发 `!pubg setup`（严格权限位校验防抢注）即可在私信完成 4/5 步向导并自动成为该频道默认管理员；Bot 入服（`self_joined_guild`）自动私信服主欢迎卡辅助选频道；内置 `INVITE_CODE_REQUIRED` 开关（默认关闭）。
+- **零改动兼容升级与 SQLite v1 → v2 无损自动迁移**：旧版单频道 `.env` 可零改动升级（纯 `push_only` 且未设超管/`channels.json` 时保持零 WebSocket 连接）；启动检测到 v1 库时自动 `VACUUM INTO` 生成 `0600` 权限事务一致冷备并单事务迁入 7 张隔离表。
+- **密钥安全与 SSRF 护栏**：动态频道自定义 Key 通过 Node 22 原生 `crypto` **AES-256-GCM**（`CONFIG_MASTER_KEY` + AAD）静态加密落盘；动态 `LLM_BASE_URL` 强制 DNS 连接级 SSRF 拦截并禁重定向（`redirect: 'error'`）；公屏误粘贴 Key 自动拦截撤回并发送仅本人可见的临时警告；`pino` 全量顶层 + 嵌套字段脱敏。
+- **957 MiB 低配 VPS 稳态护栏**：全局 `TELEMETRY_CONCURRENCY=1`、`MAX_ACTIVE_CHANNELS=8`、Playwright 串行队列（高优插队 + 频道 Round-Robin + 队列上限 `50` + `20s` 硬超时强杀 + 每 `50` 次成功渲染自动回收 Chromium），适配 957 MiB RAM / 20 GB 磁盘 VPS 长期运行。
+- **OpenAI V1 LLM 复盘与「今日战况」停局汇总**：默认零费用规则引擎（`rules`），支持关闭（`off`）或接入 OpenAI 兼容 V1 中转站（`llm`），配备每频道熔断器（连续 3 次失败或 401/403 开路 10 分钟并回退规则引擎）、昵称防提示词注入清洗与扩展禁词过滤。
 
 ---
 
-## 运行模式对比：Mode A vs Mode B
+## 三层配置源与合并优先级
 
-通过 `.env` 中的 `INTERACTION_MODE` 控制：
+| 优先级 | 来源 (`source`) | 配置方式 | 适用场景与规则 |
+|---|---|---|---|
+| 1（最高） | `file` | `data/channels.json`（`CHANNELS_FILE_PATH`） | 宿主机运维声明式托管，支持 `defaults` 继承、`env:VAR` 密钥占位、`SIGHUP` / `!pubg admin reload` 原子校验热重载。禁止通过私信向导覆写基础设施凭据。 |
+| 2 | `legacy_env` | `.env` 的 `KOOK_CHANNEL_ID` + `PUBG_API_KEY` | 当 `data/channels.json` 不存在时自动合成单频道，100% 兼容旧版 `.env`（且纯 `push_only` 默认不启动 WebSocket）。文件存在时自动作为 `defaults` 兜底。 |
+| 3 | `dynamic` | SQLite `channels` 表（私信向导创建） | 外部/好友频道通过 `!pubg setup` 或入服欢迎卡自助接入。默认**不继承**宿主机 `PUBG_API_KEY` 与 `LLM_API_KEY`（需显式设 `DYNAMIC_ALLOW_DEFAULT_*=true`），但会自动继承 `PUBG_HTTP_PROXY`（绝不传入 LLM）。 |
 
-| 对比项 | Mode A：`push_only`（默认） | Mode B：`interactive` |
-|---|---|---|
-| 定时轮询 + 自动发图 | 开启 | 开启 |
-| KOOK WebSocket 长连接 | **不建立**（零网关请求） | 开启（含心跳、断线重连、`sn` 顺序去重） |
-| 频道 `!pubg` 指令交互 | 不支持 | 支持全部 13 条 `!pubg` 指令 |
-| 玩家名单真源 | **声明式配置**（`data/players.json` 或 `SEED_PLAYERS`） | **SQLite 运行时真源**（通过频道指令增删改） |
-| 重启时的名单同步行为 | 每次启动按配置文件同步：新增并基线化、移除则停用 | 配置文件**仅首次启动导入一次**（写入 `initial_seed_completed='1'`），后续重启不再覆盖 |
-| KOOK 开发者后台设置 | 仅需 Bot Token 与频道发言/上传权限 | 需在后台将连接模式设为 **WebSocket**，并授予频道消息读取权限 |
-
-> **模式切换说明**：若前期使用 Mode A，后续切换到 Mode B，SQLite 中已缓存的玩家与历史去重记录会自动沿用。
-
----
-
-## 准备工作
-
-### 1. KOOK 开发者平台配置
-
-1. 打开 [KOOK 开发者平台](https://developer.kookapp.cn/)，创建一个应用并启用 **机器人（Bot）**。
-2. 在「机器人」页面复制 **Token**，填入 `.env` 的 `KOOK_BOT_TOKEN`。
-3. **连接模式**：
-   - 使用 **Mode B（`interactive`）** 时，务必将机器人连接模式设置为 **WebSocket**；
-   - 使用 **Mode A（`push_only`）** 时，机器人仅主动调用 KOOK HTTP REST 接口，不建立 WebSocket 连接。
-4. 通过邀请链接将机器人拉入你的开黑服务器，并在目标文字频道确保机器人拥有以下权限：
-   - 查看频道
-   - 发送消息
-   - 上传文件（发送战绩 PNG 必须）
-   - 读取消息历史 / 接收消息（Mode B 必需）
-5. 获取 **频道 ID（`KOOK_CHANNEL_ID`）**：在 KOOK 客户端「设置 → 高级设置」中开启**开发者模式**，右键目标文字频道 → **复制 ID**。
-6. （可选，仅 Mode B 限制管理员指令时）右键管理员头像 → **复制 ID**，填入 `ADMIN_KOOK_IDS`（多个用英文逗号分隔）。
-
-### 2. 获取 PUBG Developer API Key
-
-1. 访问 [PUBG Developer Portal](https://developer.pubg.com/) 注册账号并创建应用，即可获得免费个人开发者 API Key。
-2. 将 Key 填入 `.env` 的 `PUBG_API_KEY`。
-3. 确认平台 `PUBG_PLATFORM`（默认 `steam`，支持 `steam` / `kakao` / `xbox` / `psn`）。
-   - 免费 Key 对 `/players` 限流 **10 次/分钟**（机器人自动 10 人分批并限速），`/matches` 与 Telemetry CDN 下载不计入限额。
+> **零频道待命冷启动**：多频道模式下允许启动时既不配置 `KOOK_CHANNEL_ID`/`PUBG_API_KEY` 也没有 `data/channels.json`（只需 `KOOK_BOT_TOKEN` 且未将 `SELF_SERVE_ONBOARDING_ENABLED` 显式设为 `false`），Bot 会自动连上 WebSocket 等待管理员发 `!pubg setup` 开通首个频道。
 
 ---
 
 ## 快速部署（Docker Compose）
 
-### 第 1 步：准备环境变量
+### 1. KOOK 开发者平台准备
+
+1. 打开 [KOOK 开发者平台](https://developer.kookapp.cn/)，创建应用并启用 **机器人（Bot）**，复制 Token 到 `.env` 的 `KOOK_BOT_TOKEN`。
+2. **连接模式**：使用多频道/私信向导/Mode B（`interactive`）时务必设置为 **WebSocket**；仅旧版纯 `push_only` Mode A 可保持零 WebSocket。
+3. 邀请 Bot 进入目标服务器，确保拥有：**查看频道**、**发送消息**、**上传文件**、**读取消息历史**，以及（可选，用于公屏误粘 Key 自动撤回）**管理消息**权限。
+4. 在客户端开启「开发者模式」右键头像复制你的 KOOK ID，填入 `.env` 的 `SUPER_ADMIN_KOOK_IDS`（推荐）。
+
+### 2. 准备 `.env`
 
 ```bash
 cp .env.example .env
+chmod 600 .env
 ```
 
-编辑 `.env`，至少填写以下必填项：
+#### 方案 A：多频道模式（推荐）
 
 ```env
 KOOK_BOT_TOKEN=你的_KOOK_Bot_Token
-KOOK_CHANNEL_ID=你的目标文字频道_ID
-PUBG_API_KEY=你的_PUBG_API_Key
 
-# 选择运行模式：push_only（Mode A）或 interactive（Mode B）
-INTERACTION_MODE=push_only
-PUBG_PLATFORM=steam
+# 生成 32 字节加密主密钥：openssl rand -hex 32（务必离线妥善备份！）
+CONFIG_MASTER_KEY=<64位随机hex>
+SUPER_ADMIN_KOOK_IDS=<你的KOOK用户ID>
+SELF_SERVE_ONBOARDING_ENABLED=true
+INVITE_CODE_REQUIRED=false
+
+# 可选：统一收口上线摘要与 GitHub 新版本提醒（留空则仅写日志，不轰炸业务频道）
+SYSTEM_NOTIFY_CHANNEL_ID=<你的运维通知频道ID>
+
+# 957 MiB VPS 推荐护栏
+MAX_ACTIVE_CHANNELS=8
+TELEMETRY_CONCURRENCY=1
+RENDER_TIMEOUT_MS=20000
+RENDER_MAX_QUEUE_SIZE=50
+BROWSER_MAX_RENDERS_BEFORE_RECYCLE=50
 ```
 
-### 第 2 步：配置初始监控玩家名单
-
-支持两种方式，**若 `data/players.json` 存在则优先读取文件，忽略 `SEED_PLAYERS`**：
-
-#### 方式 1：挂载 `data/players.json`（推荐，支持备注名与混合平台）
+如需通过宿主机文件托管自用频道，复制并编辑 `data/channels.json`（推荐 `chmod 600 data/channels.json` 并使用 `"env:VAR_NAME"` 引用密钥）：
 
 ```bash
-cp data/players.example.json data/players.json
+cp data/channels.example.json data/channels.json
+chmod 600 data/channels.json
 ```
 
-编辑 `data/players.json`：
-
-```json
-[
-  {
-    "pubgName": "Ares_Sniper98k",
-    "displayName": "阿强",
-    "platform": "steam"
-  },
-  {
-    "pubgName": "LaoWang_Medic",
-    "displayName": "老王"
-  }
-]
-```
-
-- `pubgName`：游戏内 PUBG ID（区分大小写）；
-- `displayName`：可选，战绩图上显示的中文好友备注；
-- `platform`：可选，省略时继承 `PUBG_PLATFORM`。
-
-#### 方式 2：使用 `.env` 中的 `SEED_PLAYERS`
-
-适合简单名单，支持逗号分隔或 JSON 数组：
-
-```env
-# 逗号分隔
-SEED_PLAYERS=Ares_Sniper98k,LaoWang_Medic
-
-# 或 JSON 数组（可带备注名）
-# SEED_PLAYERS=[{"pubgName":"Ares_Sniper98k","displayName":"阿强"}]
-```
-
-> - **Mode A**：修改 `data/players.json` 后执行 `docker compose restart`；修改 `.env`（含 `SEED_PLAYERS`）后需执行 `docker compose up -d` 重新加载环境变量（也可直接执行 `docker compose up -d --force-recreate` 确保两者变更均立即生效）。已有玩家的 `account_id` 会直接复用 SQLite 缓存，不会重复消耗 PUBG 名称查询额度。
-> - **Mode B**：名单只在空库首次启动时导入一次；之后请直接在 KOOK 频道中使用 `!pubg add` / `bind` / `remove` 管理。
-
-### 第 3 步：启动容器
-
-```bash
-docker compose up -d --build
-```
-
-查看运行日志：
-
-```bash
-docker compose logs -f
-```
-
-常用运维命令：
-
-```bash
-# 仅修改 data/players.json 后重启容器同步名单（restart 不会重新读取 .env）
-docker compose restart
-
-# 修改 .env（含 SEED_PLAYERS 等环境变量）后重新加载生效
-docker compose up -d
-
-# 通用重载：无论修改了 .env 还是 data/players.json，均强制重建并生效
-docker compose up -d --force-recreate
-
-# 停止并移除容器（保留 ./data 中的 SQLite 数据）
-docker compose down
-```
-
-> **提示**：`docker-compose.yml` 已启用 `init: true` 以自动回收 Chromium 子进程，并将 `./data` 挂载到容器 `/app/data` 持久化 SQLite 数据库与 `players.json`。若宿主机 `./data` 目录权限受限，请确保容器内 UID `1000`（`node` 用户）对该目录具备读写权限（如 `chown -R 1000:1000 ./data`）。
-
----
-
-## 可选网络代理（`PUBG_HTTP_PROXY`）
-
-如果部署在国内服务器，直连 KOOK（`www.kookapp.cn`）顺畅但访问 PUBG API（`api.pubg.com`）或 Telemetry CDN 较慢，可在 `.env` 中配置代理：
-
-```env
-# Docker Compose 部署（代理运行在宿主机上）：使用 host.docker.internal 或宿主机局域网 IP
-PUBG_HTTP_PROXY=http://host.docker.internal:7890
-# 或填写宿主机局域网 IP，例如：
-# PUBG_HTTP_PROXY=http://192.168.1.10:7890
-
-# 仅本机直接运行 npm run dev / npm start（非 Docker）时，才可使用 127.0.0.1：
-# PUBG_HTTP_PROXY=http://127.0.0.1:7890
-```
-
-- **Docker 桥接网络注意事项**：在默认的 Docker bridge 容器内，`127.0.0.1` 指向的是**容器自身**而非宿主机代理，直接填写 `http://127.0.0.1:7890` 会导致连接被拒绝。`docker-compose.yml` 已内置 `extra_hosts: ["host.docker.internal:host-gateway"]`，在 Linux / macOS / Windows Docker 中均可直接填写 `http://host.docker.internal:<端口>`（或宿主机局域网 IP），同时请确保宿主机代理已开启允许局域网连接（如 `allow-lan: true` 并放行对应端口）。
-- 该代理**仅作用于 PUBG API 与 Telemetry 下载**，KOOK REST 与 WebSocket 始终直连，互不干扰。
-- 当 `PUBG_HTTP_PROXY` 与 `HTTPS_PROXY` 同时存在时，优先使用 `PUBG_HTTP_PROXY`。
-
----
-
-## Mode B 频道指令清单（全部 13 条）
-
-仅在 `INTERACTION_MODE=interactive` 时生效，且仅响应 `KOOK_CHANNEL_ID` 频道内普通成员发送的消息（自动忽略其他频道、私信及 Bot 消息）：
-
-| 指令 | 说明 | 权限 |
-|---|---|---|
-| `!pubg add <PUBG_ID> [备注名]` | 将玩家加入监控名单（不绑定发送者 KOOK 账号），自动基线化历史对局 | 全员 |
-| `!pubg bind <PUBG_ID> [备注名]` | 将发送者本人的 KOOK 账号与该 PUBG ID 进行 1:1 绑定（未入库则顺便加入并基线化；已绑定其他号时自动迁移；已被他人绑定时拒绝抢占） | 全员 |
-| `!pubg unbind` | 解除发送者本人的 KOOK 账号绑定（玩家仍保留在监控名单中） | 全员 |
-| `!pubg remove <PUBG_ID>` | 将指定玩家移出监控名单（停用） | 全员 / 管理员* |
-| `!pubg list` | 查看当前监控玩家列表（含备注、平台、是否绑定）及自动推送状态 | 全员 |
-| `!pubg last [PUBG_ID]` | 手动拉取并推送最新一局战绩图（省略 `<PUBG_ID>` 时查询发送者绑定的账号；允许重发已推送过的对局） | 全员 |
-| `!pubg today` | 立即统计当日全部已记录对局并推送「今日战况」汇总长图与表现简评 | 全员 |
-| `!pubg start` | 开打时手动立即切换至高频检测模式（按 `POLL_INTERVAL_SEC`，默认 2 分钟/次；若连续 `POLL_ACTIVE_IDLE_MINUTES` 分钟无新对局结束自动恢复计划频率） | 全员 |
-| `!pubg pause` | 暂停定时自动推送（持久化到 SQLite，不影响手动 `!pubg last`） | 全员 / 管理员* |
-| `!pubg resume` | 恢复定时自动推送 | 全员 / 管理员* |
-| `!pubg status` | 以 Markdown 富文本查看运行状态（本次运行时长、PUBG API 连通性与延迟、当前检测频率/计划档位、交互模式、自动推送状态、监控人数、已推送场数、建议模式及 AI 模型/范围/风格、上次轮询时间） | 全员 |
-| `!pubg ai` | 查看当前 AI 配置，或热切换点评范围与风格并持久化到 SQLite（别名 `!pubg llm`，支持 `scope` / `style` / `reset` 及中英文简写） | 查看全员 / 修改全员或管理员* |
-| `!pubg help` | 显示指令帮助说明 | 全员 |
-
-> `*` 当 `.env` 中 `ADMIN_KOOK_IDS` 留空时，频道内所有成员均可使用全部指令；填写管理员 KOOK ID 后，`remove` / `pause` / `resume` 以及 `!pubg ai` 的修改操作（`scope` / `style` / `reset` / 简写切换）仅允许管理员执行。
-
----
-
-## 分时段动态轮询计划表（`POLL_SCHEDULE`）
-
-如果不希望全天固定 2 分钟高频轮询 PUBG API，可通过 `.env` 的 `POLL_SCHEDULE`（或挂载 `data/poll-schedule.json`，优先读取文件，参考 `data/poll-schedule.example.json`）按个人作息配置不同时间段的检测频率。
-
-配置采用简洁的 `{"cron表达式": "检测间隔"}` JSON 映射：
-
-- **键（Key）**：标准 5 位 cron 表达式（`分 时 日 月 周`，按 `TZ` 时区解析；周几中 `0` 和 `7` 均表示周日，也支持 `1-5`、`0,6`、`SAT,SUN` 等写法）；**每条规则从触发时间点一直生效到下一条规则开始**（天然支持跨午夜）。
-- **值（Value）**：检测间隔，纯数字默认单位为**分钟**（如 `"30"` 表示 30 分钟），也支持显式后缀 `s`/`m`/`h`（如 `"120s"`、`"10m"`、`"1h"`）。
-- **开黑自动/手动加速与回落**：在任意慢速时段内，只要检测到新完成的对局，或在 Mode B 频道中手动发送 `!pubg start`，Bot 都会立即切换为 `POLL_INTERVAL_SEC`（默认 `120` 秒 = 2 分钟）高频检测；若连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 `26` 分钟，覆盖完整一局约 24 分钟的 PUBG 对局）没有新对局结束，则自动恢复为当前时间段的计划频率。
-
-示例配置（`.env` 或 `data/poll-schedule.json`）：
+示例 `data/channels.json`（完整结构见 [data/channels.example.json](./data/channels.example.json)）：
 
 ```json
 {
-  "0 1 * * *": "60",
-  "0 8 * * *": "30",
-  "30 13 * * 1-5": "30",
-  "30 13 * * 0,6": "10",
-  "0 18 * * *": "5"
+  "version": 1,
+  "defaults": {
+    "pubgPlatform": "steam",
+    "interactionMode": "interactive",
+    "pollIntervalSec": 120,
+    "pollActiveIdleMinutes": 26,
+    "maxMatchAgeMinutes": 60,
+    "includeIbr": true,
+    "dailySummaryEnabled": true,
+    "timezone": "Asia/Shanghai",
+    "adviceMode": "rules",
+    "pubgApiKey": "env:PUBG_API_KEY",
+    "pubgHttpProxy": "env:PUBG_HTTP_PROXY"
+  },
+  "channels": [
+    {
+      "channelId": "1111111111111111",
+      "guildId": "9999999999999999",
+      "name": "今天你鸡了吗",
+      "legacyPrimary": true,
+      "enabled": true,
+      "interactionMode": "interactive",
+      "pubgApiKey": "env:PUBG_KEY_CH1",
+      "pubgRateLimitRpm": 10,
+      "adminKookIds": ["12345678"],
+      "adviceMode": "llm",
+      "llm": {
+        "baseUrl": "https://relay-a.example.com/v1",
+        "apiKey": "env:LLM_KEY_CH1",
+        "model": "deepseek-chat",
+        "scope": "both",
+        "style": "balanced",
+        "allowPrivateLlmUrl": false
+      },
+      "seedPlayers": [
+        { "pubgName": "Alice", "displayName": "阿丽" }
+      ]
+    }
+  ]
 }
 ```
 
-对应时段效果（`Asia/Shanghai`）：
+#### 方案 B：旧版单频道 `.env` 零改动升级
 
-| 时间段 | Cron 起点 | 慢速检测频率 |
-|---|---|---|
-| 凌晨 `01:00 ~ 08:00` | `0 1 * * *` | 每 60 分钟（1 小时）一次 |
-| 上午 `08:00 ~ 13:30` | `0 8 * * *` | 每 30 分钟一次 |
-| 周内下午 `13:30 ~ 18:00`（周一至周五） | `30 13 * * 1-5` | 每 30 分钟一次 |
-| 周末下午 `13:30 ~ 18:00`（周六、周日） | `30 13 * * 0,6` | 每 10 分钟一次 |
-| 晚上 `18:00 ~ 次日 01:00` | `0 18 * * *` | 每 5 分钟一次 |
+保留原有 `KOOK_BOT_TOKEN`、`KOOK_CHANNEL_ID`、`PUBG_API_KEY`、`INTERACTION_MODE`、`SEED_PLAYERS` / `data/players.json` 即可直接升级。若需同时启用私信自助开通，额外补充 `CONFIG_MASTER_KEY`、`SUPER_ADMIN_KOOK_IDS` 与 `SELF_SERVE_ONBOARDING_ENABLED=true`。
 
-> 将 `POLL_SCHEDULE` 留空且不创建 `data/poll-schedule.json` 时，退回按 `POLL_INTERVAL_SEC` 固定间隔轮询。
+> **v1 → v2 无损自动迁移**：旧数据库升级时，程序会先通过 `VACUUM INTO` 生成 `data/bot.sqlite.bak.v1.<timestamp>`（权限 `0600`），再单事务将原有玩家、对局、日汇总与频道级元数据归属至 `legacyPrimaryChannelId`（优先取 `channels.json` 中 `legacyPrimary: true`，其次 `.env` 的 `KOOK_CHANNEL_ID`）。若旧库非空且未指定主频道归属，启动会直接 fail-fast 报错保护数据。
 
----
+### 3. 启动与热重载
 
-## 复盘建议引擎与 OpenAI V1 大模型中转站接入
+```bash
+# 确保 ./data 对容器 UID 1000 (node) 可写
+chown -R 1000:1000 ./data
 
-通过 `.env` 的 `ADVICE_MODE` 控制单局战绩图与「今日战况」长图底部的复盘建议板块：
+docker compose up -d --build
+docker compose logs -f
 
-- `rules`（默认）：内置 `RuleBasedAdviceProvider` / `RuleBasedDailySummaryProvider`，基于客观战斗与生存数据生成短标签与中文建议，**零外部费用与网络延迟**。
-- `off`：使用 Noop Provider，关闭建议计算并隐藏复盘板块。
-- `llm`：接入支持 **OpenAI 兼容 V1 协议（`/v1/chat/completions`）** 的大模型中转站（如 OneAPI / New API / 官方兼容接口）。若中转站超时、限流、返回异常或字段校验失败，单人漏返会由规则引擎局部补齐，整体异常会自动平滑回退至内置规则引擎，**绝不阻塞战报发送**。
-
-### 配置示例（OneAPI / New API / OpenAI V1 中转站）
-
-```env
-ADVICE_MODE=llm
-# 支持填写站点根地址、/v1、/v1/、/openai/v1 或完整 /v1/chat/completions 地址
-LLM_BASE_URL=https://relay.example.com/v1
-LLM_API_KEY=sk-你的中转站密钥
-LLM_MODEL=gpt-4o-mini
-
-# 可选默认值（Mode B 启用后支持在 KOOK 频道热切换并持久化至 SQLite）
-LLM_SCOPE=both
-LLM_STYLE=balanced
-# 可选补充风格提示词（最多 300 字符）
-# LLM_EXTRA_PROMPT=语言简练，多肯定配合亮点
-# 可选超时、重试与独立代理（LLM_HTTP_PROXY 不会继承 PUBG_HTTP_PROXY / HTTPS_PROXY）
-LLM_TIMEOUT_MS=15000
-LLM_MAX_RETRIES=1
-# LLM_HTTP_PROXY=http://host.docker.internal:7890
+# 修改 data/channels.json 后免重启热重载（原子校验，失败保留旧配置不中断服务）
+docker kill -s HUP kook-pubg-bot
+# 或由超级管理员在私信中发送：!pubg admin reload
 ```
 
-> **安全说明**：`LLM_API_KEY` 与 `LLM_EXTRA_PROMPT` 严禁出现在日志、报错信息、启动通知及频道指令回复中；`LLM_HTTP_PROXY` 独立于 `PUBG_HTTP_PROXY` / `HTTPS_PROXY`，避免影响直连中转站。若某中转站或模型不支持 `response_format: { type: "json_object" }`（返回 `400`/`422`），客户端会自动去掉该参数重试一次。
+---
 
-### 频道热切换 AI 范围与风格（`!pubg ai`，别名 `!pubg llm`）
+## KOOK 私信自助开通与运维指令
 
-在 Mode B（`INTERACTION_MODE=interactive`）且 `ADVICE_MODE=llm` 时，修改结果会立即生效并持久化至 SQLite 现有 `bot_meta` 表（零表结构变更，重启后继续生效）：
+### 1. 频道自助开通（`!pubg setup` / 入服欢迎卡）
 
-- 查看当前设置与生效来源（`热切换` / `默认配置`）：`!pubg ai` 或 `!pubg ai status`
-- 切换点评范围（支持中英文与简写）：
-  - `!pubg ai scope both`（别名：`all` / `全部` / `全部点评` / `每局+每日` / `双开`，可简写 `!pubg ai 全部`）
-  - `!pubg ai scope match`（别名：`single` / `每局` / `单局` / `每局点评` / `单局点评`，可简写 `!pubg ai 每局`）
-  - `!pubg ai scope daily`（别名：`today` / `每日` / `日汇总` / `今日` / `每日点评` / `今日战况`，可简写 `!pubg ai 每日`）
-- 切换点评风格（支持中英文与简写）：
-  - `!pubg ai style tactical`（别名：`pro` / `专业` / `战术` / `专业战术`，可简写 `!pubg ai 专业战术`）
-  - `!pubg ai style balanced`（别名：`normal` / `default` / `平衡` / `平衡风格` / `均衡`，可简写 `!pubg ai 平衡`）
-  - `!pubg ai style roast`（别名：`fun` / `banter` / `互损` / `开黑互损` / `锐评` / `吐槽`，可简写 `!pubg ai 互损`）
-- 清除覆盖恢复 `.env` 默认值：`!pubg ai reset`
+1. **主入口**：拥有服务器管理权、管理员权限位、目标频道管理权（遵循频道权限覆写）的成员或服主/超管，在目标文字频道发送 `!pubg setup`；
+2. **辅入口**：Bot 新加入服务器时会自动私信服主欢迎卡片（可按钮选择最多 8 个文字频道）；
+3. **私信向导流程**：
+   - Step 0（仅 `INVITE_CODE_REQUIRED=true`）：输入有效邀请码预检；
+   - Step 1：输入 PUBG API Key（实时 `verifyApiKey` 探活，或开启 `DYNAMIC_ALLOW_DEFAULT_PUBG_KEY=true` 时点选复用宿主机默认 Key）；
+   - Step 2：选择平台并批量录入初始监控玩家（高优队列查人并基线化历史对局）；
+   - Step 3：选择智能分时段轮询计划表或固定/自定义间隔（`>= MIN_POLL_INTERVAL_SEC`）；
+   - Step 4：选择复盘模式（`rules` / `off` / 复用默认 LLM / 自定义 `https://` OpenAI V1 中转站 + 实时 SSRF 校验与探活）。
+4. **安全提示**：因 KOOK API 无法删除用户发送的私聊消息，每次提交 Key 探活通过后 Bot 会提醒用户**手动删除原消息**。若在任意公共频道误粘贴 Key，Bot 会立即尝试撤回并发送仅本人可见的红色警告，绝不记录消息正文。
 
-> 若 `ADVICE_MODE` 未设为 `llm`，`!pubg ai` 会明确提示当前未启用 AI 模式及启用方式，不会静默伪造生效状态。
+### 2. 动态频道管理（私信 `!pubg config [channelId]`）
 
-### 「今日战况」停局自动汇总
+- 不带参数列出当前账号可管理的动态频道（`file`/`legacy_env` 托管频道受保护不可在私信覆写）；
+- **常规配置**（协同管理员可操作）：更新 PUBG Key、轮询策略、LLM 配置、暂停/恢复推送（同时清除 `auth_error` / `kook_error`）；
+- **高危治理**（仅限频道创建者 `ownerKookId`、服主或超管）：管理协同管理员（不可移除 `ownerKookId` 或清空列表）、停用频道（保留 4 表历史数据）、二次确认删除频道（单事务级联清理 `channel_players` / `processed_matches` / `daily_match_stats` / `channel_meta`）。
 
-当开启 `DAILY_SUMMARY_ENABLED=true`（默认开启）时，机器人会在每局战报成功推送后自动把每位监控好友的当日数据写入 SQLite `daily_match_stats` 表（以本地时区凌晨 `06:00` 为游戏日分界，跨零点夜场自动归属同一天）：
+### 3. 超级管理员运维指令（私信 `!pubg admin ...`）
 
-- **自动触发时机**：在完成至少一局对局后，若连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 `26` 分钟）未检测到新对局完成，判定今日开黑结束，自动汇总当日从首局到末局的全员数据（**KDA、总伤害、总治疗 HP / 药能与救援、道具拾取与使用量、道具伤害与淘汰**等）及战局轨迹，离线渲染 `960px @ 2x DPR` **「今日战况」**长图并推送到频道（含幂等水位线防重复发送；若当晚再次开黑结束后会自动更新发送全天汇总）。
-- **手动查询**：在 Mode B 频道中随时可发送 `!pubg today` 立即生成并推送当日「今日战况」。
+仅限 `.env` 中 `SUPER_ADMIN_KOOK_IDS` 配置的用户执行：
 
-> **重要内容边界约束**：无论规则引擎还是 LLM Provider，**严禁**在提示词、规则文案或输出建议中提及、推断或暗示任何外挂、作弊、封禁相关内容，复盘建议必须严格聚焦于团队配合、交战节奏、走位转移与道具使用等客观技战术维度。
+| 指令 | 说明 |
+|---|---|
+| `!pubg admin invite create [次数] [天数] [备注]` | 创建邀请码（如 `PUBG-XXXX-YYYY`） |
+| `!pubg admin invite list` | 查看邀请码列表与使用情况 |
+| `!pubg admin invite revoke <CODE>` | 吊销指定邀请码 |
+| `!pubg admin channels` | 查看全局活跃频道数 / 上限、来源、健康态、脱敏 Key 指纹与监控人数 |
+| `!pubg admin reload` | 原子校验并热重载 `data/channels.json`（等效 `SIGHUP`） |
+
+### 4. 群频道日常指令（13 条 + `!pubg setup`）
+
+仅在已注册且 `interactionMode === 'interactive'` 的文字频道响应（未注册或 `push_only` 频道静默忽略；`help`/`status`/拒绝/用法提示自动走 `temp_target_id` 免配额临时消息）：
+
+| 指令 | 说明 | 权限 |
+|---|---|---|
+| `!pubg setup` | 在目标文字频道发起私信开通/重配向导 | 服主/管理员/频道管理 |
+| `!pubg add <PUBG_ID> [备注名]` | 加入监控名单（高优查询并基线化历史对局） | 全员 |
+| `!pubg bind <PUBG_ID> [备注名]` | 1:1 绑定发送者 KOOK 账号（跨频道独立不冲突） | 全员 |
+| `!pubg unbind` | 解除发送者本人的 KOOK 绑定 | 全员 |
+| `!pubg remove <PUBG_ID>` | 移出监控名单（停用） | 全员 / 管理员* |
+| `!pubg list` | 查看当前频道监控名单与自动推送状态 | 全员 |
+| `!pubg last [PUBG_ID]` | 手动拉取并推送最新一局战绩图（高优插队） | 全员 |
+| `!pubg today` | 手动生成并推送当日「今日战况」汇总长图 | 全员 |
+| `!pubg start` | 立即切换至高频检测模式（默认 2 分钟/次） | 全员 |
+| `!pubg pause` / `!pubg resume` | 暂停或恢复自动推送（`resume` 同步清除健康异常状态） | 全员 / 管理员* |
+| `!pubg status` | 查看状态面板（来源、脱敏 Key 指纹、PUBG 延迟、LLM 熔断态等） | 全员 |
+| `!pubg ai`（别名 `!pubg llm`） | 查看或热切换 `scope`/`style`/`reset`（动态频道引导至私信 `!pubg config`） | 查看全员 / 修改全员或管理员* |
+| `!pubg help` | 显示指令帮助说明 | 全员 |
+
+> `*` 填写频道 `adminKookIds` 后仅限该频道管理员与全局 `SUPER_ADMIN_KOOK_IDS` 执行。
 
 ---
 
-## 环境变量完整参考
+## `LLM_ALLOW_PRIVATE_URL` 分层默认与 SSRF 防护
+
+| 频道来源 | `LLM_ALLOW_PRIVATE_URL` 默认值 | 行为说明 |
+|---|---|---|
+| 旧 `.env` 兼容层 (`legacy_env`) | **`true`** | 兼容既有 `http://` 与 `host.docker.internal` / 本地 Ollama，无破坏升级。 |
+| `data/channels.json` (`file`) | **`false`** | 默认仅放行公网 HTTPS；如需内网地址可在全局设 `LLM_ALLOW_PRIVATE_URL=true` 或在单频道显式设 `"allowPrivateLlmUrl": true`。 |
+| 动态私信频道 (`dynamic`) | **硬编码 `false`（不可覆盖）** | 强制 `https:`、拦截全部私网/回环/Metadata/IPv4-mapped IPv6、通过 `undici` `Agent` 连接级 `safeLookup` 防御 DNS Rebinding 并设置 `redirect: 'error'`。 |
+
+---
+
+## 957 MiB RAM / 20 GB 磁盘 VPS 调优建议
+
+1. **开启 1 GB Swapfile**（防止 Chromium + Telemetry 瞬时峰值触发 OOM Kill）：
+   ```bash
+   free -h && swapon --show
+   # 若无 Swap：
+   fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+   ```
+2. **推荐 `.env` 护栏值**：`MAX_ACTIVE_CHANNELS=8`（对包括超管在内的全部来源统一生效）、`TELEMETRY_CONCURRENCY=1`、`RENDER_TIMEOUT_MS=20000`、`RENDER_MAX_QUEUE_SIZE=50`、`BROWSER_MAX_RENDERS_BEFORE_RECYCLE=50`、`BROWSER_IDLE_TIMEOUT_SEC=60`。
+3. **日志与镜像清理**：`docker-compose.yml` 已配置 `json-file` 日志轮转（`10m x 3`）；每次重建后执行 `docker image prune -f && docker builder prune -f` 释放磁盘。
+4. **回滚步骤**：停容器后将自动冷备 `data/bot.sqlite.bak.v1.<ts>` 拷回 `data/bot.sqlite` 并清理 `-wal`/`-shm`，切回旧版标签重建即可零丢数回滚。
+
+---
+
+## 环境变量参考
+
+### 新增多频道与安全变量（v1.0.3）
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `CHANNELS_FILE_PATH` | `./data/channels.json` | 声明式多频道配置文件路径（不存在时不报错） |
+| `CONFIG_MASTER_KEY` | 空 | AES-256-GCM 静态加密主密钥（64 位 Hex 或标准 44 位 Base64，32 字节）；存在加密记录时必填 |
+| `SUPER_ADMIN_KOOK_IDS` | 空 | 逗号分隔的全局超级管理员 KOOK ID |
+| `SELF_SERVE_ONBOARDING_ENABLED` | 条件推导 | 旧 `.env` `push_only` 且无超管/`channels.json` 时默认 `false`，其余场景默认 `true` |
+| `INVITE_CODE_REQUIRED` | `false` | 开启后非超管私信开通新频道需提供有效邀请码 |
+| `LLM_ALLOW_PRIVATE_URL` | 分层默认 | 见上表（动态频道永远强制 `false`） |
+| `DYNAMIC_ALLOW_DEFAULT_PUBG_KEY` | `false` | 是否允许动态频道显式复用宿主机默认 `PUBG_API_KEY` |
+| `DYNAMIC_ALLOW_DEFAULT_LLM` | `false` | 是否允许动态频道显式复用宿主机默认 LLM 配置 |
+| `MAX_ACTIVE_CHANNELS` | `8` | 活跃频道总数硬上限（`1..100`，全来源统一计入） |
+| `MIN_POLL_INTERVAL_SEC` | `30` | 动态频道允许配置的最小轮询间隔秒数（`15..3600`） |
+| `TELEMETRY_CONCURRENCY` | `1` | 全局 Telemetry 解压/解析最大并发数（`1..8`） |
+| `RENDER_TIMEOUT_MS` | `20000` | 单次 Playwright 渲染硬超时毫秒数（`5000..120000`） |
+| `RENDER_MAX_QUEUE_SIZE` | `50` | Playwright 渲染等待队列上限（`5..500`） |
+| `BROWSER_MAX_RENDERS_BEFORE_RECYCLE` | `50` | 单 Chromium 累计渲染 N 次后自动回收（`0` 禁用） |
+| `SYSTEM_NOTIFY_CHANNEL_ID` | 旧单频道回退 `KOOK_CHANNEL_ID`；多频道空 | 上线摘要与 GitHub 更新提醒统一收口频道（为空仅写日志） |
+
+### 既有环境变量（全部保留兼容）
 
 | 变量名 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
 | `KOOK_BOT_TOKEN` | 是 | — | KOOK 机器人 Token |
-| `KOOK_CHANNEL_ID` | 是 | — | 推送战绩与监听指令的 KOOK 文字频道 ID |
-| `PUBG_API_KEY` | 是 | — | PUBG Developer API Key |
-| `PUBG_PLATFORM` | 否 | `steam` | 默认平台：`steam` / `kakao` / `xbox` / `psn` |
-| `INTERACTION_MODE` | 否 | `push_only` | `push_only`（Mode A）或 `interactive`（Mode B） |
-| `ADVICE_MODE` | 否 | `rules` | `rules`（默认规则）/ `off`（关闭）/ `llm`（OpenAI V1 中转站 + 自动回退规则） |
-| `LLM_BASE_URL` | `llm` 时必填 | — | OpenAI 兼容 V1 中转站地址（`http://` 或 `https://`，自动规范化 `/v1/chat/completions`） |
-| `LLM_API_KEY` | `llm` 时必填 | — | 中转站 Bearer API Key（严禁出现在日志/报错/频道回复） |
-| `LLM_MODEL` | `llm` 时必填 | — | 目标模型名（如 `gpt-4o-mini`、`deepseek-chat`） |
-| `LLM_SCOPE` | 否 | `both` | 默认 AI 点评范围：`both` / `match` / `daily`（可通过 `!pubg ai scope` 热切换） |
-| `LLM_STYLE` | 否 | `balanced` | 默认 AI 点评风格：`balanced` / `tactical` / `roast`（可通过 `!pubg ai style` 热切换） |
-| `LLM_EXTRA_PROMPT` | 否 | 空 | 追加到 System Prompt 末尾的自定义补充提示词（最多 300 字符） |
-| `LLM_TIMEOUT_MS` | 否 | `15000` | 单次 LLM HTTP 请求超时毫秒数（`3000..60000`） |
-| `LLM_MAX_RETRIES` | 否 | `1` | 网络错误 / 超时 / `429` / `5xx` 退避重试次数（`0..2`） |
-| `LLM_HTTP_PROXY` | 否 | 空 | LLM 专用 HTTP/HTTPS 代理（**不继承** `PUBG_HTTP_PROXY` 或 `HTTPS_PROXY`） |
-| `POLL_INTERVAL_SEC` | 否 | `120` | 基础轮询间隔（秒，正整数）；启用 `POLL_SCHEDULE` 时作为完局或 `!pubg start` 后的高频检测间隔 |
-| `POLL_SCHEDULE` | 否 | 空 | 分时段动态检测计划表 JSON（`{"cron":"分钟"}`），留空则按 `POLL_INTERVAL_SEC` 固定轮询 |
-| `POLL_SCHEDULE_FILE_PATH` | 否 | `./data/poll-schedule.json` | 计划表 JSON 文件路径（存在时优先于 `POLL_SCHEDULE`，示例见 `data/poll-schedule.example.json`） |
-| `POLL_ACTIVE_IDLE_MINUTES` | 否 | `26` | 完局或 `!pubg start` 后保持高频检测、以及停局自动触发「今日战况」汇总所需的连续空闲时长（分钟，默认 26 分钟覆盖完整单局） |
-| `MAX_MATCH_AGE_MINUTES` | 否 | `60` | 超过该结束时长的旧对局自动跳过（分钟） |
-| `INCLUDE_IBR` | 否 | `true` | 是否播报街机「激战模式」（Intense Battle Royale，含 `ibr`/`ibr-fpp`），独立于 `INCLUDE_ARCADE`（默认开启，不会顺带放行死斗/训练场） |
-| `INCLUDE_ARCADE` | 否 | `false` | 是否播报其他街机/死斗（TDM）/训练场模式 |
-| `INCLUDE_CUSTOM` | 否 | `false` | 是否播报自定义房间对局 |
-| `ADMIN_KOOK_IDS` | 否 | 空 | Mode B 管理员 KOOK ID（逗号分隔；空则全员可用） |
-| `DB_PATH` | 否 | `./data/bot.sqlite` | SQLite 数据库文件路径 |
-| `PLAYERS_FILE_PATH` | 否 | `./data/players.json` | 玩家列表 JSON 文件路径（存在时优先于 `SEED_PLAYERS`） |
-| `SEED_PLAYERS` | 否 | 空 | 初始玩家名单（CSV 或 JSON 数组） |
-| `PUBG_HTTP_PROXY` | 否 | 空 | PUBG API 与 Telemetry 专用 HTTP/HTTPS 代理 |
-| `HTTPS_PROXY` | 否 | 空 | 备选代理（仅在 `PUBG_HTTP_PROXY` 未设置时生效） |
-| `BROWSER_IDLE_TIMEOUT_SEC` | 否 | `60` | Playwright Chromium 空闲自动关闭超时（秒） |
-| `TZ` | 否 | `Asia/Shanghai` | 对局结束时间、计划表时区、游戏日分界与日志显示时区（也支持 `TIMEZONE` 覆盖） |
-| `LOG_LEVEL` | 否 | `info` | 日志级别：`fatal`/`error`/`warn`/`info`/`debug`/`trace`/`silent` |
-| `STARTUP_NOTIFY_ENABLED` | 否 | `true` | 启动完成后是否在 `KOOK_CHANNEL_ID` 发送 Markdown 富文本上线提示 |
-| `DAILY_SUMMARY_ENABLED` | 否 | `true` | 检测到打完游戏（连续空闲 `POLL_ACTIVE_IDLE_MINUTES` 分钟无新对局）后，是否自动生成并推送「今日战况」汇总长图 |
-| `UPDATE_CHECK_ENABLED` | 否 | `true` | 是否开启 GitHub 仓库 `package.json` 版本自动更新检测（发现新版本后在频道提示一次并附最新 Release 链接） |
-| `UPDATE_CHECK_REPO` | 否 | `Lord2333/KookPUBGBot` | 用于检测新版本的 GitHub 仓库（`owner/repo` 格式） |
-| `UPDATE_CHECK_BRANCH` | 否 | `main` | 检测 `package.json` 所使用的 GitHub 分支 |
-| `UPDATE_CHECK_INTERVAL_HOURS` | 否 | `6` | 定时检查新版本的间隔（小时，正整数） |
+| `KOOK_CHANNEL_ID` | 否（可选） | 空 | 旧单频道 `.env` 兼容与 v1→v2 迁移主频道归属 |
+| `PUBG_API_KEY` | 否（可选） | 空 | 旧单频道 `.env` 兼容或 `defaults` 兜底（动态频道默认不继承） |
+| `PUBG_PLATFORM` | 否 | `steam` | `steam` / `kakao` / `xbox` / `psn` |
+| `INTERACTION_MODE` | 否 | `push_only` | `push_only` 或 `interactive` |
+| `ADVICE_MODE` | 否 | `rules` | `rules` / `off` / `llm` |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | `llm` 时必填 | — | OpenAI 兼容 V1 中转站地址、密钥与模型 |
+| `LLM_SCOPE` / `LLM_STYLE` | 否 | `both` / `balanced` | 默认点评范围与风格（可 `!pubg ai` 热切换） |
+| `LLM_EXTRA_PROMPT` | 否 | 空 | 补充风格提示词（≤ 300 字符） |
+| `LLM_TIMEOUT_MS` / `LLM_MAX_RETRIES` | 否 | `15000` / `1` | 超时（`3000..60000`）与重试（`0..2`） |
+| `LLM_HTTP_PROXY` | 否 | 空 | LLM 专用代理（不继承 `PUBG_HTTP_PROXY`） |
+| `POLL_INTERVAL_SEC` / `POLL_SCHEDULE` / `POLL_SCHEDULE_FILE_PATH` | 否 | `120` / 空 / `./data/poll-schedule.json` | 轮询间隔与动态 cron 计划表 |
+| `POLL_ACTIVE_IDLE_MINUTES` / `MAX_MATCH_AGE_MINUTES` | 否 | `26` / `60` | 活跃加速/停局汇总空闲窗口与旧对局过滤 |
+| `INCLUDE_IBR` / `INCLUDE_ARCADE` / `INCLUDE_CUSTOM` | 否 | `true` / `false` / `false` | 激战模式、其他街机与自定义房间开关 |
+| `ADMIN_KOOK_IDS` | 否 | 空 | 旧单频道管理员 KOOK ID |
+| `DB_PATH` / `PLAYERS_FILE_PATH` / `SEED_PLAYERS` | 否 | `./data/bot.sqlite` / `./data/players.json` / 空 | SQLite 路径与初始名单 |
+| `PUBG_HTTP_PROXY` / `HTTPS_PROXY` | 否 | 空 | PUBG API 与 Telemetry 代理（动态频道自动继承） |
+| `BROWSER_IDLE_TIMEOUT_SEC` | 否 | `60` | Playwright 空闲关闭超时（秒） |
+| `TZ` / `LOG_LEVEL` | 否 | `Asia/Shanghai` / `info` | 时区与日志级别 |
+| `STARTUP_NOTIFY_ENABLED` / `DAILY_SUMMARY_ENABLED` | 否 | `true` / `true` | 上线摘要与「今日战况」自动推送开关 |
+| `UPDATE_CHECK_ENABLED` / `REPO` / `BRANCH` / `INTERVAL_HOURS` | 否 | `true` / `Lord2333/KookPUBGBot` / `main` / `6` | GitHub 新版本检查 |
 
 ---
 
-## 本地开发与战绩卡片预览
+## 本地开发与卡片预览
 
 需要 **Node.js >= 22.0.0**。
 
 ```bash
-# 安装依赖
 npm install
-
-# 安装 Playwright Chromium（若本机尚未安装系统 Chromium）
 npx playwright install chromium
 
-# 使用模拟吃鸡对局本地离线渲染战绩卡片（输出 ./preview-card.png，零网络请求）
-npm run preview:card
+npm run preview:card               # 离线单局吃鸡预览 (./preview-card.png)
+npm run preview:card -- --daily    # 离线今日战况预览 (./preview-daily-summary.png)
+npm run preview:card -- --all      # 离线全部主题预览
 
-# 单独离线预览「今日战况」汇总长图（输出 ./preview-daily-summary.png）
-npm run preview:card -- --daily
-
-# 一次离线渲染全部卡片预览（吃鸡 / 第 2 名遗憾 / 5 分钟内落地成盒 / 今日战况）
-npm run preview:card -- --all
-
-# 可选：加载 .env 中的 LLM_* 配置渲染真实 AI 点评预览图（支持与 --daily / --all 组合）
+# 可选：加载 .env 中 LLM_* 实测 AI 点评排版
 node --env-file=.env --import tsx scripts/preview-card.ts --llm
 node --env-file=.env --import tsx scripts/preview-card.ts --daily --llm
 
-# 运行 TypeScript 编译与全部测试
 npm run build
 npm test
-
-# 本地热重载开发运行（自动加载项目根目录 .env 并静默 ExperimentalWarning）
 npm run dev
 ```
-
-执行 `npm run preview:card` 后会在项目根目录生成 `preview-card.png`（`--daily` 生成 `preview-daily-summary.png`，`--all` 还会生成 `preview-card-runner-up.png` 与 `preview-card-early-death.png`，均已加入 `.gitignore`），可直接打开检查中文字体、三级头鸡顶部特效、数值对齐、高光彩蛋与复盘建议排版效果。默认不传 `--llm` 时完全离线运行；传入 `--llm` 时读取环境变量中的 `LLM_*`（缺失则直接报错并退出非零）。
 
 ---
 
 ## 常见问题（FAQ）
 
-- **首次启动或新增玩家后为什么没有立刻推送历史对局？**
-  这是预期设计：新玩家首次进入监控时会先将其近期历史 `match_id` 标记为 `baselined`，避免过去 14 天的旧战绩刷屏。若想立刻测试发图效果，在 Mode B 中使用 `!pubg last <PUBG_ID>` 即可强制生成并推送最近一局。
-- **朋友刚打完一局，多久能收到战报？**
-  PUBG 官方 API 通常在整场对局结束（不是个人早退，而是整局吃鸡结算）后约 1–3 分钟入库，加上默认 120 秒轮询周期，一般在整局结束后 2–5 分钟内送达。
-- **为什么战绩图底部提示「本局遥测暂不可用」？**
-  当 PUBG Telemetry CDN 临时不可达、遥测缺失或单局文件超过 80 MB 安全上限时，机器人会自动降级跳过彩蛋统计，确保基础战绩图仍能正常送达。
+- **为什么设置了 `ADVICE_MODE=llm` 但日志提示缺失 `CONFIG_MASTER_KEY`？**
+  仅在通过私信向导动态保存自定义 PUBG/LLM Key 到 SQLite 时需要 `CONFIG_MASTER_KEY`。纯 `.env` 或 `data/channels.json` 使用不会强制要求（但若数据库内已存在 `enc:v1:` 密文记录，则必须恢复原 `CONFIG_MASTER_KEY` 否则启动会报错退出）。
+- **在公共频道误贴了 API Key 怎么办？**
+  Bot 会尝试撤回并发送仅本人可见的警告且不记录正文；仍请立即前往 PUBG / 中转站后台吊销并轮换密钥。
+- **多个频道共用了同一个 PUBG Key 会互相撞限流吗？**
+  不会。`PubgKeyPool` 严格按 `sha256(apiKey)` 指纹共享同一个滑动窗口限流器，且用户手动 `!pubg add/bind/last` 优先于后台轮询。
+- **为什么重启后没有收到上线通知或版本更新通知？**
+  多频道模式下若未设置 `SYSTEM_NOTIFY_CHANNEL_ID`，系统通知仅写日志而不群发到业务频道。

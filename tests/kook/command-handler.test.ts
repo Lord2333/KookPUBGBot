@@ -4,6 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig } from '../../src/config/env.js';
 import {
   KookCommandHandler,
+  MultiChannelCommandRouter,
+  PUBLIC_KEY_LEAK_WARNING,
+  detectPublicKeyLeak,
+  type ChannelManagerLike,
+  type ChannelRuntimeLike,
   type KookCommandHandlerConfig,
   type KookCommandHandlerOptions,
 } from '../../src/kook/command-handler.js';
@@ -119,16 +124,24 @@ describe('KookCommandHandler', () => {
   ): TestHarness {
     const db = openDatabase(':memory:');
     openDbs.push(db);
-    const rosterStore = new RosterStore(db);
-    const matchStore = new MatchStore(db);
-    const llmSettingsStore = new LlmSettingsStore(db);
+    const rosterStore = new RosterStore(db, CHANNEL_ID);
+    const matchStore = new MatchStore(db, CHANNEL_ID);
+    const llmSettingsStore = new LlmSettingsStore(db, CHANNEL_ID);
 
     const pubgClient = {
       fetchPlayersByNames: vi.fn(
-        async (_platform: PubgPlatform, _names: string[]): Promise<PubgPlayerSummary[]> => [],
+        async (
+          _platform: PubgPlatform,
+          _names: string[],
+          _options?: { priority?: 'interactive' | 'background' },
+        ): Promise<PubgPlayerSummary[]> => [],
       ),
       fetchPlayersByIds: vi.fn(
-        async (_platform: PubgPlatform, _ids: string[]): Promise<PubgPlayerSummary[]> => [],
+        async (
+          _platform: PubgPlatform,
+          _ids: string[],
+          _options?: { priority?: 'interactive' | 'background' },
+        ): Promise<PubgPlayerSummary[]> => [],
       ),
       checkApiStatus: vi.fn(async () => ({
         ok: true,
@@ -143,9 +156,10 @@ describe('KookCommandHandler', () => {
         async (
           _channelId: string,
           _content: string,
-          _quoteMsgId?: string,
+          _options?: string | { quoteMsgId?: string; replyMsgId?: string; tempTargetId?: string },
         ): Promise<{ msgId: string }> => ({ msgId: 'reply-msg-1' }),
       ),
+      deleteChannelMessage: vi.fn(async (_msgId: string): Promise<void> => {}),
     };
 
     const matchProcessor = {
@@ -285,7 +299,7 @@ describe('KookCommandHandler', () => {
       expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
         CHANNEL_ID,
         expect.stringContaining('!pubg add'),
-        'msg-plain',
+        { tempTargetId: 'user-1' },
       );
     });
 
@@ -298,7 +312,9 @@ describe('KookCommandHandler', () => {
       expect(h.kookClient.sendChannelMessage).toHaveBeenCalledTimes(2);
       expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('!pubg help');
       expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('!pubg help');
-      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[2]).toBe('msg-unk');
+      expect(h.kookClient.sendChannelMessage.mock.calls[1]?.[2]).toEqual({
+        tempTargetId: 'user-1',
+      });
     });
   });
 
@@ -322,7 +338,9 @@ describe('KookCommandHandler', () => {
         }),
       );
 
-      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Alice']);
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Alice'], {
+        priority: 'interactive',
+      });
       expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-1', 'm-2']);
 
       const stored = h.rosterStore.findByAccountId('account.alice');
@@ -337,7 +355,7 @@ describe('KookCommandHandler', () => {
       expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
         CHANNEL_ID,
         expect.stringContaining('Alice'),
-        'msg-add-1',
+        { replyMsgId: 'msg-add-1' },
       );
       expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('阿丽 队长');
     });
@@ -429,7 +447,7 @@ describe('KookCommandHandler', () => {
       expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
         CHANNEL_ID,
         expect.stringContaining('!pubg add'),
-        'msg-add-empty',
+        { tempTargetId: 'user-1' },
       );
     });
   });
@@ -574,7 +592,9 @@ describe('KookCommandHandler', () => {
         makeEvent({ author_id: 'user-2', msg_id: 'msg-b-noalias', content: '!pubg bind Alice' }),
       );
 
-      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('kakao', ['account.alice']);
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('kakao', ['account.alice'], {
+        priority: 'interactive',
+      });
       expect(upsertSpy).toHaveBeenCalledWith({
         accountId: 'account.alice',
         pubgName: 'Alice',
@@ -591,7 +611,7 @@ describe('KookCommandHandler', () => {
       expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
         CHANNEL_ID,
         expect.stringContaining('已基线化 2 场历史对局'),
-        'msg-b-noalias',
+        { replyMsgId: 'msg-b-noalias' },
       );
     });
 
@@ -620,8 +640,12 @@ describe('KookCommandHandler', () => {
         makeEvent({ author_id: 'user-5', msg_id: 'msg-b-fb', content: '!pubg bind Bob' }),
       );
 
-      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('kakao', ['account.bob-old']);
-      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['Bob']);
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('kakao', ['account.bob-old'], {
+        priority: 'interactive',
+      });
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['Bob'], {
+        priority: 'interactive',
+      });
       expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-bob-gap']);
 
       const bob = h.rosterStore.findByAccountId('account.bob-new');
@@ -684,7 +708,9 @@ describe('KookCommandHandler', () => {
         }),
       );
 
-      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Charlie']);
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Charlie'], {
+        priority: 'interactive',
+      });
       expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-c1', 'm-c2']);
 
       const charlie = h.rosterStore.findByAccountId('account.charlie');
@@ -695,7 +721,7 @@ describe('KookCommandHandler', () => {
       expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
         CHANNEL_ID,
         expect.stringContaining('Charlie'),
-        'msg-b-new',
+        { replyMsgId: 'msg-b-new' },
       );
     });
 
@@ -878,7 +904,9 @@ describe('KookCommandHandler', () => {
         makeEvent({ author_id: 'user-1', msg_id: 'msg-last-self', content: '!pubg last' }),
       );
 
-      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.alice']);
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.alice'], {
+        priority: 'interactive',
+      });
       expect(h.rosterStore.findByAccountId('account.alice')?.pubgName).toBe('AliceNew');
       expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-latest-1', 'steam', {
         force: true,
@@ -915,7 +943,9 @@ describe('KookCommandHandler', () => {
         makeEvent({ author_id: 'user-9', msg_id: 'msg-last-bob', content: '!pubg last Bob' }),
       );
 
-      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Bob']);
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Bob'], {
+        priority: 'interactive',
+      });
       expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-bob-99', 'steam', {
         force: true,
         focusAccountId: 'account.bob',
@@ -949,7 +979,9 @@ describe('KookCommandHandler', () => {
         makeEvent({ msg_id: 'msg-last-tracked', content: '!pubg last AliceOld' }),
       );
 
-      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.alice']);
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.alice'], {
+        priority: 'interactive',
+      });
       expect(h.rosterStore.findByAccountId('account.alice')?.pubgName).toBe('AliceRenamed');
       expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-alice-1', 'steam', {
         force: true,
@@ -973,8 +1005,12 @@ describe('KookCommandHandler', () => {
         makeEvent({ msg_id: 'msg-last-fb', content: '!pubg last Bob' }),
       );
 
-      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.bob']);
-      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Bob']);
+      expect(h.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.bob'], {
+        priority: 'interactive',
+      });
+      expect(h.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Bob'], {
+        priority: 'interactive',
+      });
       expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-fallback-1', 'steam', {
         force: true,
         focusAccountId: 'account.bob-v2',
@@ -1205,7 +1241,7 @@ describe('KookCommandHandler', () => {
       expect(h.kookClient.sendChannelMessage).toHaveBeenCalledWith(
         CHANNEL_ID,
         expect.stringContaining('暂无已统计的对局记录'),
-        'msg-t2',
+        { replyMsgId: 'msg-t2' },
       );
 
       // 3. Service omitted -> replies with disabled message
@@ -1216,7 +1252,7 @@ describe('KookCommandHandler', () => {
       expect(disabledHarness.kookClient.sendChannelMessage).toHaveBeenCalledWith(
         CHANNEL_ID,
         expect.stringContaining('暂未启用'),
-        'msg-t3',
+        { replyMsgId: 'msg-t3' },
       );
     });
   });
@@ -1498,13 +1534,13 @@ describe('KookCommandHandler', () => {
         1,
         CHANNEL_ID,
         expect.stringContaining('503'),
-        'msg-err-1',
+        { replyMsgId: 'msg-err-1' },
       );
       expect(h.kookClient.sendChannelMessage).toHaveBeenNthCalledWith(
         2,
         CHANNEL_ID,
         expect.stringContaining('指令执行失败'),
-        'msg-err-proc',
+        { replyMsgId: 'msg-err-proc' },
       );
     });
 
@@ -1534,8 +1570,8 @@ describe('KookCommandHandler', () => {
     it('type-checks cleanly with real AppConfig, pino logger, concrete class types, and KookWsClient onEvent without casts', async () => {
       const db = openDatabase(':memory:');
       openDbs.push(db);
-      const rosterStore = new RosterStore(db);
-      const matchStore = new MatchStore(db);
+      const rosterStore = new RosterStore(db, CHANNEL_ID);
+      const matchStore = new MatchStore(db, CHANNEL_ID);
       const pinoLogger = pino({ level: 'silent' });
 
       const appConfig: AppConfig = {
@@ -1566,6 +1602,21 @@ describe('KookCommandHandler', () => {
         updateCheckRepo: 'Lord2333/KookPUBGBot',
         updateCheckBranch: 'main',
         updateCheckIntervalHours: 6,
+        channelsFilePath: './data/channels.json',
+        configMasterKey: null,
+        superAdminKookIds: [],
+        selfServeOnboardingEnabled: true,
+        selfServeOnboardingExplicit: false,
+        inviteCodeRequired: false,
+        llmAllowPrivateUrl: undefined,
+        dynamicAllowDefaultPubgKey: false,
+        dynamicAllowDefaultLlm: false,
+        maxActiveChannels: 8,
+        minPollIntervalSec: 30,
+        telemetryConcurrency: 1,
+        renderTimeoutMs: 20_000,
+        renderMaxQueueSize: 50,
+        browserMaxRendersBeforeRecycle: 50,
       };
 
       const pubgClientStub: Pick<PubgClient, 'fetchPlayersByNames' | 'fetchPlayersByIds'> = {
@@ -1681,5 +1732,333 @@ describe('KookCommandHandler', () => {
       expect(replyAddOk).toContain('\\(met\\)all\\(met\\)');
       expect(replyAddOk).toContain('\\*\\*vip\\*\\*');
     });
+  });
+});
+
+describe('detectPublicKeyLeak & MultiChannelCommandRouter (RF-4)', () => {
+  const openDbs: DatabaseSync[] = [];
+
+  afterEach(() => {
+    while (openDbs.length > 0) {
+      openDbs.pop()!.close();
+    }
+  });
+
+  const FAKE_JWT =
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJsZWFrZWQta2V5In0.signatureValue123456';
+  const FAKE_SK = 'sk-leakedOpenAiKeyValue1234567890';
+
+  function makeFakeRuntime(db: DatabaseSync, channelId: string, overrides?: {
+    source?: 'file' | 'legacy_env' | 'dynamic';
+    interactionMode?: 'interactive' | 'push_only';
+    adviceMode?: 'rules' | 'llm' | 'off';
+    adminKookIds?: string[];
+    llmCircuitState?: 'closed' | 'open' | 'half_open';
+    pubgKeyFingerprint?: string;
+    pubgPlatform?: PubgPlatform;
+  }): {
+    runtime: ChannelRuntimeLike;
+    rosterStore: RosterStore;
+    matchStore: MatchStore;
+    resetHealthError: ReturnType<typeof vi.fn>;
+    pubgClient: {
+      fetchPlayersByNames: ReturnType<typeof vi.fn>;
+      fetchPlayersByIds: ReturnType<typeof vi.fn>;
+      checkApiStatus: ReturnType<typeof vi.fn>;
+    };
+  } {
+    const rosterStore = new RosterStore(db, channelId);
+    const matchStore = new MatchStore(db, channelId);
+    const llmSettingsStore = new LlmSettingsStore(db, channelId);
+    const resetHealthError = vi.fn();
+    const source = overrides?.source ?? 'dynamic';
+    const adviceMode = overrides?.adviceMode ?? 'rules';
+    const pubgKeyFingerprint = overrides?.pubgKeyFingerprint ?? 'a1b2c3d4e5f6';
+    const pubgClient = {
+      fetchPlayersByNames: vi.fn(async () => []),
+      fetchPlayersByIds: vi.fn(async () => []),
+      checkApiStatus: vi.fn(async () => ({
+        ok: true,
+        latencyMs: 88,
+        httpStatus: 200,
+        proxyEnabled: false,
+      })),
+    };
+
+    const runtime: ChannelRuntimeLike = {
+      channelId,
+      config: {
+        channelId,
+        source,
+        enabled: true,
+        interactionMode: overrides?.interactionMode ?? 'interactive',
+        pubgPlatform: overrides?.pubgPlatform ?? 'steam',
+        pubgApiKey: 'super-secret-raw-pubg-key-do-not-expose',
+        pubgRateLimitRpm: 10,
+        adminKookIds: overrides?.adminKookIds ?? ['ch-admin-1'],
+        pollIntervalSec: 120,
+        pollSchedule: [],
+        pollActiveIdleMinutes: 26,
+        maxMatchAgeMinutes: 60,
+        includeIbr: true,
+        includeArcade: false,
+        includeCustom: false,
+        dailySummaryEnabled: true,
+        timezone: 'Asia/Shanghai',
+        adviceMode,
+        ...(adviceMode === 'llm'
+          ? {
+              llm: {
+                baseUrl: 'https://relay.example.com/v1',
+                apiKey: 'sk-super-secret-raw-llm-key',
+                model: 'deepseek-chat',
+                scope: 'both' as const,
+                style: 'balanced' as const,
+                timeoutMs: 15_000,
+                maxRetries: 1,
+                allowPrivateUrl: false,
+              },
+            }
+          : {}),
+        seedPlayers: [],
+      },
+      pubgKeyFingerprint,
+      rosterStore,
+      matchStore,
+      dailyStatsStore: {},
+      llmSettingsStore,
+      pubgClient,
+      matchProcessor: {
+        processMatch: vi.fn(async (matchId: string) => ({
+          matchId,
+          pushedRosters: 1,
+          failedRosters: 0,
+        })),
+      },
+      poller: {
+        bootstrapPlayerMatches: vi.fn((ids: string[]) => matchStore.baselineMatches(ids)),
+      },
+      llmCircuitBreaker:
+        adviceMode === 'llm'
+          ? {
+              getState: () => ({
+                state: overrides?.llmCircuitState ?? 'open',
+                consecutiveFailures: 3,
+                openedAtMs: 1_000,
+                cooldownRemainingMs: 500_000,
+              }),
+              reset: vi.fn(),
+            }
+          : null,
+      getHealthSnapshot: () => ({
+        status: 'running',
+        source,
+        activePlayers: rosterStore.listActive().length,
+        pushedCount: matchStore.getStats().pushedCount,
+        pubgKeyFingerprint,
+        adviceMode,
+        lastError: null,
+      }),
+      resetHealthError,
+    };
+
+    return { runtime, rosterStore, matchStore, resetHealthError, pubgClient };
+  }
+
+  function makeRouterHarness(runtimes: ChannelRuntimeLike[], awaitingUsers: Set<string> = new Set()) {
+    const map = new Map(runtimes.map((r) => [r.channelId, r]));
+    const restClient = {
+      sendChannelMessage: vi.fn(
+        async (
+          _channelId: string,
+          _content: string,
+          _options?: string | { quoteMsgId?: string; replyMsgId?: string; tempTargetId?: string },
+        ) => ({ msgId: 'msg-out-1' }),
+      ),
+      deleteChannelMessage: vi.fn(async (_msgId: string) => {}),
+    };
+    const onboardingWizard = {
+      handleGuildJoined: vi.fn(async () => {}),
+      handleSetupCommand: vi.fn(async () => {}),
+      handleDirectMessage: vi.fn(async () => {}),
+      handleButtonClick: vi.fn(async () => {}),
+      handleAdminCommand: vi.fn(async () => {}),
+      isUserAwaitingKey: vi.fn((userId: string) => awaitingUsers.has(userId)),
+    };
+    const channelManager: ChannelManagerLike = {
+      getChannel: (id) => map.get(id),
+      listChannels: () => [...map.values()],
+      getActiveChannelCount: () => map.size,
+      getMaxActiveChannels: () => 8,
+      isFileManagedChannel: () => false,
+      getChannelSource: (id) => map.get(id)?.config.source ?? null,
+      upsertDynamicChannel: vi.fn(async () => null),
+      disableDynamicChannel: vi.fn(async () => {}),
+      removeDynamicChannel: vi.fn(async () => {}),
+      getGlobalHealthSummary: () => ({
+        activeChannels: map.size,
+        maxActiveChannels: 8,
+        totalTrackedPlayers: 0,
+        channels: [],
+      }),
+    };
+    const logger = createSilentLogger();
+    const router = new MultiChannelCommandRouter({
+      channelManager,
+      restClient,
+      onboardingWizard,
+      superAdminKookIds: ['super-admin-1'],
+      logger,
+    });
+    return { router, restClient, onboardingWizard, logger };
+  }
+
+  it('detects key-like !pubg subcommands, !pubg with JWT/sk-, and bare JWT/sk- only when user is awaiting a key', () => {
+    expect(detectPublicKeyLeak('!pubg set-key abc', false)).toBe('pubg_key_subcommand');
+    expect(detectPublicKeyLeak('!PUBG setkey abc', false)).toBe('pubg_key_subcommand');
+    expect(detectPublicKeyLeak('!pubg apikey abc', false)).toBe('pubg_key_subcommand');
+    expect(detectPublicKeyLeak('!pubg key abc', false)).toBe('pubg_key_subcommand');
+    expect(detectPublicKeyLeak(`!pubg add ${FAKE_JWT}`, false)).toBe('pubg_secret_token');
+    expect(detectPublicKeyLeak(`!pubg ai ${FAKE_SK}`, false)).toBe('pubg_secret_token');
+    expect(detectPublicKeyLeak(FAKE_JWT, false)).toBeNull();
+    expect(detectPublicKeyLeak(FAKE_SK, false)).toBeNull();
+    expect(detectPublicKeyLeak(FAKE_JWT, true)).toBe('wizard_bare_secret');
+    expect(detectPublicKeyLeak(FAKE_SK, true)).toBe('wizard_bare_secret');
+    expect(detectPublicKeyLeak('hello world', true)).toBeNull();
+  });
+
+  it('intercepts public channel key leaks BEFORE channel lookup, deletes message, never logs content, and sends temp warning even if delete fails', async () => {
+    const h = makeRouterHarness([], new Set(['awaiting-user']));
+
+    // 1. !pubg set-key in an unregistered channel
+    await h.router.handleEvent(
+      makeEvent({
+        target_id: 'unregistered-chan',
+        author_id: 'random-user',
+        msg_id: 'msg-leak-1',
+        content: `!pubg set-key ${FAKE_JWT}`,
+      }),
+    );
+    expect(h.restClient.deleteChannelMessage).toHaveBeenCalledWith('msg-leak-1');
+    expect(h.restClient.sendChannelMessage).toHaveBeenCalledWith(
+      'unregistered-chan',
+      PUBLIC_KEY_LEAK_WARNING,
+      { tempTargetId: 'random-user' },
+    );
+
+    // 2. Bare sk- key from active wizard user in ANY GROUP channel, even when deleteChannelMessage rejects
+    h.restClient.deleteChannelMessage.mockRejectedValueOnce(new Error('missing manage_messages'));
+    await h.router.handleEvent(
+      makeEvent({
+        target_id: 'another-unregistered-chan',
+        author_id: 'awaiting-user',
+        msg_id: 'msg-leak-2',
+        content: FAKE_SK,
+      }),
+    );
+    expect(h.restClient.deleteChannelMessage).toHaveBeenCalledWith('msg-leak-2');
+    expect(h.restClient.sendChannelMessage).toHaveBeenLastCalledWith(
+      'another-unregistered-chan',
+      PUBLIC_KEY_LEAK_WARNING,
+      { tempTargetId: 'awaiting-user' },
+    );
+
+    // 3. Ensure raw secrets NEVER appear in any log call
+    const allLogs = JSON.stringify([
+      ...h.logger.info.mock.calls,
+      ...h.logger.warn.mock.calls,
+      ...h.logger.error.mock.calls,
+      ...h.logger.debug.mock.calls,
+    ]);
+    expect(allLogs).not.toContain(FAKE_JWT);
+    expect(allLogs).not.toContain(FAKE_SK);
+  });
+
+  it('routes self_joined_guild, message_btn_click, PERSON admin/dm, GROUP setup, and ignores unregistered or push_only channels', async () => {
+    const db = openDatabase(':memory:');
+    openDbs.push(db);
+    const pushOnly = makeFakeRuntime(db, 'chan-push-only', { interactionMode: 'push_only' });
+    const h = makeRouterHarness([pushOnly.runtime]);
+
+    await h.router.handleEvent({
+      ...makeEvent({ type: 255, content: '', target_id: '' }),
+      extra: { type: 'self_joined_guild', body: { guild_id: 'g-1' } },
+    });
+    expect(h.onboardingWizard.handleGuildJoined).toHaveBeenCalledTimes(1);
+
+    await h.router.handleEvent({
+      ...makeEvent({ type: 255, content: '', target_id: '' }),
+      extra: { type: 'message_btn_click', body: { user_id: 'u-1', value: 'w:abcd1234:s1:cancel' } },
+    });
+    expect(h.onboardingWizard.handleButtonClick).toHaveBeenCalledTimes(1);
+
+    await h.router.handleEvent(makeEvent({ channel_type: 'PERSON', content: '!pubg admin channels' }));
+    expect(h.onboardingWizard.handleAdminCommand).toHaveBeenCalledTimes(1);
+
+    await h.router.handleEvent(makeEvent({ channel_type: 'PERSON', content: '!pubg config' }));
+    expect(h.onboardingWizard.handleDirectMessage).toHaveBeenCalledTimes(1);
+
+    await h.router.handleEvent(makeEvent({ target_id: 'unregistered-chan', content: '!pubg setup' }));
+    expect(h.onboardingWizard.handleSetupCommand).toHaveBeenCalledTimes(1);
+
+    await h.router.handleEvent(makeEvent({ target_id: 'unregistered-chan', content: '!pubg list' }));
+    await h.router.handleEvent(makeEvent({ target_id: 'chan-push-only', content: '!pubg list' }));
+    expect(h.restClient.sendChannelMessage).not.toHaveBeenCalled();
+  });
+
+  it('isolates channels, enforces superAdmin bypass, resets health on resume, guides dynamic !pubg ai to !pubg config, and shows fingerprint/circuit in status', async () => {
+    const db = openDatabase(':memory:');
+    openDbs.push(db);
+    const chA = makeFakeRuntime(db, 'chan-a', {
+      source: 'dynamic',
+      adviceMode: 'rules',
+      adminKookIds: ['admin-a'],
+      pubgKeyFingerprint: 'fp000000aaaa',
+    });
+    const chB = makeFakeRuntime(db, 'chan-b', {
+      source: 'file',
+      adviceMode: 'llm',
+      adminKookIds: ['admin-b'],
+      llmCircuitState: 'open',
+      pubgKeyFingerprint: 'fp000000bbbb',
+    });
+    chA.rosterStore.upsertPlayer({ accountId: 'acc-a', pubgName: 'PlayerA' });
+    chB.rosterStore.upsertPlayer({ accountId: 'acc-b', pubgName: 'PlayerB' });
+    chA.matchStore.setAutoPushPaused(true);
+
+    const h = makeRouterHarness([chA.runtime, chB.runtime]);
+
+    // Channel isolation on !pubg list
+    await h.router.handleEvent(makeEvent({ target_id: 'chan-a', msg_id: 'm1', content: '!pubg list' }));
+    await h.router.handleEvent(makeEvent({ target_id: 'chan-b', msg_id: 'm2', content: '!pubg list' }));
+    expect(h.restClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('PlayerA');
+    expect(h.restClient.sendChannelMessage.mock.calls[0]?.[1]).not.toContain('PlayerB');
+    expect(h.restClient.sendChannelMessage.mock.calls[1]?.[1]).toContain('PlayerB');
+    expect(h.restClient.sendChannelMessage.mock.calls[1]?.[1]).not.toContain('PlayerA');
+
+    // super-admin-1 bypasses adminKookIds on chan-a and !pubg resume clears health error
+    await h.router.handleEvent(
+      makeEvent({ target_id: 'chan-a', author_id: 'super-admin-1', msg_id: 'm3', content: '!pubg resume' }),
+    );
+    expect(chA.matchStore.isAutoPushPaused()).toBe(false);
+    expect(chA.resetHealthError).toHaveBeenCalledTimes(1);
+
+    // Dynamic channel !pubg ai (rules mode) guides user to DM !pubg config chan-a
+    await h.router.handleEvent(
+      makeEvent({ target_id: 'chan-a', author_id: 'admin-a', msg_id: 'm4', content: '!pubg ai' }),
+    );
+    expect(h.restClient.sendChannelMessage.mock.calls[3]?.[1]).toContain('!pubg config chan-a');
+
+    // !pubg status on chan-b shows source, key fingerprint, circuit state, uses tempTargetId, and never exposes raw keys
+    await h.router.handleEvent(
+      makeEvent({ target_id: 'chan-b', author_id: 'member-x', msg_id: 'm5', content: '!pubg status' }),
+    );
+    const [, statusText, statusOpts] = h.restClient.sendChannelMessage.mock.calls[4]!;
+    expect(statusOpts).toEqual({ tempTargetId: 'member-x' });
+    expect(statusText).toContain('`file`');
+    expect(statusText).toContain('fp:fp000000bbbb');
+    expect(statusText).toContain('`open`');
+    expect(statusText).not.toContain('super-secret-raw-pubg-key');
+    expect(statusText).not.toContain('sk-super-secret-raw-llm-key');
   });
 });

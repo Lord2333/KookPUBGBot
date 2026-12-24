@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RuleBasedAdviceProvider } from '../../src/advice/rule-provider.js';
 import type { AppConfig } from '../../src/config/env.js';
 import type { KookRestClient } from '../../src/kook/rest-client.js';
-import type { PubgClient } from '../../src/pubg/client.js';
+import { PubgApiError, type PubgClient } from '../../src/pubg/client.js';
+import { PubgReadCache } from '../../src/pubg/match-cache.js';
 import type {
   PubgMatchDetail,
   PubgParticipant,
@@ -14,7 +15,7 @@ import type {
   PubgRoster,
 } from '../../src/pubg/types.js';
 import type { MatchReportViewModel } from '../../src/render/card-html.js';
-import type { PlaywrightCardRenderer } from '../../src/render/card-renderer.js';
+import type { PlaywrightCardRenderer, RenderJobOptions } from '../../src/render/card-renderer.js';
 import { DailyStatsStore } from '../../src/storage/daily-stats-store.js';
 import { openDatabase } from '../../src/storage/db.js';
 import { MatchStore } from '../../src/storage/match-store.js';
@@ -27,6 +28,7 @@ import {
   type PipelineLogger,
 } from '../../src/pipeline/match-processor.js';
 import { MatchPoller, type MatchPollerOptions } from '../../src/pipeline/poller.js';
+import { TelemetrySemaphore } from '../../src/pipeline/telemetry-semaphore.js';
 
 const BASE_NOW_MS = Date.parse('2026-12-12T12:00:00.000Z');
 
@@ -258,9 +260,9 @@ describe('MatchProcessor & MatchPoller', () => {
   } {
     const db = openDatabase(':memory:');
     openDbs.push(db);
-    const rosterStore = new RosterStore(db, () => new Date(nowMs()).toISOString());
-    const matchStore = new MatchStore(db, nowMs);
-    const dailyStatsStore = new DailyStatsStore(db, () => new Date(nowMs()).toISOString());
+    const rosterStore = new RosterStore(db, 'channel-999', () => new Date(nowMs()).toISOString());
+    const matchStore = new MatchStore(db, 'channel-999', nowMs);
+    const dailyStatsStore = new DailyStatsStore(db, 'channel-999', () => new Date(nowMs()).toISOString());
     return { db, rosterStore, matchStore, dailyStatsStore };
   }
 
@@ -279,15 +281,19 @@ describe('MatchProcessor & MatchPoller', () => {
     const logger = createSilentLogger();
 
     const fetchPlayersByIds = vi.fn<
-      (platform: PubgPlatform, accountIds: string[]) => Promise<PubgPlayerSummary[]>
+      (
+        platform: PubgPlatform,
+        accountIds: string[],
+        options?: { priority?: 'interactive' | 'background' },
+      ) => Promise<PubgPlayerSummary[]>
     >(async () => []);
     const fetchMatch = vi.fn<(platform: PubgPlatform, matchId: string) => Promise<PubgMatchDetail>>();
     const openTelemetryStream = vi.fn<(url: string) => Promise<ReadableStream<Uint8Array>>>(
       async () => makeGzipTelemetryStream([]),
     );
-    const render = vi.fn<(vm: MatchReportViewModel) => Promise<Buffer>>(async () =>
-      Buffer.from('fake-png-bytes'),
-    );
+    const render = vi.fn<
+      (vm: MatchReportViewModel, options?: RenderJobOptions) => Promise<Buffer>
+    >(async () => Buffer.from('fake-png-bytes'));
     const uploadAsset = vi.fn<(png: Buffer, filename: string) => Promise<string>>(
       async (_png, filename) => `https://img.kookapp.cn/assets/${filename}`,
     );
@@ -1102,8 +1108,12 @@ describe('MatchProcessor & MatchPoller', () => {
       candidateMatches: 3,
       pushedReports: 1,
     });
-    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.steam1']);
-    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledWith('kakao', ['account.kakao1']);
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.steam1'], {
+      priority: 'background',
+    });
+    expect(h.mocks.fetchPlayersByIds).toHaveBeenCalledWith('kakao', ['account.kakao1'], {
+      priority: 'background',
+    });
     expect(h.matchStore.isMatchFullyDone('match-tdm-skip')).toBe(true);
     expect(h.matchStore.isMatchFullyDone('match-bad-fetch')).toBe(false);
     expect(h.matchStore.isMatchFullyDone('match-midnight-ok')).toBe(true);
@@ -1280,6 +1290,22 @@ describe('MatchProcessor & MatchPoller', () => {
       updateCheckRepo: 'Lord2333/KookPUBGBot',
       updateCheckBranch: 'main',
       updateCheckIntervalHours: 6,
+      channelsFilePath: './data/channels.json',
+      configMasterKey: null,
+      superAdminKookIds: [],
+      selfServeOnboardingEnabled: false,
+      selfServeOnboardingExplicit: false,
+      inviteCodeRequired: false,
+      llmAllowPrivateUrl: undefined,
+      dynamicAllowDefaultPubgKey: false,
+      dynamicAllowDefaultLlm: false,
+      maxActiveChannels: 8,
+      minPollIntervalSec: 30,
+      telemetryConcurrency: 1,
+      renderTimeoutMs: 20_000,
+      renderMaxQueueSize: 50,
+      browserMaxRendersBeforeRecycle: 50,
+      systemNotifyChannelId: 'channel-1',
     };
 
     const pubgClientStub: Pick<
@@ -1305,7 +1331,10 @@ describe('MatchProcessor & MatchPoller', () => {
       adviceProvider: new RuleBasedAdviceProvider(),
       cardRenderer: rendererStub,
       kookClient: kookStub,
-      config: sampleAppConfig,
+      config: {
+        ...sampleAppConfig,
+        kookChannelId: sampleAppConfig.kookChannelId!,
+      },
       logger: pinoLogger,
       nowMs: () => BASE_NOW_MS,
     });
@@ -1772,6 +1801,272 @@ describe('MatchProcessor & MatchPoller', () => {
     vi.setSystemTime(Date.now() + 26 * 60_000);
     await scheduled.poller.pollOnce();
     expect(onSessionIdleScheduled).not.toHaveBeenCalled();
+  });
+
+  it('wraps TelemetrySemaphore.run() inside PubgReadCache.getOrExtractTelemetry() so cache hits and Single-Flight waiters consume zero slots and degraded telemetry is never cached (RF-3 & RF-7)', async () => {
+    const db = openDatabase(':memory:');
+    openDbs.push(db);
+    const matchCache = new PubgReadCache({ nowMs: () => BASE_NOW_MS });
+    const semaphore = new TelemetrySemaphore(1);
+    const semaphoreRunSpy = vi.spyOn(semaphore, 'run');
+
+    const streamGate = createDeferred<ReadableStream<Uint8Array>>();
+    const fetchMatch = vi.fn(async () =>
+      makeMatchDetail({
+        matchId: 'match-cache-nest',
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-shared',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+    let telemetryCalls = 0;
+    const openTelemetryStream = vi.fn(async () => {
+      telemetryCalls += 1;
+      if (telemetryCalls === 1) {
+        return streamGate.promise;
+      }
+      return makeGzipTelemetryStream([]);
+    });
+    const render = vi.fn(async (_vm: MatchReportViewModel, _opts?: RenderJobOptions) =>
+      Buffer.from('png'),
+    );
+    const kookClient = {
+      uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+      sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+    };
+
+    const mkProcessor = (channelId: string, alias: string) => {
+      const rosterStore = new RosterStore(db, channelId);
+      rosterStore.upsertPlayer({
+        accountId: 'account.alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+        displayName: alias,
+      });
+      return new MatchProcessor({
+        rosterStore,
+        matchStore: new MatchStore(db, channelId, () => BASE_NOW_MS),
+        dailyStatsStore: new DailyStatsStore(db, channelId),
+        pubgClient: { fetchMatch, openTelemetryStream },
+        matchCache,
+        telemetrySemaphore: semaphore,
+        adviceProvider: new RuleBasedAdviceProvider(),
+        cardRenderer: { render },
+        kookClient,
+        config: {
+          kookChannelId: channelId,
+          includeArcade: false,
+          includeCustom: false,
+          maxMatchAgeMinutes: 60,
+          timezone: 'Asia/Shanghai',
+        },
+        logger: createSilentLogger(),
+        nowMs: () => BASE_NOW_MS,
+      });
+    };
+
+    const procA = mkProcessor('ch-a', '阿丽');
+    const procB = mkProcessor('ch-b', '小丽');
+
+    const pA = procA.processMatch('match-cache-nest', 'steam');
+    const pB = procB.processMatch('match-cache-nest', 'steam');
+
+    // Allow microtasks to reach telemetry extraction
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    // Both channels coalesced into 1 Single-Flight call => semaphore.run entered only ONCE
+    expect(semaphoreRunSpy).toHaveBeenCalledTimes(1);
+    expect(fetchMatch).toHaveBeenCalledTimes(1);
+    expect(openTelemetryStream).toHaveBeenCalledTimes(1);
+
+    // Resolve with corrupt stream -> degraded result must NOT be cached
+    streamGate.resolve(makeRawStream('{bad-json'));
+    const [resA, resB] = await Promise.all([pA, pB]);
+    expect(resA.pushedRosters).toBe(1);
+    expect(resB.pushedRosters).toBe(1);
+    expect(render.mock.calls[0]![0].telemetryDegraded).toBe(true);
+    expect(render.mock.calls[1]![0].telemetryDegraded).toBe(true);
+    expect(matchCache.getStats().telemetrySize).toBe(0);
+
+    // Next forced call retries telemetry extraction, succeeds, and caches it
+    const procC = mkProcessor('ch-c', '丽姐');
+    await procC.processMatch('match-cache-nest', 'steam', { force: true });
+    expect(openTelemetryStream).toHaveBeenCalledTimes(2);
+    expect(semaphoreRunSpy).toHaveBeenCalledTimes(2);
+    expect(matchCache.getStats().telemetrySize).toBe(1);
+
+    // Subsequent call hits L2 cache => ZERO additional semaphore slots consumed!
+    await procC.processMatch('match-cache-nest', 'steam', { force: true });
+    expect(openTelemetryStream).toHaveBeenCalledTimes(2);
+    expect(semaphoreRunSpy).toHaveBeenCalledTimes(2);
+    expect(render).toHaveBeenNthCalledWith(4, expect.any(Object), {
+      priority: 'high',
+      channelId: 'ch-c',
+    });
+    expect(render).toHaveBeenNthCalledWith(1, expect.any(Object), {
+      priority: 'normal',
+      channelId: expect.stringMatching(/^ch-[ab]$/),
+    });
+  });
+
+  it('catches unexpected adviceProvider errors, emits empty advices, and reports KOOK push success/error callbacks', async () => {
+    const { rosterStore, matchStore } = createStores();
+    rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+    const logger = createSilentLogger();
+    const onKookPushSuccess = vi.fn();
+    const onKookPushError = vi.fn();
+    const render = vi.fn(async (_vm: MatchReportViewModel, _opts?: RenderJobOptions) =>
+      Buffer.from('png'),
+    );
+    const sendChannelImage = vi
+      .fn<() => Promise<{ msgId: string }>>()
+      .mockRejectedValueOnce(new Error('KOOK 500'))
+      .mockResolvedValueOnce({ msgId: 'msg-ok' });
+
+    const processor = new MatchProcessor({
+      rosterStore,
+      matchStore,
+      pubgClient: {
+        fetchMatch: vi.fn(async () => makeMatchDetail({ matchId: 'match-adv-err', telemetryUrl: null })),
+        openTelemetryStream: vi.fn(),
+      },
+      adviceProvider: {
+        name: 'broken-custom',
+        generate: vi.fn(async () => {
+          throw new Error('custom advice crash Bearer secret_token_123');
+        }),
+      },
+      cardRenderer: { render },
+      kookClient: {
+        uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+        sendChannelImage,
+      },
+      onKookPushSuccess,
+      onKookPushError,
+      config: {
+        kookChannelId: 'channel-999',
+        includeArcade: false,
+        includeCustom: false,
+        maxMatchAgeMinutes: 60,
+        timezone: 'Asia/Shanghai',
+      },
+      logger,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const first = await processor.processMatch('match-adv-err', 'steam', { force: true });
+    expect(first.failedRosters).toBe(1);
+    expect(render.mock.calls[0]![0].advices).toEqual([]);
+    expect(logger.warn).toHaveBeenCalled();
+    expect(onKookPushError).toHaveBeenCalledTimes(1);
+    expect(onKookPushSuccess).not.toHaveBeenCalled();
+
+    const second = await processor.processMatch('match-adv-err', 'steam', { force: true });
+    expect(second.pushedRosters).toBe(1);
+    expect(onKookPushSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies exponential 15m->30m->60m auth cooldown on 401/403, honors beforePollSync & initialJitterMs, and resets immediately on resetAuthCooldown()', async () => {
+    vi.useFakeTimers();
+    let now = BASE_NOW_MS;
+    const { rosterStore, matchStore } = createStores(() => now);
+    rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+
+    const onAuthError = vi.fn();
+    const onAuthRecovered = vi.fn();
+    const beforePollSync = vi.fn<() => Promise<void>>().mockRejectedValueOnce(new Error('sync retry'));
+    const fetchPlayersByIds = vi
+      .fn<() => Promise<PubgPlayerSummary[]>>()
+      .mockRejectedValueOnce(new PubgApiError('Unauthorized', 401, 'https://api.pubg.com'))
+      .mockRejectedValueOnce(new PubgApiError('Forbidden', 403, 'https://api.pubg.com'))
+      .mockRejectedValueOnce(new PubgApiError('Unauthorized', 401, 'https://api.pubg.com'))
+      .mockResolvedValueOnce([]);
+
+    const poller = new MatchPoller({
+      rosterStore,
+      matchStore,
+      pubgClient: { fetchPlayersByIds },
+      matchProcessor: { processMatch: vi.fn() },
+      pollIntervalSec: 120,
+      beforePollSync,
+      onAuthError,
+      onAuthRecovered,
+      initialJitterMs: 5_000,
+      logger: createSilentLogger(),
+      nowMs: () => now,
+      runImmediatelyOnStart: true,
+    });
+    activePollers.push(poller);
+
+    // beforePollSync failure skips poll cleanly without calling PUBG /players
+    await poller.pollOnce();
+    expect(beforePollSync).toHaveBeenCalledTimes(1);
+    expect(fetchPlayersByIds).not.toHaveBeenCalled();
+
+    // 1st 401 => 15m cooldown
+    beforePollSync.mockResolvedValue(undefined);
+    await poller.pollOnce();
+    expect(onAuthError).toHaveBeenCalledTimes(1);
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(1);
+
+    now += 14 * 60_000;
+    await poller.pollOnce();
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(1);
+
+    // After 15m => 2nd 403 => 30m cooldown
+    now += 60_000;
+    await poller.pollOnce();
+    expect(onAuthError).toHaveBeenCalledTimes(2);
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(2);
+
+    now += 29 * 60_000;
+    await poller.pollOnce();
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(2);
+
+    // After 30m => 3rd 401 => 60m cooldown
+    now += 60_000;
+    await poller.pollOnce();
+    expect(onAuthError).toHaveBeenCalledTimes(3);
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(3);
+
+    now += 59 * 60_000;
+    await poller.pollOnce();
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(3);
+
+    // After 60m => natural probe succeeds and triggers onAuthRecovered
+    now += 60_000;
+    await poller.pollOnce();
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(4);
+    expect(onAuthRecovered).toHaveBeenCalledTimes(1);
+
+    // Another 401 followed by manual resetAuthCooldown() immediately clears cooldown without waiting 15m
+    fetchPlayersByIds
+      .mockRejectedValueOnce(new PubgApiError('Unauthorized', 401, 'https://api.pubg.com'))
+      .mockResolvedValueOnce([]);
+    await poller.pollOnce();
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(5);
+    await poller.pollOnce();
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(5);
+    poller.resetAuthCooldown();
+    await poller.pollOnce();
+    expect(fetchPlayersByIds).toHaveBeenCalledTimes(6);
+
+    // initialJitterMs delays start poll and stop() cancels pending jitter timer cleanly
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      poller.start();
+      expect(fetchPlayersByIds).toHaveBeenCalledTimes(6);
+      await vi.advanceTimersByTimeAsync(2_499);
+      expect(fetchPlayersByIds).toHaveBeenCalledTimes(6);
+      await poller.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      randomSpy.mockRestore();
+    }
   });
 });
 

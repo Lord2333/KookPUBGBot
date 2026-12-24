@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { GlobalMetaStore } from './global-meta-store.js';
 import { withTransaction } from './db.js';
 
 export type MatchStatus =
@@ -25,7 +26,6 @@ export const DEFAULT_MAX_RETRIES = 3;
 
 const AUTO_PUSH_PAUSED_KEY = 'auto_push_paused';
 const LAST_POLL_AT_KEY = 'last_poll_at';
-const LAST_NOTIFIED_VERSION_KEY = 'last_notified_version';
 
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set<MatchStatus>([
   'pushed',
@@ -46,10 +46,21 @@ interface RosterRetryRow {
 }
 
 export class MatchStore {
+  readonly channelId: string;
+  private readonly globalMeta: GlobalMetaStore;
+
   constructor(
     private readonly db: DatabaseSync,
+    channelId: string,
     private readonly nowMs: () => number = () => Date.now(),
-  ) {}
+  ) {
+    const normalized = channelId.trim();
+    if (!normalized) {
+      throw new Error('MatchStore requires a non-empty channelId');
+    }
+    this.channelId = normalized;
+    this.globalMeta = new GlobalMetaStore(db);
+  }
 
   private currentIso(): string {
     return new Date(this.nowMs()).toISOString();
@@ -57,8 +68,10 @@ export class MatchStore {
 
   isMatchFullyDone(matchId: string): boolean {
     const rows = this.db
-      .prepare('SELECT roster_id, status FROM processed_matches WHERE match_id = ?')
-      .all(matchId) as unknown as MatchStatusRow[];
+      .prepare(
+        'SELECT roster_id, status FROM processed_matches WHERE channel_id = ? AND match_id = ?',
+      )
+      .all(this.channelId, matchId) as unknown as MatchStatusRow[];
 
     if (rows.length === 0) {
       return false;
@@ -79,12 +92,12 @@ export class MatchStore {
     return withTransaction(this.db, () => {
       const nowIso = this.currentIso();
       const stmt = this.db.prepare(
-        `INSERT OR IGNORE INTO processed_matches (match_id, roster_id, status, retry_count, last_error, updated_at)
-         VALUES (?, ?, 'baselined', 0, NULL, ?)`,
+        `INSERT OR IGNORE INTO processed_matches (channel_id, match_id, roster_id, status, retry_count, last_error, updated_at)
+         VALUES (?, ?, ?, 'baselined', 0, NULL, ?)`,
       );
       let inserted = 0;
       for (const matchId of matchIds) {
-        const res = stmt.run(matchId, SENTINEL_ROSTER_ID, nowIso);
+        const res = stmt.run(this.channelId, matchId, SENTINEL_ROSTER_ID, nowIso);
         inserted += Number(res.changes);
       }
       return inserted;
@@ -95,11 +108,11 @@ export class MatchStore {
     const nowIso = this.currentIso();
     this.db
       .prepare(
-        `INSERT INTO processed_matches (match_id, roster_id, status, retry_count, last_error, updated_at)
-         VALUES (?, ?, ?, 0, NULL, ?)
-         ON CONFLICT(match_id, roster_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at`,
+        `INSERT INTO processed_matches (channel_id, match_id, roster_id, status, retry_count, last_error, updated_at)
+         VALUES (?, ?, ?, ?, 0, NULL, ?)
+         ON CONFLICT(channel_id, match_id, roster_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at`,
       )
-      .run(matchId, SENTINEL_ROSTER_ID, reason, nowIso);
+      .run(this.channelId, matchId, SENTINEL_ROSTER_ID, reason, nowIso);
   }
 
   claimRosterMatch(
@@ -113,26 +126,28 @@ export class MatchStore {
 
     return withTransaction(this.db, () => {
       const sentinel = this.db
-        .prepare('SELECT 1 FROM processed_matches WHERE match_id = ? AND roster_id = ?')
-        .get(matchId, SENTINEL_ROSTER_ID);
+        .prepare(
+          'SELECT 1 FROM processed_matches WHERE channel_id = ? AND match_id = ? AND roster_id = ?',
+        )
+        .get(this.channelId, matchId, SENTINEL_ROSTER_ID);
       if (sentinel) {
         return false;
       }
 
       const existing = this.db
         .prepare(
-          'SELECT status, retry_count FROM processed_matches WHERE match_id = ? AND roster_id = ?',
+          'SELECT status, retry_count FROM processed_matches WHERE channel_id = ? AND match_id = ? AND roster_id = ?',
         )
-        .get(matchId, rosterId) as unknown as RosterRetryRow | undefined;
+        .get(this.channelId, matchId, rosterId) as unknown as RosterRetryRow | undefined;
 
       const nowIso = this.currentIso();
       if (!existing) {
         this.db
           .prepare(
-            `INSERT INTO processed_matches (match_id, roster_id, status, retry_count, last_error, updated_at)
-             VALUES (?, ?, 'processing', 0, NULL, ?)`,
+            `INSERT INTO processed_matches (channel_id, match_id, roster_id, status, retry_count, last_error, updated_at)
+             VALUES (?, ?, ?, 'processing', 0, NULL, ?)`,
           )
-          .run(matchId, rosterId, nowIso);
+          .run(this.channelId, matchId, rosterId, nowIso);
         return true;
       }
 
@@ -141,9 +156,9 @@ export class MatchStore {
           .prepare(
             `UPDATE processed_matches
              SET status = 'processing', updated_at = ?
-             WHERE match_id = ? AND roster_id = ?`,
+             WHERE channel_id = ? AND match_id = ? AND roster_id = ?`,
           )
-          .run(nowIso, matchId, rosterId);
+          .run(nowIso, this.channelId, matchId, rosterId);
         return true;
       }
 
@@ -158,12 +173,12 @@ export class MatchStore {
     const nowIso = this.currentIso();
     this.db
       .prepare(
-        `INSERT INTO processed_matches (match_id, roster_id, status, retry_count, last_error, updated_at)
-         VALUES (?, ?, 'pushed', 0, NULL, ?)
-         ON CONFLICT(match_id, roster_id) DO UPDATE
+        `INSERT INTO processed_matches (channel_id, match_id, roster_id, status, retry_count, last_error, updated_at)
+         VALUES (?, ?, ?, 'pushed', 0, NULL, ?)
+         ON CONFLICT(channel_id, match_id, roster_id) DO UPDATE
            SET status = 'pushed', last_error = NULL, updated_at = excluded.updated_at`,
       )
-      .run(matchId, rosterId, nowIso);
+      .run(this.channelId, matchId, rosterId, nowIso);
   }
 
   markFailedAttempt(
@@ -178,9 +193,9 @@ export class MatchStore {
     return withTransaction(this.db, () => {
       const existing = this.db
         .prepare(
-          'SELECT retry_count FROM processed_matches WHERE match_id = ? AND roster_id = ?',
+          'SELECT retry_count FROM processed_matches WHERE channel_id = ? AND match_id = ? AND roster_id = ?',
         )
-        .get(matchId, rosterId) as { retry_count: number } | undefined;
+        .get(this.channelId, matchId, rosterId) as { retry_count: number } | undefined;
 
       const nextRetryCount = (existing ? Number(existing.retry_count) : 0) + 1;
       const terminal = nextRetryCount >= maxRetries;
@@ -189,15 +204,15 @@ export class MatchStore {
 
       this.db
         .prepare(
-          `INSERT INTO processed_matches (match_id, roster_id, status, retry_count, last_error, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(match_id, roster_id) DO UPDATE
+          `INSERT INTO processed_matches (channel_id, match_id, roster_id, status, retry_count, last_error, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(channel_id, match_id, roster_id) DO UPDATE
              SET status = excluded.status,
                  retry_count = excluded.retry_count,
                  last_error = excluded.last_error,
                  updated_at = excluded.updated_at`,
         )
-        .run(matchId, rosterId, nextStatus, nextRetryCount, errorMessage, nowIso);
+        .run(this.channelId, matchId, rosterId, nextStatus, nextRetryCount, errorMessage, nowIso);
 
       return { retryCount: nextRetryCount, terminal };
     });
@@ -215,37 +230,39 @@ export class MatchStore {
       .prepare(
         `UPDATE processed_matches
          SET status = 'retry_pending', updated_at = ?
-         WHERE status = 'processing' AND updated_at <= ?`,
+         WHERE channel_id = ? AND status = 'processing' AND updated_at <= ?`,
       )
-      .run(nowIso, cutoffIso);
+      .run(nowIso, this.channelId, cutoffIso);
 
     return Number(result.changes);
   }
 
   isAutoPushPaused(): boolean {
     const row = this.db
-      .prepare('SELECT value FROM bot_meta WHERE key = ?')
-      .get(AUTO_PUSH_PAUSED_KEY) as { value: string } | undefined;
+      .prepare('SELECT value FROM channel_meta WHERE channel_id = ? AND key = ?')
+      .get(this.channelId, AUTO_PUSH_PAUSED_KEY) as { value: string } | undefined;
     return row?.value === '1';
   }
 
   setAutoPushPaused(paused: boolean): void {
     this.db
       .prepare(
-        `INSERT INTO bot_meta (key, value)
-         VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        `INSERT INTO channel_meta (channel_id, key, value)
+         VALUES (?, ?, ?)
+         ON CONFLICT(channel_id, key) DO UPDATE SET value = excluded.value`,
       )
-      .run(AUTO_PUSH_PAUSED_KEY, paused ? '1' : '0');
+      .run(this.channelId, AUTO_PUSH_PAUSED_KEY, paused ? '1' : '0');
   }
 
   getStats(): MatchStoreStats {
     const pushedRow = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM processed_matches WHERE status = 'pushed'")
-      .get() as { cnt: number };
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM processed_matches WHERE channel_id = ? AND status = 'pushed'",
+      )
+      .get(this.channelId) as { cnt: number };
     const lastPollRow = this.db
-      .prepare('SELECT value FROM bot_meta WHERE key = ?')
-      .get(LAST_POLL_AT_KEY) as { value: string } | undefined;
+      .prepare('SELECT value FROM channel_meta WHERE channel_id = ? AND key = ?')
+      .get(this.channelId, LAST_POLL_AT_KEY) as { value: string } | undefined;
 
     return {
       pushedCount: Number(pushedRow.cnt),
@@ -256,27 +273,20 @@ export class MatchStore {
   setLastPollAt(iso: string): void {
     this.db
       .prepare(
-        `INSERT INTO bot_meta (key, value)
-         VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        `INSERT INTO channel_meta (channel_id, key, value)
+         VALUES (?, ?, ?)
+         ON CONFLICT(channel_id, key) DO UPDATE SET value = excluded.value`,
       )
-      .run(LAST_POLL_AT_KEY, iso);
+      .run(this.channelId, LAST_POLL_AT_KEY, iso);
   }
 
+  /** @deprecated Use GlobalMetaStore.getLastNotifiedVersion() directly (migrated in Phase 6). */
   getLastNotifiedVersion(): string | null {
-    const row = this.db
-      .prepare('SELECT value FROM bot_meta WHERE key = ?')
-      .get(LAST_NOTIFIED_VERSION_KEY) as { value: string } | undefined;
-    return row ? String(row.value) : null;
+    return this.globalMeta.getLastNotifiedVersion();
   }
 
+  /** @deprecated Use GlobalMetaStore.setLastNotifiedVersion() directly (migrated in Phase 6). */
   setLastNotifiedVersion(version: string): void {
-    this.db
-      .prepare(
-        `INSERT INTO bot_meta (key, value)
-         VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      )
-      .run(LAST_NOTIFIED_VERSION_KEY, version);
+    this.globalMeta.setLastNotifiedVersion(version);
   }
 }

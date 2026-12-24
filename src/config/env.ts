@@ -5,6 +5,7 @@ import {
   parsePollScheduleJson,
   type PollScheduleEntry,
 } from '../pipeline/poll-schedule.js';
+import { parseMasterKey } from '../security/secret-box.js';
 
 export type { PollScheduleEntry } from '../pipeline/poll-schedule.js';
 
@@ -54,8 +55,8 @@ export interface SeedPlayerInput {
 
 export interface AppConfig {
   kookBotToken: string;
-  kookChannelId: string;
-  pubgApiKey: string;
+  kookChannelId?: string;
+  pubgApiKey?: string;
   pubgPlatform: PubgPlatform;
   interactionMode: InteractionMode;
   adviceMode: AdviceMode;
@@ -82,6 +83,23 @@ export interface AppConfig {
   updateCheckRepo: string;
   updateCheckBranch: string;
   updateCheckIntervalHours: number;
+  // Multi-channel global settings (Phase 1)
+  channelsFilePath: string;
+  configMasterKey: Buffer | null;
+  superAdminKookIds: string[];
+  selfServeOnboardingEnabled: boolean;
+  selfServeOnboardingExplicit: boolean;
+  inviteCodeRequired: boolean;
+  llmAllowPrivateUrl: boolean | undefined;
+  dynamicAllowDefaultPubgKey: boolean;
+  dynamicAllowDefaultLlm: boolean;
+  maxActiveChannels: number;
+  minPollIntervalSec: number;
+  telemetryConcurrency: number;
+  renderTimeoutMs: number;
+  renderMaxQueueSize: number;
+  browserMaxRendersBeforeRecycle: number;
+  systemNotifyChannelId?: string;
 }
 
 const pubgPlatformSchema = z.enum(PUBG_PLATFORMS);
@@ -116,7 +134,7 @@ const seedPlayerItemSchema = z.union([
 
 const seedPlayersArraySchema = z.array(seedPlayerItemSchema);
 
-function trimToUndefined(value: string | undefined): string | undefined {
+export function trimToUndefined(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
   }
@@ -132,6 +150,30 @@ function booleanEnvSchema(envName: string, defaultValue: boolean) {
       const normalized = trimToUndefined(raw);
       if (normalized === undefined) {
         return defaultValue;
+      }
+      const lower = normalized.toLowerCase();
+      if (lower === 'true' || lower === '1' || lower === 'yes') {
+        return true;
+      }
+      if (lower === 'false' || lower === '0' || lower === 'no') {
+        return false;
+      }
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `${envName} must be a boolean ("true"/"false"/"1"/"0"), got "${raw}"`,
+      });
+      return z.NEVER;
+    });
+}
+
+function optionalBooleanEnvSchema(envName: string) {
+  return z
+    .string()
+    .optional()
+    .transform((raw, ctx): boolean | undefined => {
+      const normalized = trimToUndefined(raw);
+      if (normalized === undefined) {
+        return undefined;
       }
       const lower = normalized.toLowerCase();
       if (lower === 'true' || lower === '1' || lower === 'yes') {
@@ -214,7 +256,7 @@ function optionalEnumEnvSchema<T extends readonly [string, ...string[]]>(
   );
 }
 
-function validateTimezone(tz: string): boolean {
+export function validateTimezone(tz: string): boolean {
   try {
     Intl.DateTimeFormat(undefined, { timeZone: tz });
     return true;
@@ -223,7 +265,7 @@ function validateTimezone(tz: string): boolean {
   }
 }
 
-function validateProxyUrl(url: string): boolean {
+export function validateProxyUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     return (
@@ -235,11 +277,11 @@ function validateProxyUrl(url: string): boolean {
   }
 }
 
-function redactProxyUrl(url: string): string {
+export function redactProxyUrl(url: string): string {
   return url.replace(/(^|:\/\/)[^/\s]+@/g, '$1***@');
 }
 
-function parseAdminIds(raw: string | undefined): string[] {
+export function parseAdminIds(raw: string | undefined): string[] {
   const normalized = trimToUndefined(raw);
   if (!normalized) {
     return [];
@@ -341,14 +383,8 @@ const rawEnvSchema = z.object({
     (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
     z.string({ required_error: 'is required' }).min(1, 'is required'),
   ),
-  KOOK_CHANNEL_ID: z.preprocess(
-    (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
-    z.string({ required_error: 'is required' }).min(1, 'is required'),
-  ),
-  PUBG_API_KEY: z.preprocess(
-    (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
-    z.string({ required_error: 'is required' }).min(1, 'is required'),
-  ),
+  KOOK_CHANNEL_ID: z.string().optional(),
+  PUBG_API_KEY: z.string().optional(),
   PUBG_PLATFORM: optionalEnumEnvSchema(PUBG_PLATFORMS, 'steam'),
   INTERACTION_MODE: optionalEnumEnvSchema(INTERACTION_MODES, 'push_only'),
   ADVICE_MODE: optionalEnumEnvSchema(ADVICE_MODES, 'rules'),
@@ -406,7 +442,49 @@ const rawEnvSchema = z.object({
     z.string().min(1, 'must be non-empty').default('main'),
   ),
   UPDATE_CHECK_INTERVAL_HOURS: positiveIntEnvSchema('UPDATE_CHECK_INTERVAL_HOURS', 6),
+  // Multi-channel global settings (Phase 1)
+  CHANNELS_FILE_PATH: z.preprocess(
+    (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
+    z.string().default('./data/channels.json'),
+  ),
+  CONFIG_MASTER_KEY: z.string().optional(),
+  SUPER_ADMIN_KOOK_IDS: z.string().optional(),
+  SELF_SERVE_ONBOARDING_ENABLED: optionalBooleanEnvSchema('SELF_SERVE_ONBOARDING_ENABLED'),
+  INVITE_CODE_REQUIRED: booleanEnvSchema('INVITE_CODE_REQUIRED', false),
+  LLM_ALLOW_PRIVATE_URL: optionalBooleanEnvSchema('LLM_ALLOW_PRIVATE_URL'),
+  DYNAMIC_ALLOW_DEFAULT_PUBG_KEY: booleanEnvSchema('DYNAMIC_ALLOW_DEFAULT_PUBG_KEY', false),
+  DYNAMIC_ALLOW_DEFAULT_LLM: booleanEnvSchema('DYNAMIC_ALLOW_DEFAULT_LLM', false),
+  MAX_ACTIVE_CHANNELS: intRangeEnvSchema('MAX_ACTIVE_CHANNELS', 8, 1, 100),
+  MIN_POLL_INTERVAL_SEC: intRangeEnvSchema('MIN_POLL_INTERVAL_SEC', 30, 15, 3600),
+  TELEMETRY_CONCURRENCY: intRangeEnvSchema('TELEMETRY_CONCURRENCY', 1, 1, 8),
+  RENDER_TIMEOUT_MS: intRangeEnvSchema('RENDER_TIMEOUT_MS', 20000, 5000, 120000),
+  RENDER_MAX_QUEUE_SIZE: intRangeEnvSchema('RENDER_MAX_QUEUE_SIZE', 50, 5, 500),
+  BROWSER_MAX_RENDERS_BEFORE_RECYCLE: intRangeEnvSchema(
+    'BROWSER_MAX_RENDERS_BEFORE_RECYCLE',
+    50,
+    0,
+    10000,
+  ),
+  SYSTEM_NOTIFY_CHANNEL_ID: z.string().optional(),
 });
+
+export function resolveLegacyPrimaryChannelId(
+  config: Pick<AppConfig, 'kookChannelId'>,
+  fileChannels: ReadonlyArray<{ channelId: string; legacyPrimary?: boolean }> = [],
+): string | undefined {
+  const marked = fileChannels.find((ch) => ch.legacyPrimary === true);
+  if (marked) {
+    return marked.channelId;
+  }
+  const envChannel = trimToUndefined(config.kookChannelId);
+  if (envChannel !== undefined) {
+    return envChannel;
+  }
+  if (fileChannels.length === 1) {
+    return fileChannels[0]!.channelId;
+  }
+  return undefined;
+}
 
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -424,6 +502,48 @@ export function loadConfig(
   }
 
   const data = result.data;
+
+  const kookChannelId = trimToUndefined(data.KOOK_CHANNEL_ID);
+  const pubgApiKey = trimToUndefined(data.PUBG_API_KEY);
+  const superAdminKookIds = parseAdminIds(data.SUPER_ADMIN_KOOK_IDS);
+  const channelsFileExists = existsSync(resolve(cwd, data.CHANNELS_FILE_PATH));
+  const dbFileExists =
+    data.DB_PATH !== ':memory:' &&
+    !data.DB_PATH.startsWith('file:') &&
+    existsSync(resolve(cwd, data.DB_PATH));
+  const hasLegacyChannel = kookChannelId !== undefined && pubgApiKey !== undefined;
+
+  const selfServeOnboardingExplicit = data.SELF_SERVE_ONBOARDING_ENABLED !== undefined;
+  // Preserve 12-21 Mode A zero-WS behavior when onboarding is not explicitly configured.
+  const selfServeOnboardingEnabled = selfServeOnboardingExplicit
+    ? data.SELF_SERVE_ONBOARDING_ENABLED!
+    : !(
+        !channelsFileExists &&
+        superAdminKookIds.length === 0 &&
+        hasLegacyChannel &&
+        data.INTERACTION_MODE === 'push_only'
+      );
+
+  if (!hasLegacyChannel && !channelsFileExists && !dbFileExists && !selfServeOnboardingEnabled) {
+    const missing: string[] = [];
+    if (!kookChannelId) {
+      missing.push('KOOK_CHANNEL_ID');
+    }
+    if (!pubgApiKey) {
+      missing.push('PUBG_API_KEY');
+    }
+    throw new Error(
+      `Invalid configuration:\n- ${missing.join(', ')}: required when neither "${data.CHANNELS_FILE_PATH}" nor an existing database "${data.DB_PATH}" exists and SELF_SERVE_ONBOARDING_ENABLED is disabled`,
+    );
+  }
+
+  let configMasterKey: Buffer | null;
+  try {
+    configMasterKey = parseMasterKey(data.CONFIG_MASTER_KEY);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'invalid master key format';
+    throw new Error(`Invalid configuration:\n- ${detail}`);
+  }
 
   const timezone =
     trimToUndefined(data.TIMEZONE) ?? trimToUndefined(data.TZ) ?? 'Asia/Shanghai';
@@ -497,10 +617,15 @@ export function loadConfig(
   const seedPlayers = loadSeedPlayers(data.PLAYERS_FILE_PATH, data.SEED_PLAYERS, cwd);
   const pollSchedule = loadPollSchedule(data.POLL_SCHEDULE_FILE_PATH, data.POLL_SCHEDULE, cwd);
 
+  const explicitSystemNotifyChannelId = trimToUndefined(data.SYSTEM_NOTIFY_CHANNEL_ID);
+  const systemNotifyChannelId =
+    explicitSystemNotifyChannelId ??
+    (!channelsFileExists && hasLegacyChannel ? kookChannelId : undefined);
+
   return {
     kookBotToken: data.KOOK_BOT_TOKEN,
-    kookChannelId: data.KOOK_CHANNEL_ID,
-    pubgApiKey: data.PUBG_API_KEY,
+    ...(kookChannelId !== undefined ? { kookChannelId } : {}),
+    ...(pubgApiKey !== undefined ? { pubgApiKey } : {}),
     pubgPlatform: data.PUBG_PLATFORM,
     interactionMode: data.INTERACTION_MODE,
     adviceMode: data.ADVICE_MODE,
@@ -527,5 +652,21 @@ export function loadConfig(
     updateCheckRepo: data.UPDATE_CHECK_REPO,
     updateCheckBranch: data.UPDATE_CHECK_BRANCH,
     updateCheckIntervalHours: data.UPDATE_CHECK_INTERVAL_HOURS,
+    channelsFilePath: data.CHANNELS_FILE_PATH,
+    configMasterKey,
+    superAdminKookIds,
+    selfServeOnboardingEnabled,
+    selfServeOnboardingExplicit,
+    inviteCodeRequired: data.INVITE_CODE_REQUIRED,
+    llmAllowPrivateUrl: data.LLM_ALLOW_PRIVATE_URL,
+    dynamicAllowDefaultPubgKey: data.DYNAMIC_ALLOW_DEFAULT_PUBG_KEY,
+    dynamicAllowDefaultLlm: data.DYNAMIC_ALLOW_DEFAULT_LLM,
+    maxActiveChannels: data.MAX_ACTIVE_CHANNELS,
+    minPollIntervalSec: data.MIN_POLL_INTERVAL_SEC,
+    telemetryConcurrency: data.TELEMETRY_CONCURRENCY,
+    renderTimeoutMs: data.RENDER_TIMEOUT_MS,
+    renderMaxQueueSize: data.RENDER_MAX_QUEUE_SIZE,
+    browserMaxRendersBeforeRecycle: data.BROWSER_MAX_RENDERS_BEFORE_RECYCLE,
+    ...(systemNotifyChannelId !== undefined ? { systemNotifyChannelId } : {}),
   };
 }

@@ -1,6 +1,7 @@
 import type {
   AdviceProvider,
   MatchAdviceContext,
+  PlayerAdvice,
   PlayerRuleFinding,
   SquadMemberMetrics,
 } from '../advice/types.js';
@@ -8,16 +9,16 @@ import type { KookRestClient } from '../kook/rest-client.js';
 import type { PubgClient } from '../pubg/client.js';
 import { getGameModeLabel, getMapLabel } from '../pubg/dictionaries.js';
 import { readTelemetryArrayFromStream } from '../pubg/json-stream.js';
+import type { PubgReadCache, TelemetryCacheEntry } from '../pubg/match-cache.js';
 import { extractSquadTelemetry } from '../pubg/telemetry-extractor.js';
 import type {
-  FunHighlight,
-  PlayerTelemetrySignals,
   PubgMatchDetail,
   PubgPlatform,
   PubgRoster,
 } from '../pubg/types.js';
 import type { CardMemberRow, MatchReportViewModel } from '../render/card-html.js';
 import type { PlaywrightCardRenderer } from '../render/card-renderer.js';
+import { redactSecretTokens } from '../security/secret-box.js';
 import {
   getGamingDateKey,
   type DailyMatchPlayerRecord,
@@ -30,6 +31,7 @@ import {
 } from '../storage/match-store.js';
 import type { RosterStore, TrackedPlayer } from '../storage/roster-store.js';
 import { getMatchFinishedAtMs, shouldProcessMatch } from './match-filter.js';
+import type { TelemetrySemaphore } from './telemetry-semaphore.js';
 
 export interface LogMethod {
   (obj: Record<string, unknown>, msg?: string): void;
@@ -61,9 +63,13 @@ export interface MatchProcessorOptions {
   >;
   dailyStatsStore?: Pick<DailyStatsStore, 'recordMatchPlayerStats'>;
   pubgClient: Pick<PubgClient, 'fetchMatch' | 'openTelemetryStream'>;
+  matchCache?: Pick<PubgReadCache, 'getOrFetchMatch' | 'getOrExtractTelemetry'>;
+  telemetrySemaphore?: Pick<TelemetrySemaphore, 'run'>;
   adviceProvider: AdviceProvider;
   cardRenderer: Pick<PlaywrightCardRenderer, 'render'>;
   kookClient: Pick<KookRestClient, 'uploadAsset' | 'sendChannelImage'>;
+  onKookPushSuccess?: () => void;
+  onKookPushError?: (err: unknown) => void;
   config: MatchProcessorConfig;
   logger?: PipelineLogger;
   nowMs?: () => number;
@@ -187,9 +193,13 @@ export class MatchProcessor {
   private readonly matchStore: MatchProcessorOptions['matchStore'];
   private readonly dailyStatsStore?: MatchProcessorOptions['dailyStatsStore'];
   private readonly pubgClient: MatchProcessorOptions['pubgClient'];
+  private readonly matchCache?: MatchProcessorOptions['matchCache'];
+  private readonly telemetrySemaphore?: MatchProcessorOptions['telemetrySemaphore'];
   private readonly adviceProvider: AdviceProvider;
   private readonly cardRenderer: MatchProcessorOptions['cardRenderer'];
   private readonly kookClient: MatchProcessorOptions['kookClient'];
+  private readonly onKookPushSuccess?: () => void;
+  private readonly onKookPushError?: (err: unknown) => void;
   private readonly config: MatchProcessorConfig;
   private readonly logger: PipelineLogger;
   private readonly nowMs: () => number;
@@ -199,9 +209,13 @@ export class MatchProcessor {
     this.matchStore = options.matchStore;
     this.dailyStatsStore = options.dailyStatsStore;
     this.pubgClient = options.pubgClient;
+    this.matchCache = options.matchCache;
+    this.telemetrySemaphore = options.telemetrySemaphore;
     this.adviceProvider = options.adviceProvider;
     this.cardRenderer = options.cardRenderer;
     this.kookClient = options.kookClient;
+    this.onKookPushSuccess = options.onKookPushSuccess;
+    this.onKookPushError = options.onKookPushError;
     this.config = options.config;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.nowMs = options.nowMs ?? (() => Date.now());
@@ -216,7 +230,11 @@ export class MatchProcessor {
     const focusAccountId = options?.focusAccountId;
     const maxRetries = this.config.maxRetries ?? DEFAULT_MAX_RETRIES;
 
-    const match = await this.pubgClient.fetchMatch(platform, matchId);
+    const match = this.matchCache
+      ? await this.matchCache.getOrFetchMatch(platform, matchId, () =>
+          this.pubgClient.fetchMatch(platform, matchId),
+        )
+      : await this.pubgClient.fetchMatch(platform, matchId);
 
     if (!force) {
       const filterResult = shouldProcessMatch(match, {
@@ -332,7 +350,20 @@ export class MatchProcessor {
           telemetryDegraded: telemetry.telemetryDegraded,
         };
 
-        const advices = await this.adviceProvider.generate(adviceContext);
+        let advices: PlayerAdvice[] = [];
+        try {
+          advices = await this.adviceProvider.generate(adviceContext);
+        } catch (adviceErr) {
+          this.logger.warn(
+            {
+              matchId,
+              rosterId: roster.rosterId,
+              provider: this.adviceProvider.name,
+              err: redactSecretTokens(formatError(adviceErr)),
+            },
+            'Advice provider failed unexpectedly; continuing with empty advices',
+          );
+        }
 
         const viewModel: MatchReportViewModel = {
           matchId,
@@ -349,10 +380,27 @@ export class MatchProcessor {
           telemetryDegraded: telemetry.telemetryDegraded,
         };
 
-        const png = await this.cardRenderer.render(viewModel);
+        const png = await this.cardRenderer.render(viewModel, {
+          priority: force ? 'high' : 'normal',
+          channelId: this.config.kookChannelId,
+        });
         const filename = `pubg-match-${sanitizeFilenamePart(matchId)}-${sanitizeFilenamePart(roster.rosterId)}.png`;
-        const assetUrl = await this.kookClient.uploadAsset(png, filename);
-        await this.kookClient.sendChannelImage(this.config.kookChannelId, assetUrl);
+        try {
+          const assetUrl = await this.kookClient.uploadAsset(png, filename);
+          await this.kookClient.sendChannelImage(this.config.kookChannelId, assetUrl);
+        } catch (kookErr) {
+          try {
+            this.onKookPushError?.(kookErr);
+          } catch {
+            // Never let callback errors mask the original KOOK failure
+          }
+          throw kookErr;
+        }
+        try {
+          this.onKookPushSuccess?.();
+        } catch {
+          // Ignore callback errors after successful KOOK delivery
+        }
 
         if (!force) {
           this.matchStore.markPushed(matchId, roster.rosterId);
@@ -383,7 +431,7 @@ export class MatchProcessor {
         );
       } catch (err) {
         failedRosters += 1;
-        const message = formatError(err);
+        const message = redactSecretTokens(formatError(err));
         if (!force) {
           const attempt = this.matchStore.markFailedAttempt(
             matchId,
@@ -442,11 +490,7 @@ export class MatchProcessor {
   private async extractTelemetryForRoster(
     match: PubgMatchDetail,
     roster: PubgRoster,
-  ): Promise<{
-    highlights: FunHighlight[];
-    playerSignals: Record<string, PlayerTelemetrySignals>;
-    telemetryDegraded: boolean;
-  }> {
+  ): Promise<TelemetryCacheEntry> {
     const telemetryUrl = match.telemetryUrl?.trim();
     if (!telemetryUrl) {
       this.logger.warn(
@@ -466,30 +510,45 @@ export class MatchProcessor {
         .filter((accountId) => accountId.length > 0),
     );
 
-    try {
-      const stream = await this.pubgClient.openTelemetryStream(telemetryUrl);
-      const events = readTelemetryArrayFromStream(stream);
-      const extracted = await extractSquadTelemetry(events, squadAccountIds, match.durationSec);
-      return {
-        highlights: extracted.highlights,
-        playerSignals: extracted.playerSignals,
-        telemetryDegraded: false,
-      };
-    } catch (err) {
-      this.logger.warn(
-        {
-          matchId: match.matchId,
-          rosterId: roster.rosterId,
-          err: formatError(err),
-        },
-        'Telemetry extraction failed; degrading to basic match stats',
-      );
-      return {
-        highlights: [],
-        playerSignals: {},
-        telemetryDegraded: true,
-      };
+    const downloadAndExtract = async (): Promise<TelemetryCacheEntry> => {
+      try {
+        const stream = await this.pubgClient.openTelemetryStream(telemetryUrl);
+        const events = readTelemetryArrayFromStream(stream);
+        const extracted = await extractSquadTelemetry(events, squadAccountIds, match.durationSec);
+        return {
+          highlights: extracted.highlights,
+          playerSignals: extracted.playerSignals,
+          telemetryDegraded: false,
+        };
+      } catch (err) {
+        this.logger.warn(
+          {
+            matchId: match.matchId,
+            rosterId: roster.rosterId,
+            err: redactSecretTokens(formatError(err)),
+          },
+          'Telemetry extraction failed; degrading to basic match stats',
+        );
+        return {
+          highlights: [],
+          playerSignals: {},
+          telemetryDegraded: true,
+        };
+      }
+    };
+
+    // Strict nesting order (RF-3 & RF-7): TelemetrySemaphore.run() MUST stay inside
+    // PubgReadCache.getOrExtractTelemetry() so cache hits and Single-Flight waiters
+    // consume zero semaphore slots.
+    const runWithSemaphore = (): Promise<TelemetryCacheEntry> =>
+      this.telemetrySemaphore
+        ? this.telemetrySemaphore.run(downloadAndExtract)
+        : downloadAndExtract();
+
+    if (this.matchCache) {
+      return this.matchCache.getOrExtractTelemetry(match.matchId, roster.rosterId, runWithSemaphore);
     }
+    return runWithSemaphore();
   }
 
   private recordDailyStatsSafely(params: {
@@ -503,10 +562,7 @@ export class MatchProcessor {
     finishedAtMs: number;
     durationSec: number;
     trackedByAccountId: ReadonlyMap<string, TrackedPlayer>;
-    telemetry: {
-      playerSignals: Record<string, PlayerTelemetrySignals>;
-      telemetryDegraded: boolean;
-    };
+    telemetry: TelemetryCacheEntry;
   }): void {
     if (!this.dailyStatsStore) {
       return;

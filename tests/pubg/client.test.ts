@@ -7,6 +7,8 @@ import {
   getWeaponLabel,
 } from '../../src/pubg/dictionaries.js';
 import {
+  MAX_RETRY_AFTER_MS,
+  PrioritySlidingWindowRateLimiter,
   PubgApiError,
   PubgClient,
   PubgNotFoundError,
@@ -1081,6 +1083,288 @@ describe('PubgClient', () => {
 
     await client.close();
   });
+
+  it('forwards priority option and syncs X-RateLimit-* headers on /players 200, 404, and 429 (including final attempt)', async () => {
+    const acquiredPriorities: Array<string | undefined> = [];
+    const syncedSnapshots: Array<{ limit: string | null; remaining: string | null; reset: string | null }> = [];
+    const fakeLimiter = {
+      acquire: vi.fn(async (priority?: 'interactive' | 'background') => {
+        acquiredPriorities.push(priority);
+      }),
+      syncFromHeaders: vi.fn((headers: Headers) => {
+        syncedSnapshots.push({
+          limit: headers.get('X-RateLimit-Limit'),
+          remaining: headers.get('X-RateLimit-Remaining'),
+          reset: headers.get('X-RateLimit-Reset'),
+        });
+      }),
+    };
+
+    let callCount = 0;
+    const fetchMock = vi.fn(async (): Promise<PubgResponseLike> => {
+      callCount += 1;
+      if (callCount === 1) {
+        // Non-Headers plain { get } object on 200
+        const plainHeaders: Record<string, string> = {
+          'x-ratelimit-limit': '15',
+          'x-ratelimit-remaining': '14',
+        };
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (name: string) => plainHeaders[name.toLowerCase()] ?? null },
+          body: null,
+          json: async () => makePlayerPayload([{ id: 'account.1', name: 'Alice', matches: [] }]),
+          text: async () => '',
+        };
+      }
+      if (callCount === 2) {
+        return jsonResponse(
+          { errors: [{ title: 'Not Found' }] },
+          {
+            status: 404,
+            headers: {
+              'X-RateLimit-Limit': '12',
+              'X-RateLimit-Remaining': '11',
+            },
+          },
+        );
+      }
+      // Persistent 429 across all 4 attempts (initial + 3 retries)
+      return jsonResponse(
+        { error: 'too many requests' },
+        {
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': '10',
+            'X-RateLimit-Remaining': '0',
+            'X-RateLimit-Reset': '2000',
+          },
+        },
+      );
+    });
+
+    const client = new PubgClient({
+      apiKey: 'test-key',
+      playersRateLimiter: fakeLimiter,
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    await client.fetchPlayersByNames('steam', ['Alice'], { priority: 'interactive' });
+    await expect(
+      client.fetchPlayersByIds('steam', ['missing-id'], { priority: 'background' }),
+    ).rejects.toBeInstanceOf(PubgNotFoundError);
+    await expect(client.fetchPlayersByNames('steam', ['Bob'])).rejects.toBeInstanceOf(PubgApiError);
+
+    expect(acquiredPriorities).toEqual([
+      'interactive',
+      'background',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(syncedSnapshots).toEqual([
+      { limit: '15', remaining: '14', reset: null },
+      { limit: '12', remaining: '11', reset: null },
+      { limit: '10', remaining: '0', reset: '2000' },
+      { limit: '10', remaining: '0', reset: '2000' },
+      { limit: '10', remaining: '0', reset: '2000' },
+      { limit: '10', remaining: '0', reset: '2000' },
+    ]);
+  });
+
+  it('uses an externally injected dispatcher and never closes it on client.close()', async () => {
+    const closeSpy = vi.fn(async () => {});
+    const externalDispatcher = { close: closeSpy } as unknown as ProxyAgent;
+    const seenDispatchers: unknown[] = [];
+
+    const fetchMock = vi.fn(async (_url: string, init?: PubgFetchInit): Promise<PubgResponseLike> => {
+      seenDispatchers.push(init?.dispatcher);
+      return jsonResponse(makePlayerPayload([{ id: 'account.1', name: 'Alice', matches: [] }]));
+    });
+
+    const client = new PubgClient({
+      apiKey: 'test-key',
+      dispatcher: externalDispatcher,
+      proxyUrl: 'http://127.0.0.1:9999',
+      fetchImpl: fetchMock,
+    });
+
+    await client.fetchPlayersByNames('steam', ['Alice']);
+    await client.close();
+
+    expect(seenDispatchers).toEqual([externalDispatcher]);
+    expect(closeSpy).not.toHaveBeenCalled();
+  });
+
+  it('verifyApiKey treats 200/404/429 as ok with rateLimitRpm, rejects 401/403, and never leaks apiKey', async () => {
+    const secretKey = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwbGF5ZXIifQ.super_secret_sig_123';
+    const calls: Array<{ url: string; init?: PubgFetchInit }> = [];
+    const responses: Array<PubgResponseLike | Error> = [
+      jsonResponse({}, { status: 200, headers: { 'X-RateLimit-Limit': '10' } }),
+      jsonResponse({}, { status: 404, headers: { 'X-RateLimit-Limit': '20' } }),
+      jsonResponse({}, { status: 429, headers: { 'X-RateLimit-Limit': '10' } }),
+      jsonResponse({}, { status: 401 }),
+      jsonResponse({}, { status: 403 }),
+      jsonResponse({}, { status: 503 }),
+      new Error(`connect failed with Bearer ${secretKey}`),
+    ];
+
+    const fakeDispatcher = { close: vi.fn(async () => {}) } as unknown as ProxyAgent;
+    const fetchMock = vi.fn(async (url: string, init?: PubgFetchInit): Promise<PubgResponseLike> => {
+      calls.push({ url, init });
+      const next = responses.shift();
+      if (next instanceof Error) {
+        throw next;
+      }
+      return next!;
+    });
+
+    const client = new PubgClient({
+      apiKey: secretKey,
+      dispatcher: fakeDispatcher,
+      fetchImpl: fetchMock,
+    });
+
+    expect(await client.verifyApiKey()).toEqual({ ok: true, status: 200, rateLimitRpm: 10 });
+    expect(await client.verifyApiKey()).toEqual({ ok: true, status: 404, rateLimitRpm: 20 });
+    expect(await client.verifyApiKey()).toEqual({ ok: true, status: 429, rateLimitRpm: 10 });
+    expect(await client.verifyApiKey()).toEqual({
+      ok: false,
+      status: 401,
+      error: 'PUBG API Key 无效或无权限',
+    });
+    expect(await client.verifyApiKey()).toEqual({
+      ok: false,
+      status: 403,
+      error: 'PUBG API Key 无效或无权限',
+    });
+    expect(await client.verifyApiKey()).toEqual({
+      ok: false,
+      status: 503,
+      error: 'HTTP 503',
+    });
+
+    const netErr = await client.verifyApiKey(3_000);
+    expect(netErr.ok).toBe(false);
+    expect(netErr.status).toBeUndefined();
+    expect(netErr.error).not.toContain(secretKey);
+    expect(netErr.error).toContain('[REDACTED]');
+
+    expect(calls[0]!.url).toBe(
+      'https://api.pubg.com/shards/steam/players?filter[playerNames]=__kook_key_probe__',
+    );
+    expect(calls[0]!.init?.headers?.Authorization).toBe(`Bearer ${secretKey}`);
+    expect(calls[0]!.init?.dispatcher).toBe(fakeDispatcher);
+    expect(calls[0]!.init?.signal).toBeInstanceOf(AbortSignal);
+  });
 });
 
+describe('PrioritySlidingWindowRateLimiter', () => {
+  it('dequeues interactive requests strictly before background requests while preserving FIFO within each lane', async () => {
+    let now = 1_000_000;
+    const order: string[] = [];
+    let releaseFirstSleep!: () => void;
+    let firstSleep = true;
 
+    const limiter = new PrioritySlidingWindowRateLimiter(1, 60_000, () => now, async (ms) => {
+      if (firstSleep) {
+        firstSleep = false;
+        await new Promise<void>((resolve) => {
+          releaseFirstSleep = resolve;
+        });
+      }
+      now += ms;
+    });
+
+    // Consume initial slot
+    await limiter.acquire('background');
+
+    // Enqueue background waiter that enters sleep immediately on microtask
+    const bg1 = limiter.acquire('background').then(() => order.push('bg1'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // While bg1 is sleeping, enqueue more background and interactive waiters
+    const bg2 = limiter.acquire('background').then(() => order.push('bg2'));
+    const bg3 = limiter.acquire('background').then(() => order.push('bg3'));
+    const int1 = limiter.acquire('interactive').then(() => order.push('int1'));
+    const int2 = limiter.acquire('interactive').then(() => order.push('int2'));
+
+    releaseFirstSleep();
+    await Promise.all([bg1, bg2, bg3, int1, int2]);
+
+    expect(order).toEqual(['int1', 'int2', 'bg1', 'bg2', 'bg3']);
+  });
+
+  it('syncs X-RateLimit-Limit bidirectionally and clamps X-RateLimit-Reset wait to 120s', async () => {
+    let now = 1_000_000;
+    const sleeps: number[] = [];
+
+    const limiter = new PrioritySlidingWindowRateLimiter(5, 60_000, () => now, async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+    });
+
+    // Record 3 calls at t = 1_000_000, 1_001_000, 1_002_000
+    await limiter.acquire();
+    now += 1_000;
+    await limiter.acquire();
+    now += 1_000;
+    await limiter.acquire();
+    now += 1_000;
+
+    // Server shrinks limit DOWN from 5 to 2 -> next call must wait until index (3 - 2 = 1) expires at 1_061_000 (58s wait)
+    limiter.syncFromHeaders(new Headers({ 'X-RateLimit-Limit': '2' }));
+    expect(limiter.getMaxRequestsPerWindow()).toBe(2);
+
+    // Invalid limit values are ignored
+    limiter.syncFromHeaders(new Headers({ 'X-RateLimit-Limit': '0' }));
+    limiter.syncFromHeaders(new Headers({ 'X-RateLimit-Limit': 'abc' }));
+    expect(limiter.getMaxRequestsPerWindow()).toBe(2);
+
+    await limiter.acquire();
+    expect(sleeps).toEqual([58_000]);
+
+    // Server raises limit UP from 2 to 4 -> next 2 calls run with no extra sleep
+    limiter.syncFromHeaders(new Headers({ 'X-RateLimit-Limit': '4' }));
+    expect(limiter.getMaxRequestsPerWindow()).toBe(4);
+    await limiter.acquire();
+    await limiter.acquire();
+    expect(sleeps).toEqual([58_000]);
+
+    // X-RateLimit-Remaining: 0 with reset far in the future (600s) MUST clamp wait strictly to 120_000ms
+    const farFutureEpochSec = Math.ceil((now + 600_000) / 1000);
+    limiter.syncFromHeaders(
+      new Headers({
+        'X-RateLimit-Remaining': '0',
+        'X-RateLimit-Reset': String(farFutureEpochSec),
+      }),
+    );
+
+    await limiter.acquire();
+    expect(sleeps).toEqual([58_000, MAX_RETRY_AFTER_MS]);
+  });
+
+  it('keeps processing subsequent waiters when sleepMs rejects for one waiter', async () => {
+    let now = 0;
+    let sleepCalls = 0;
+    const limiter = new PrioritySlidingWindowRateLimiter(1, 60_000, () => now, async (ms) => {
+      sleepCalls += 1;
+      if (sleepCalls === 1) {
+        throw new Error('timer cancelled');
+      }
+      now += ms;
+    });
+
+    await limiter.acquire();
+    const failing = limiter.acquire('interactive');
+    const succeeding = limiter.acquire('background');
+
+    await expect(failing).rejects.toThrow('timer cancelled');
+    await expect(succeeding).resolves.toBeUndefined();
+    expect(now).toBe(60_000);
+  });
+});

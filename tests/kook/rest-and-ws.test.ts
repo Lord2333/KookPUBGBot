@@ -2,9 +2,15 @@ import { EventEmitter } from 'node:events';
 import pino from 'pino';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
-import { KookApiError, KookRestClient } from '../../src/kook/rest-client.js';
 import {
+  KookApiError,
+  KookRestClient,
+  type SendChannelMessageOptions,
+} from '../../src/kook/rest-client.js';
+import {
+  extractButtonClickEvent,
   KookWsClient,
+  type KookButtonClickBody,
   type KookEventPayload,
   type LoggerLike,
   type WsLike,
@@ -415,6 +421,405 @@ describe('KookRestClient', () => {
     expect(seenSignals[0]).not.toBe(seenSignals[1]);
     expect(seenSignals[0]!.aborted).toBe(true);
     expect(seenSignals[1]!.aborted).toBe(false);
+  });
+
+  it('sendChannelMessage supports options object with tempTargetId, replyMsgId, quoteMsgId, and custom type while keeping string overload', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'm-str' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'm-opt' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'm-card' } }));
+
+    const client = new KookRestClient({
+      botToken: 'tok-opts',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    await client.sendChannelMessage('chan-1', 'legacy quote', 'q-1');
+    const body0 = JSON.parse(String(fetchMock.mock.calls[0]![1]?.body));
+    expect(body0).toEqual({
+      type: 9,
+      target_id: 'chan-1',
+      content: 'legacy quote',
+      quote: 'q-1',
+    });
+
+    const opts: SendChannelMessageOptions = {
+      quoteMsgId: 'q-2',
+      replyMsgId: 'r-2',
+      tempTargetId: 'user-temp-2',
+    };
+    await client.sendChannelMessage('chan-1', 'temp reply', opts);
+    const body1 = JSON.parse(String(fetchMock.mock.calls[1]![1]?.body));
+    expect(body1).toEqual({
+      type: 9,
+      target_id: 'chan-1',
+      content: 'temp reply',
+      quote: 'q-2',
+      reply_msg_id: 'r-2',
+      temp_target_id: 'user-temp-2',
+    });
+
+    await client.sendChannelMessage('chan-1', '[{"type":"card"}]', { type: 10 });
+    const body2 = JSON.parse(String(fetchMock.mock.calls[2]![1]?.body));
+    expect(body2).toEqual({
+      type: 10,
+      target_id: 'chan-1',
+      content: '[{"type":"card"}]',
+    });
+  });
+
+  it('deleteChannelMessage calls POST /api/v3/message/delete with msg_id', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: {} }));
+
+    const client = new KookRestClient({
+      botToken: 'tok-del',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    await expect(client.deleteChannelMessage('msg-leak-1')).resolves.toBeUndefined();
+    const [reqUrl, init] = fetchMock.mock.calls[0]!;
+    expect(reqUrl).toBe('https://www.kookapp.cn/api/v3/message/delete');
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ msg_id: 'msg-leak-1' });
+  });
+
+  it('createUserChat returns normalized session flags from /api/v3/user-chat/create', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        code: 0,
+        message: 'ok',
+        data: {
+          code: 'chat-code-abc',
+          is_friend: true,
+          is_blocked: false,
+          is_target_blocked: true,
+        },
+      }),
+    );
+
+    const client = new KookRestClient({
+      botToken: 'tok-chat',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    const session = await client.createUserChat('target-u1');
+    expect(session).toEqual({
+      chatCode: 'chat-code-abc',
+      isFriend: true,
+      isBlocked: false,
+      isTargetBlocked: true,
+    });
+    const [reqUrl, init] = fetchMock.mock.calls[0]!;
+    expect(reqUrl).toBe('https://www.kookapp.cn/api/v3/user-chat/create');
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ target_id: 'target-u1' });
+  });
+
+  it('sendDirectMessage ALWAYS sends chat_code and explicitly defaults type to 9 (KMarkdown)', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'dm-1' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'dm-2' } }));
+
+    const client = new KookRestClient({
+      botToken: 'tok-dm',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    await expect(client.sendDirectMessage('  ', 'nope')).rejects.toThrow(/chatCode/i);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const r1 = await client.sendDirectMessage('chat-xyz', 'Hello DM');
+    expect(r1).toEqual({ msgId: 'dm-1' });
+    const [url1, init1] = fetchMock.mock.calls[0]!;
+    expect(url1).toBe('https://www.kookapp.cn/api/v3/direct-message/create');
+    expect(init1?.method).toBe('POST');
+    expect(JSON.parse(String(init1?.body))).toEqual({
+      type: 9,
+      chat_code: 'chat-xyz',
+      content: 'Hello DM',
+    });
+
+    const r2 = await client.sendDirectMessage('chat-xyz', '[{"type":"card"}]', {
+      type: 10,
+      quoteMsgId: 'dq-1',
+      replyMsgId: 'dr-1',
+    });
+    expect(r2).toEqual({ msgId: 'dm-2' });
+    expect(JSON.parse(String(fetchMock.mock.calls[1]![1]?.body))).toEqual({
+      type: 10,
+      chat_code: 'chat-xyz',
+      content: '[{"type":"card"}]',
+      quote: 'dq-1',
+      reply_msg_id: 'dr-1',
+    });
+  });
+
+  it('getGuildView parses roles and channels from GET /api/v3/guild/view', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        code: 0,
+        message: 'ok',
+        data: {
+          id: 'g-100',
+          name: 'My Guild',
+          user_id: 'owner-100',
+          default_channel_id: 'c-def',
+          roles: [
+            { role_id: 0, name: '@everyone', permissions: 2048 },
+            { role_id: 12, name: 'Admin', permissions: 1 },
+          ],
+          channels: [
+            { id: 'cat-1', name: 'PUBG', type: 0, is_category: true, parent_id: '' },
+            { id: 'c-def', name: 'chat', type: 1, is_category: false, parent_id: 'cat-1' },
+          ],
+        },
+      }),
+    );
+
+    const client = new KookRestClient({
+      botToken: 'tok-guild',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    const guild = await client.getGuildView('g-100');
+    expect(fetchMock.mock.calls[0]![0]).toBe(
+      'https://www.kookapp.cn/api/v3/guild/view?guild_id=g-100',
+    );
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe('GET');
+    expect(guild).toEqual({
+      id: 'g-100',
+      name: 'My Guild',
+      userId: 'owner-100',
+      defaultChannelId: 'c-def',
+      roles: [
+        { roleId: 0, name: '@everyone', permissions: 2048 },
+        { roleId: 12, name: 'Admin', permissions: 1 },
+      ],
+      channels: [
+        { id: 'cat-1', name: 'PUBG', type: 0, isCategory: true },
+        { id: 'c-def', name: 'chat', type: 1, isCategory: false, parentId: 'cat-1' },
+      ],
+    });
+  });
+
+  it('getChannelView normalizes nested permission_users[].user.id and flat user_id fallback', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        code: 0,
+        message: 'ok',
+        data: {
+          id: 'ch-55',
+          guild_id: 'g-100',
+          name: 'bot-room',
+          type: 1,
+          permission_overwrites: [
+            { role_id: 0, allow: 0, deny: 32 },
+            { role_id: 12, allow: 32, deny: 0 },
+          ],
+          permission_users: [
+            { user: { id: 'nested-user-1', username: 'Nested' }, allow: 32, deny: 0 },
+            { user_id: 'flat-user-2', allow: 0, deny: 32 },
+            { allow: 32, deny: 0 }, // missing user id -> ignored safely
+          ],
+        },
+      }),
+    );
+
+    const client = new KookRestClient({
+      botToken: 'tok-ch',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    const channel = await client.getChannelView('ch-55');
+    expect(fetchMock.mock.calls[0]![0]).toBe(
+      'https://www.kookapp.cn/api/v3/channel/view?target_id=ch-55',
+    );
+    expect(channel).toEqual({
+      id: 'ch-55',
+      guildId: 'g-100',
+      name: 'bot-room',
+      type: 1,
+      permissionOverwrites: [
+        { roleId: 0, allow: 0, deny: 32 },
+        { roleId: 12, allow: 32, deny: 0 },
+      ],
+      permissionUsers: [
+        { userId: 'nested-user-1', allow: 32, deny: 0 },
+        { userId: 'flat-user-2', allow: 0, deny: 32 },
+      ],
+    });
+  });
+
+  it('getUserView parses roles array from GET /api/v3/user/view', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        code: 0,
+        message: 'ok',
+        data: {
+          id: 'u-77',
+          username: 'Bob',
+          nickname: 'SniperBob',
+          roles: [12, 34],
+        },
+      }),
+    );
+
+    const client = new KookRestClient({
+      botToken: 'tok-user',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    const user = await client.getUserView('u-77', 'g-100');
+    expect(fetchMock.mock.calls[0]![0]).toBe(
+      'https://www.kookapp.cn/api/v3/user/view?user_id=u-77&guild_id=g-100',
+    );
+    expect(user).toEqual({
+      id: 'u-77',
+      username: 'Bob',
+      nickname: 'SniperBob',
+      roles: [12, 34],
+    });
+  });
+
+  it('throttles subsequent requests when X-Rate-Limit-Remaining is 0 using clamped X-Rate-Limit-Reset', async () => {
+    let fakeNow = 1_700_000_000_000;
+    const sleepDelays: number[] = [];
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { code: 0, message: 'ok', data: { msg_id: 'm1' } },
+          {
+            headers: {
+              'X-Rate-Limit-Remaining': '0',
+              'X-Rate-Limit-Reset': '120', // delta seconds -> clamped to maxRateLimitWaitMs
+            },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { code: 0, message: 'ok', data: { msg_id: 'm2' } },
+          {
+            headers: {
+              'X-Rate-Limit-Remaining': '0',
+              'X-Rate-Limit-Reset': String(1_700_000_007), // unix epoch seconds (+2s from 1_700_000_005_000)
+            },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'm3' } }));
+
+    const client = new KookRestClient({
+      botToken: 'tok-rl',
+      fetchImpl: fetchMock,
+      maxRateLimitWaitMs: 5_000,
+      nowMs: () => fakeNow,
+      sleepMs: async (ms) => {
+        sleepDelays.push(ms);
+        fakeNow += ms;
+      },
+    });
+
+    await client.sendChannelMessage('chan-1', 'first');
+    expect(sleepDelays).toEqual([]);
+
+    await client.sendChannelMessage('chan-1', 'second');
+    // Reset 120s clamped to 5_000ms
+    expect(sleepDelays).toEqual([5_000]);
+
+    // Unix epoch ts 1_700_000_007s vs fakeNow 1_700_000_005_000ms -> waits 2_000ms
+    await client.sendChannelMessage('chan-1', 'third');
+    expect(sleepDelays).toEqual([5_000, 2_000]);
+  });
+
+  it('caps concurrent in-flight HTTP requests via maxConcurrentRequests', async () => {
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const resolvers: Array<() => void> = [];
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+      inFlight -= 1;
+      return jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'ok' } });
+    });
+
+    const client = new KookRestClient({
+      botToken: 'tok-conc',
+      fetchImpl: fetchMock,
+      maxConcurrentRequests: 2,
+      sleepMs: async () => {},
+    });
+
+    const tasks = [
+      client.sendChannelMessage('c1', '1'),
+      client.sendChannelMessage('c2', '2'),
+      client.sendChannelMessage('c3', '3'),
+      client.sendChannelMessage('c4', '4'),
+      client.sendChannelMessage('c5', '5'),
+    ];
+
+    await flushMicrotasks();
+    expect(peakInFlight).toBe(2);
+    expect(inFlight).toBe(2);
+    expect(resolvers).toHaveLength(2);
+
+    while (resolvers.length > 0 || inFlight > 0) {
+      const next = resolvers.shift();
+      if (next) {
+        next();
+      }
+      await flushMicrotasks();
+    }
+
+    await Promise.all(tasks);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(peakInFlight).toBe(2);
+  });
+
+  it('uses X-Rate-Limit-Reset fallback on HTTP 429 when Retry-After is absent', async () => {
+    const sleepDelays: number[] = [];
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { message: 'too many requests' },
+          {
+            status: 429,
+            headers: { 'X-Rate-Limit-Reset': '3' },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'ok-429' } }));
+
+    const client = new KookRestClient({
+      botToken: 'tok-429',
+      fetchImpl: fetchMock,
+      maxRateLimitWaitMs: 2_000,
+      sleepMs: async (ms) => {
+        sleepDelays.push(ms);
+      },
+    });
+
+    await expect(client.sendChannelMessage('chan-1', 'burst')).resolves.toEqual({
+      msgId: 'ok-429',
+    });
+    expect(sleepDelays).toEqual([2_000]); // 3s clamped to 2_000ms
   });
 });
 
@@ -1577,5 +1982,147 @@ describe('KookWsClient (real ws transport smoke tests)', () => {
       await client.stop();
       await closeServer();
     }
+  });
+});
+
+describe('extractButtonClickEvent & KookEventPayload extensions', () => {
+  it('extracts clicking userId strictly from extra.body.user_id and preserves guild_id/roles/code fields', () => {
+    const body: KookButtonClickBody = {
+      user_id: 'real-clicker-42',
+      value: 'w:a1b2c3d4:s2:steam',
+      msg_id: 'card-msg-1',
+      target_id: 'chan-77',
+      guild_id: 'guild-88',
+    };
+    const event: KookEventPayload = {
+      channel_type: 'GROUP',
+      type: 255,
+      target_id: 'chan-77',
+      author_id: '1', // KOOK system user ID — must NEVER be used as clicking user!
+      content: '[系统消息]',
+      msg_id: 'sys-evt-1',
+      msg_timestamp: 1_700_000_000_000,
+      extra: {
+        type: 'message_btn_click',
+        guild_id: 'guild-88',
+        channel_name: 'bot-setup',
+        code: 'dm-chat-code',
+        author: {
+          id: '1',
+          roles: [12, 34],
+        },
+        body: { ...body },
+      },
+    };
+
+    expect(extractButtonClickEvent(event)).toEqual({
+      userId: 'real-clicker-42',
+      value: 'w:a1b2c3d4:s2:steam',
+      msgId: 'card-msg-1',
+      targetId: 'chan-77',
+      guildId: 'guild-88',
+      channelType: 'GROUP',
+    });
+  });
+
+  it('supports PERSON DM button clicks without guild_id', () => {
+    const event: KookEventPayload = {
+      channel_type: 'PERSON',
+      type: 255,
+      target_id: 'bot-id',
+      author_id: '1',
+      content: '',
+      msg_id: 'sys-dm-1',
+      msg_timestamp: 1_700_000_000_000,
+      extra: {
+        type: 'message_btn_click',
+        code: 'chat-dm-99',
+        body: {
+          user_id: 'dm-user-99',
+          value: 'w:pick:guild-1:chan-1',
+          msg_id: 'card-dm-1',
+          target_id: 'bot-id',
+        },
+      },
+    };
+
+    expect(extractButtonClickEvent(event)).toEqual({
+      userId: 'dm-user-99',
+      value: 'w:pick:guild-1:chan-1',
+      msgId: 'card-dm-1',
+      targetId: 'bot-id',
+      channelType: 'PERSON',
+    });
+  });
+
+  it('returns null for non-button events or when extra.body.user_id is missing (never falls back to author_id)', () => {
+    expect(
+      extractButtonClickEvent({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'chan-1',
+        author_id: 'u1',
+        content: 'hi',
+        msg_id: 'm1',
+        msg_timestamp: 1,
+      }),
+    ).toBeNull();
+
+    expect(
+      extractButtonClickEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'chan-1',
+        author_id: '1',
+        content: '',
+        msg_id: 'm2',
+        msg_timestamp: 1,
+        extra: {
+          type: 'self_joined_guild',
+          body: { guild_id: 'g1', state: '' },
+        },
+      }),
+    ).toBeNull();
+
+    expect(
+      extractButtonClickEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'chan-1',
+        author_id: '1',
+        content: '',
+        msg_id: 'm3',
+        msg_timestamp: 1,
+        extra: {
+          type: 'message_btn_click',
+          body: {
+            value: 'w:pick:g1:c1',
+            msg_id: 'card-1',
+            target_id: 'chan-1',
+          },
+        },
+      }),
+    ).toBeNull();
+
+    expect(
+      extractButtonClickEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'chan-1',
+        author_id: '1',
+        content: '',
+        msg_id: 'm4',
+        msg_timestamp: 1,
+        extra: {
+          type: 'message_btn_click',
+          body: {
+            user_id: 'u1',
+            value: '   ',
+            msg_id: 'card-1',
+            target_id: 'chan-1',
+          },
+        },
+      }),
+    ).toBeNull();
   });
 });

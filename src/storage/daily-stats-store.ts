@@ -175,6 +175,7 @@ function mapRow(row: RawDailyMatchStatRow): DailyMatchPlayerRecord {
 }
 
 export class DailyStatsStore {
+  readonly channelId: string;
   private readonly db: DatabaseSync;
   private readonly nowIso: () => string;
 
@@ -184,12 +185,22 @@ export class DailyStatsStore {
   private readonly stmtGetMeta: StatementSync;
   private readonly stmtSetMeta: StatementSync;
 
-  constructor(db: DatabaseSync, nowIso: () => string = () => new Date().toISOString()) {
+  constructor(
+    db: DatabaseSync,
+    channelId: string,
+    nowIso: () => string = () => new Date().toISOString(),
+  ) {
+    const normalized = channelId.trim();
+    if (!normalized) {
+      throw new Error('DailyStatsStore requires a non-empty channelId');
+    }
+    this.channelId = normalized;
     this.db = db;
     this.nowIso = nowIso;
 
     this.stmtUpsert = db.prepare(`
       INSERT INTO daily_match_stats (
+        channel_id,
         match_id, account_id, gaming_date, pubg_name, display_name, roster_id,
         rank, total_teams, won, map_zh, mode_label,
         started_at_ms, finished_at_ms, duration_sec,
@@ -200,6 +211,7 @@ export class DailyStatsStore {
         friendly_fire_damage, died_outside_safe_zone, self_killed,
         telemetry_degraded, recorded_at
       ) VALUES (
+        ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?,
@@ -210,7 +222,7 @@ export class DailyStatsStore {
         ?, ?, ?,
         ?, ?
       )
-      ON CONFLICT(match_id, account_id) DO UPDATE SET
+      ON CONFLICT(channel_id, match_id, account_id) DO UPDATE SET
         gaming_date = excluded.gaming_date,
         pubg_name = excluded.pubg_name,
         display_name = excluded.display_name,
@@ -248,20 +260,22 @@ export class DailyStatsStore {
 
     this.stmtListByDate = db.prepare(`
       SELECT * FROM daily_match_stats
-      WHERE gaming_date = ?
+      WHERE channel_id = ? AND gaming_date = ?
       ORDER BY finished_at_ms ASC, match_id ASC, account_id ASC
     `);
 
     this.stmtLatestFinishedAt = db.prepare(`
       SELECT MAX(finished_at_ms) AS max_finished_at_ms
       FROM daily_match_stats
-      WHERE gaming_date = ?
+      WHERE channel_id = ? AND gaming_date = ?
     `);
 
-    this.stmtGetMeta = db.prepare(`SELECT value FROM bot_meta WHERE key = ?`);
+    this.stmtGetMeta = db.prepare(
+      'SELECT value FROM channel_meta WHERE channel_id = ? AND key = ?',
+    );
     this.stmtSetMeta = db.prepare(`
-      INSERT INTO bot_meta (key, value) VALUES (?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      INSERT INTO channel_meta (channel_id, key, value) VALUES (?, ?, ?)
+      ON CONFLICT(channel_id, key) DO UPDATE SET value = excluded.value
     `);
   }
 
@@ -273,6 +287,7 @@ export class DailyStatsStore {
     withTransaction(this.db, () => {
       for (const r of records) {
         this.stmtUpsert.run(
+          this.channelId,
           r.matchId,
           r.accountId,
           r.gamingDate,
@@ -314,12 +329,15 @@ export class DailyStatsStore {
   }
 
   listByGamingDate(gamingDate: string): DailyMatchPlayerRecord[] {
-    const rows = this.stmtListByDate.all(gamingDate) as unknown as RawDailyMatchStatRow[];
+    const rows = this.stmtListByDate.all(
+      this.channelId,
+      gamingDate,
+    ) as unknown as RawDailyMatchStatRow[];
     return rows.map(mapRow);
   }
 
   getLatestFinishedAtMs(gamingDate: string): number | null {
-    const row = this.stmtLatestFinishedAt.get(gamingDate) as
+    const row = this.stmtLatestFinishedAt.get(this.channelId, gamingDate) as
       | { max_finished_at_ms: number | null }
       | undefined;
     return typeof row?.max_finished_at_ms === 'number' && Number.isFinite(row.max_finished_at_ms)
@@ -328,7 +346,7 @@ export class DailyStatsStore {
   }
 
   getLastSummarizedFinishedAtMs(gamingDate: string): number | null {
-    const row = this.stmtGetMeta.get(`${META_KEY_PREFIX}${gamingDate}`) as
+    const row = this.stmtGetMeta.get(this.channelId, `${META_KEY_PREFIX}${gamingDate}`) as
       | { value: string }
       | undefined;
     if (!row?.value) {
@@ -348,6 +366,10 @@ export class DailyStatsStore {
   }
 
   markDailySummarySent(gamingDate: string, latestFinishedAtMs: number): void {
-    this.stmtSetMeta.run(`${META_KEY_PREFIX}${gamingDate}`, String(Math.round(latestFinishedAtMs)));
+    this.stmtSetMeta.run(
+      this.channelId,
+      `${META_KEY_PREFIX}${gamingDate}`,
+      String(Math.round(latestFinishedAtMs)),
+    );
   }
 }

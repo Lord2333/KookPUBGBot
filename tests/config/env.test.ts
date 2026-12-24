@@ -1,8 +1,9 @@
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadConfig } from '../../src/config/env.js';
+import { loadConfig, resolveLegacyPrimaryChannelId } from '../../src/config/env.js';
 
 const BASE_ENV: NodeJS.ProcessEnv = {
   KOOK_BOT_TOKEN: 'test-kook-token',
@@ -26,7 +27,7 @@ describe('loadConfig', () => {
     }
   });
 
-  it('applies documented defaults when only required env vars are provided', () => {
+  it('applies documented defaults when only legacy env vars are provided (Mode A keeps onboarding disabled)', () => {
     const cwd = makeTempDir();
     const config = loadConfig({ ...BASE_ENV }, cwd);
 
@@ -59,6 +60,22 @@ describe('loadConfig', () => {
       updateCheckRepo: 'Lord2333/KookPUBGBot',
       updateCheckBranch: 'main',
       updateCheckIntervalHours: 6,
+      channelsFilePath: './data/channels.json',
+      configMasterKey: null,
+      superAdminKookIds: [],
+      selfServeOnboardingEnabled: false,
+      selfServeOnboardingExplicit: false,
+      inviteCodeRequired: false,
+      llmAllowPrivateUrl: undefined,
+      dynamicAllowDefaultPubgKey: false,
+      dynamicAllowDefaultLlm: false,
+      maxActiveChannels: 8,
+      minPollIntervalSec: 30,
+      telemetryConcurrency: 1,
+      renderTimeoutMs: 20000,
+      renderMaxQueueSize: 50,
+      browserMaxRendersBeforeRecycle: 50,
+      systemNotifyChannelId: 'channel-123',
     });
   });
 
@@ -196,22 +213,91 @@ describe('loadConfig', () => {
     expect(fallback.pubgHttpProxy).toBe('http://general-proxy.local:3128');
   });
 
-  it('throws descriptive validation errors when required keys are missing', () => {
+  it('throws descriptive validation errors when KOOK_BOT_TOKEN is missing or onboarding is disabled without any channel source', () => {
     const cwd = makeTempDir();
 
     expect(() => loadConfig({}, cwd)).toThrow(/KOOK_BOT_TOKEN/);
-    expect(() => loadConfig({}, cwd)).toThrow(/KOOK_CHANNEL_ID/);
-    expect(() => loadConfig({}, cwd)).toThrow(/PUBG_API_KEY/);
+
+    // Zero-channel cold start is allowed when onboarding is not explicitly disabled
+    const coldStart = loadConfig({ KOOK_BOT_TOKEN: 'tok' }, cwd);
+    expect(coldStart.kookChannelId).toBeUndefined();
+    expect(coldStart.pubgApiKey).toBeUndefined();
+    expect(coldStart.selfServeOnboardingEnabled).toBe(true);
+    expect(coldStart.selfServeOnboardingExplicit).toBe(false);
+    expect(coldStart.systemNotifyChannelId).toBeUndefined();
+
+    // Explicitly disabling onboarding with neither legacy channel nor channels.json fails fast
+    expect(() =>
+      loadConfig(
+        {
+          KOOK_BOT_TOKEN: 'tok',
+          SELF_SERVE_ONBOARDING_ENABLED: 'false',
+        },
+        cwd,
+      ),
+    ).toThrow(/KOOK_CHANNEL_ID|PUBG_API_KEY|channels\.json/i);
 
     expect(() =>
       loadConfig(
         {
           KOOK_BOT_TOKEN: 'tok',
           KOOK_CHANNEL_ID: 'ch',
+          SELF_SERVE_ONBOARDING_ENABLED: 'false',
         },
         cwd,
       ),
     ).toThrow(/PUBG_API_KEY/);
+
+    // Having an existing SQLite DB file satisfies the check so createApp can verify stored dynamic channels
+    const dbCwd = makeTempDir();
+    mkdirSync(join(dbCwd, 'data'), { recursive: true });
+    writeFileSync(join(dbCwd, 'data', 'bot.sqlite'), '', 'utf8');
+    const withExistingDb = loadConfig(
+      {
+        KOOK_BOT_TOKEN: 'tok',
+        SELF_SERVE_ONBOARDING_ENABLED: 'false',
+      },
+      dbCwd,
+    );
+    expect(withExistingDb.selfServeOnboardingEnabled).toBe(false);
+    expect(withExistingDb.selfServeOnboardingExplicit).toBe(true);
+    expect(withExistingDb.systemNotifyChannelId).toBeUndefined();
+
+    // :memory: and file: DB_PATH do not count as an existing persisted DB file
+    expect(() =>
+      loadConfig(
+        {
+          KOOK_BOT_TOKEN: 'tok',
+          DB_PATH: ':memory:',
+          SELF_SERVE_ONBOARDING_ENABLED: 'false',
+        },
+        makeTempDir(),
+      ),
+    ).toThrow(/KOOK_CHANNEL_ID|PUBG_API_KEY/i);
+    expect(() =>
+      loadConfig(
+        {
+          KOOK_BOT_TOKEN: 'tok',
+          DB_PATH: 'file:memdb1?mode=memory&cache=shared',
+          SELF_SERVE_ONBOARDING_ENABLED: 'false',
+        },
+        makeTempDir(),
+      ),
+    ).toThrow(/KOOK_CHANNEL_ID|PUBG_API_KEY/i);
+
+    // Having channels.json present satisfies channel source even when onboarding is explicitly false
+    mkdirSync(join(cwd, 'data'), { recursive: true });
+    writeFileSync(join(cwd, 'data', 'channels.json'), '{"version":1,"channels":[]}', 'utf8');
+    const withFile = loadConfig(
+      {
+        KOOK_BOT_TOKEN: 'tok',
+        SELF_SERVE_ONBOARDING_ENABLED: 'false',
+      },
+      cwd,
+    );
+    expect(withFile.selfServeOnboardingEnabled).toBe(false);
+    expect(withFile.selfServeOnboardingExplicit).toBe(true);
+    expect(withFile.systemNotifyChannelId).toBeUndefined();
   });
 
   it('throws descriptive errors for invalid enum, boolean, number, or JSON seed values', () => {
@@ -648,4 +734,129 @@ describe('loadConfig', () => {
       loadConfig({ ...BASE_ENV, ADVICE_MODE: 'rules', LLM_BASE_URL: 'ftp://bad.local' }, cwd),
     ).toThrow(/LLM_BASE_URL/);
   });
+
+  it('parses all Phase 1 multi-channel global env vars and validates ranges and CONFIG_MASTER_KEY without leaking secrets', () => {
+    const cwd = makeTempDir();
+    const rawKey = randomBytes(32);
+    const hexKey = rawKey.toString('hex');
+
+    const config = loadConfig(
+      {
+        ...BASE_ENV,
+        CHANNELS_FILE_PATH: './custom/channels.json',
+        CONFIG_MASTER_KEY: hexKey,
+        SUPER_ADMIN_KOOK_IDS: ' sa-1, sa-2 , sa-1 ',
+        SELF_SERVE_ONBOARDING_ENABLED: 'true',
+        INVITE_CODE_REQUIRED: 'true',
+        LLM_ALLOW_PRIVATE_URL: 'false',
+        DYNAMIC_ALLOW_DEFAULT_PUBG_KEY: 'true',
+        DYNAMIC_ALLOW_DEFAULT_LLM: 'true',
+        MAX_ACTIVE_CHANNELS: '24',
+        MIN_POLL_INTERVAL_SEC: '15',
+        TELEMETRY_CONCURRENCY: '2',
+        RENDER_TIMEOUT_MS: '35000',
+        RENDER_MAX_QUEUE_SIZE: '100',
+        BROWSER_MAX_RENDERS_BEFORE_RECYCLE: '0',
+        SYSTEM_NOTIFY_CHANNEL_ID: 'ops-channel-9',
+      },
+      cwd,
+    );
+
+    expect(config.channelsFilePath).toBe('./custom/channels.json');
+    expect(config.configMasterKey).toEqual(rawKey);
+    expect(config.superAdminKookIds).toEqual(['sa-1', 'sa-2']);
+    expect(config.selfServeOnboardingEnabled).toBe(true);
+    expect(config.selfServeOnboardingExplicit).toBe(true);
+    expect(config.inviteCodeRequired).toBe(true);
+    expect(config.llmAllowPrivateUrl).toBe(false);
+    expect(config.dynamicAllowDefaultPubgKey).toBe(true);
+    expect(config.dynamicAllowDefaultLlm).toBe(true);
+    expect(config.maxActiveChannels).toBe(24);
+    expect(config.minPollIntervalSec).toBe(15);
+    expect(config.telemetryConcurrency).toBe(2);
+    expect(config.renderTimeoutMs).toBe(35000);
+    expect(config.renderMaxQueueSize).toBe(100);
+    expect(config.browserMaxRendersBeforeRecycle).toBe(0);
+    expect(config.systemNotifyChannelId).toBe('ops-channel-9');
+
+    // Invalid CONFIG_MASTER_KEY must fail without echoing the secret
+    const badKey = 'leaked-master-key-value-do-not-print';
+    let keyErr: Error | undefined;
+    try {
+      loadConfig({ ...BASE_ENV, CONFIG_MASTER_KEY: badKey }, cwd);
+    } catch (err) {
+      keyErr = err as Error;
+    }
+    expect(keyErr?.message).toMatch(/CONFIG_MASTER_KEY/);
+    expect(keyErr?.message).not.toContain(badKey);
+
+    // Bounds validation
+    expect(() => loadConfig({ ...BASE_ENV, MAX_ACTIVE_CHANNELS: '0' }, cwd)).toThrow(/MAX_ACTIVE_CHANNELS/);
+    expect(() => loadConfig({ ...BASE_ENV, MAX_ACTIVE_CHANNELS: '101' }, cwd)).toThrow(/MAX_ACTIVE_CHANNELS/);
+    expect(() => loadConfig({ ...BASE_ENV, MIN_POLL_INTERVAL_SEC: '14' }, cwd)).toThrow(/MIN_POLL_INTERVAL_SEC/);
+    expect(() => loadConfig({ ...BASE_ENV, MIN_POLL_INTERVAL_SEC: '3601' }, cwd)).toThrow(/MIN_POLL_INTERVAL_SEC/);
+    expect(() => loadConfig({ ...BASE_ENV, TELEMETRY_CONCURRENCY: '9' }, cwd)).toThrow(/TELEMETRY_CONCURRENCY/);
+    expect(() => loadConfig({ ...BASE_ENV, RENDER_TIMEOUT_MS: '4999' }, cwd)).toThrow(/RENDER_TIMEOUT_MS/);
+    expect(() => loadConfig({ ...BASE_ENV, RENDER_MAX_QUEUE_SIZE: '4' }, cwd)).toThrow(/RENDER_MAX_QUEUE_SIZE/);
+    expect(() => loadConfig({ ...BASE_ENV, BROWSER_MAX_RENDERS_BEFORE_RECYCLE: '10001' }, cwd)).toThrow(/BROWSER_MAX_RENDERS_BEFORE_RECYCLE/);
+    expect(() => loadConfig({ ...BASE_ENV, SELF_SERVE_ONBOARDING_ENABLED: 'maybe' }, cwd)).toThrow(/SELF_SERVE_ONBOARDING_ENABLED/);
+    expect(() => loadConfig({ ...BASE_ENV, LLM_ALLOW_PRIVATE_URL: 'maybe' }, cwd)).toThrow(/LLM_ALLOW_PRIVATE_URL/);
+  });
+
+  it('infers selfServeOnboardingEnabled and systemNotifyChannelId accurately for Mode A vs multi-channel modes', () => {
+    const cwd = makeTempDir();
+
+    // Legacy Mode A without super admins or channels.json -> onboarding false, notify falls back to kookChannelId
+    const modeA = loadConfig({ ...BASE_ENV, INTERACTION_MODE: 'push_only' }, cwd);
+    expect(modeA.selfServeOnboardingEnabled).toBe(false);
+    expect(modeA.selfServeOnboardingExplicit).toBe(false);
+    expect(modeA.systemNotifyChannelId).toBe('channel-123');
+
+    // Legacy Mode B (interactive) -> onboarding true
+    const modeB = loadConfig({ ...BASE_ENV, INTERACTION_MODE: 'interactive' }, cwd);
+    expect(modeB.selfServeOnboardingEnabled).toBe(true);
+    expect(modeB.systemNotifyChannelId).toBe('channel-123');
+
+    // Legacy Mode A WITH SUPER_ADMIN_KOOK_IDS -> onboarding true
+    const modeAWithSuperAdmin = loadConfig(
+      { ...BASE_ENV, INTERACTION_MODE: 'push_only', SUPER_ADMIN_KOOK_IDS: '99999' },
+      cwd,
+    );
+    expect(modeAWithSuperAdmin.selfServeOnboardingEnabled).toBe(true);
+
+    // Presence of channels.json -> onboarding true, systemNotifyChannelId does NOT fall back to kookChannelId
+    mkdirSync(join(cwd, 'data'), { recursive: true });
+    writeFileSync(join(cwd, 'data', 'channels.json'), '{"version":1,"channels":[]}', 'utf8');
+    const withChannelsFile = loadConfig({ ...BASE_ENV, INTERACTION_MODE: 'push_only' }, cwd);
+    expect(withChannelsFile.selfServeOnboardingEnabled).toBe(true);
+    expect(withChannelsFile.systemNotifyChannelId).toBeUndefined();
+  });
+
+  it('resolves legacyPrimaryChannelId in documented precedence order', () => {
+    expect(
+      resolveLegacyPrimaryChannelId({ kookChannelId: 'env-ch' }, [
+        { channelId: 'file-1' },
+        { channelId: 'file-primary', legacyPrimary: true },
+      ]),
+    ).toBe('file-primary');
+
+    expect(
+      resolveLegacyPrimaryChannelId({ kookChannelId: 'env-ch' }, [
+        { channelId: 'file-1' },
+        { channelId: 'file-2' },
+      ]),
+    ).toBe('env-ch');
+
+    expect(
+      resolveLegacyPrimaryChannelId({ kookChannelId: undefined }, [{ channelId: 'only-one' }]),
+    ).toBe('only-one');
+
+    expect(
+      resolveLegacyPrimaryChannelId({ kookChannelId: undefined }, [
+        { channelId: 'a' },
+        { channelId: 'b' },
+      ]),
+    ).toBeUndefined();
+  });
 });
+

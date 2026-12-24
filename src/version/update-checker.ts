@@ -1,7 +1,7 @@
 import { ProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import type { KookRestClient } from '../kook/rest-client.js';
 import type { LoggerLike } from '../kook/ws-client.js';
-import type { MatchStore } from '../storage/match-store.js';
+import type { GlobalMetaStore } from '../storage/global-meta-store.js';
 import { formatDisplayVersion, isNewerVersion, normalizeVersion, parseSemver } from './version.js';
 
 export const DEFAULT_UPDATE_CHECK_REPO = 'Lord2333/KookPUBGBot';
@@ -37,13 +37,24 @@ export interface UpdateCheckResult {
   releaseUrl: string;
 }
 
+export type UpdateCheckerMetaStore = Pick<
+  GlobalMetaStore,
+  'getLastNotifiedVersion' | 'setLastNotifiedVersion'
+>;
+
 export interface UpdateCheckerOptions {
   currentVersion: string;
   repo: string;
   branch?: string;
-  kookChannelId: string;
-  kookClient: Pick<KookRestClient, 'sendChannelMessage'>;
-  matchStore: Pick<MatchStore, 'getLastNotifiedVersion' | 'setLastNotifiedVersion'>;
+  /** Target system notification channel ID; when undefined/blank, logs updates without sending KOOK messages. */
+  systemNotifyChannelId?: string;
+  /** @deprecated Use `systemNotifyChannelId` instead. */
+  kookChannelId?: string;
+  kookClient?: Pick<KookRestClient, 'sendChannelMessage'>;
+  /** Preferred global metadata store (`bot_meta`). */
+  globalMetaStore?: UpdateCheckerMetaStore;
+  /** @deprecated Use `globalMetaStore` instead. */
+  matchStore?: UpdateCheckerMetaStore;
   logger: LoggerLike;
   intervalMs?: number;
   timeoutMs?: number;
@@ -92,12 +103,9 @@ export class UpdateChecker {
   private readonly currentVersion: string;
   private readonly repo: string;
   private readonly branch: string;
-  private readonly kookChannelId: string;
-  private readonly kookClient: Pick<KookRestClient, 'sendChannelMessage'>;
-  private readonly matchStore: Pick<
-    MatchStore,
-    'getLastNotifiedVersion' | 'setLastNotifiedVersion'
-  >;
+  private readonly systemNotifyChannelId: string | undefined;
+  private readonly kookClient: Pick<KookRestClient, 'sendChannelMessage'> | undefined;
+  private readonly metaStore: UpdateCheckerMetaStore;
   private readonly logger: LoggerLike;
   private readonly intervalMs: number;
   private readonly timeoutMs: number;
@@ -110,12 +118,20 @@ export class UpdateChecker {
   private stopRequested = false;
 
   constructor(options: UpdateCheckerOptions) {
+    const metaStore = options.globalMetaStore ?? options.matchStore;
+    if (!metaStore) {
+      throw new Error('UpdateChecker requires globalMetaStore (or deprecated matchStore)');
+    }
+
+    const rawChannelId = options.systemNotifyChannelId ?? options.kookChannelId;
+    const trimmedChannelId = rawChannelId?.trim();
+
     this.currentVersion = normalizeVersion(options.currentVersion);
     this.repo = options.repo.trim().replace(/^\/+|\/+$/g, '');
     this.branch = options.branch?.trim() || DEFAULT_UPDATE_CHECK_BRANCH;
-    this.kookChannelId = options.kookChannelId;
+    this.systemNotifyChannelId = trimmedChannelId ? trimmedChannelId : undefined;
     this.kookClient = options.kookClient;
-    this.matchStore = options.matchStore;
+    this.metaStore = metaStore;
     this.logger = options.logger;
     this.intervalMs =
       options.intervalMs ?? DEFAULT_UPDATE_CHECK_INTERVAL_HOURS * 60 * 60 * 1000;
@@ -230,7 +246,7 @@ export class UpdateChecker {
       };
     }
 
-    const lastNotified = this.matchStore.getLastNotifiedVersion();
+    const lastNotified = this.metaStore.getLastNotifiedVersion();
     if (lastNotified !== null && normalizeVersion(lastNotified) === remoteVersion) {
       return {
         checked: true,
@@ -253,20 +269,41 @@ export class UpdateChecker {
       };
     }
 
-    const message = formatUpdateNotificationMessage(
-      this.currentVersion,
-      remoteVersion,
-      releaseUrl,
-    );
-    try {
-      await this.kookClient.sendChannelMessage(this.kookChannelId, message);
-      this.matchStore.setLastNotifiedVersion(remoteVersion);
+    if (!this.systemNotifyChannelId || !this.kookClient) {
       this.logger.info(
         {
           repo: this.repo,
           currentVersion: this.currentVersion,
           latestVersion: remoteVersion,
           releaseUrl,
+        },
+        'New version available; SYSTEM_NOTIFY_CHANNEL_ID is not configured, logging only',
+      );
+      return {
+        checked: true,
+        currentVersion: this.currentVersion,
+        latestVersion: remoteVersion,
+        hasUpdate: true,
+        notified: false,
+        releaseUrl,
+      };
+    }
+
+    const message = formatUpdateNotificationMessage(
+      this.currentVersion,
+      remoteVersion,
+      releaseUrl,
+    );
+    try {
+      await this.kookClient.sendChannelMessage(this.systemNotifyChannelId, message);
+      this.metaStore.setLastNotifiedVersion(remoteVersion);
+      this.logger.info(
+        {
+          repo: this.repo,
+          currentVersion: this.currentVersion,
+          latestVersion: remoteVersion,
+          releaseUrl,
+          channelId: this.systemNotifyChannelId,
         },
         'Sent new version update notification to KOOK channel',
       );
@@ -284,6 +321,7 @@ export class UpdateChecker {
           err: formatError(err),
           repo: this.repo,
           latestVersion: remoteVersion,
+          channelId: this.systemNotifyChannelId,
         },
         'Failed to send update notification to KOOK channel; will retry next check',
       );

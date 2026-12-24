@@ -1,6 +1,6 @@
-import type { LlmConfig } from '../config/env.js';
 import {
   LlmAdviceProvider,
+  type LlmConfigWithPrivacy,
   type LlmProviderRuntimeOptions,
 } from './llm-advice-provider.js';
 import { RuleBasedAdviceProvider } from './rule-provider.js';
@@ -12,7 +12,7 @@ import type {
   PlayerAdvice,
 } from './types.js';
 
-export { LlmAdviceProvider, type LlmProviderRuntimeOptions };
+export { LlmAdviceProvider, type LlmConfigWithPrivacy, type LlmProviderRuntimeOptions };
 
 export class NoopAdviceProvider implements AdviceProvider {
   readonly name = 'off';
@@ -46,7 +46,7 @@ export class ReservedLlmAdviceProvider implements AdviceProvider {
 export function createAdviceProvider(
   mode: AdviceMode,
   logger: AdviceLogger,
-  llmConfig?: LlmConfig,
+  llmConfig?: LlmConfigWithPrivacy,
   options?: LlmProviderRuntimeOptions,
 ): AdviceProvider {
   switch (mode) {

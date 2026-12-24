@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "defaults": {
+    "pubgPlatform": "steam",
+    "interactionMode": "interactive",
+    "pollIntervalSec": 120,
+    "pollActiveIdleMinutes": 26,
+    "maxMatchAgeMinutes": 60,
+    "includeIbr": true,
+    "includeArcade": false,
+    "includeCustom": false,
+    "dailySummaryEnabled": true,
+    "timezone": "Asia/Shanghai",
+    "adviceMode": "rules",
+    "pubgApiKey": "env:PUBG_API_KEY",
+    "pubgHttpProxy": "env:PUBG_HTTP_PROXY"
+  },
+  "channels": [
+    {
+      "channelId": "1111111111111111",
+      "guildId": "9999999999999999",
+      "name": "今天你鸡了吗",
+      "legacyPrimary": true,
+      "enabled": true,
+      "interactionMode": "interactive",
+      "pubgApiKey": "env:PUBG_KEY_CH1",
+      "pubgRateLimitRpm": 10,
+      "adminKookIds": ["12345678"],
+      "pollIntervalSec": 120,
+      "pollSchedule": {
+        "0 1 * * *": "60",
+        "0 18 * * *": "5"
+      },
+      "adviceMode": "llm",
+      "llm": {
+        "baseUrl": "https://relay-a.example.com/v1",
+        "apiKey": "env:LLM_KEY_CH1",
+        "model": "deepseek-chat",
+        "scope": "both",
+        "style": "balanced",
+        "timeoutMs": 15000,
+        "maxRetries": 1,
+        "allowPrivateLlmUrl": false
+      },
+      "seedPlayers": [
+        { "pubgName": "Alice", "displayName": "阿丽" }
+      ]
+    }
+  ]
+}

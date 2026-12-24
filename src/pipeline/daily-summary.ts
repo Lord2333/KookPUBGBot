@@ -501,7 +501,10 @@ export class DailySummaryService {
       anyTelemetryDegraded: context.anyTelemetryDegraded,
     };
 
-    const png = await this.cardRenderer.renderDailySummary(viewModel);
+    const png = await this.cardRenderer.renderDailySummary(viewModel, {
+      priority: force ? 'high' : 'normal',
+      channelId: this.kookChannelId,
+    });
     const safeDate = gamingDate.replace(/[^0-9-]/g, '');
     const filename = `pubg-daily-summary-${safeDate || 'today'}.png`;
     const assetUrl = await this.kookClient.uploadAsset(png, filename);

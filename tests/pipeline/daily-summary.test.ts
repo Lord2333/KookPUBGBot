@@ -197,7 +197,7 @@ describe('DailySummaryService & aggregation', () => {
   it('pushes daily summary once per unsummarized watermark, re-pushes on newer evening match, and supports force bypass', async () => {
     const db = openDatabase(':memory:');
     openDbs.push(db);
-    const dailyStatsStore = new DailyStatsStore(db);
+    const dailyStatsStore = new DailyStatsStore(db, 'chan-1');
 
     const renderedViewModels: DailySummaryCardViewModel[] = [];
     const cardRenderer = {
@@ -249,6 +249,11 @@ describe('DailySummaryService & aggregation', () => {
     });
     expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(1);
     expect(renderedViewModels[0]?.reviews).toHaveLength(1);
+    expect(cardRenderer.renderDailySummary).toHaveBeenNthCalledWith(
+      1,
+      expect.any(Object),
+      { priority: 'normal', channelId: 'chan-1' },
+    );
 
     // Repeating without new matches is deduplicated
     const dupRes = await service.pushDailySummary();
@@ -256,10 +261,15 @@ describe('DailySummaryService & aggregation', () => {
     expect(dupRes.skippedReason).toBe('already_summarized');
     expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(1);
 
-    // Manual force: true bypasses deduplication
+    // Manual force: true bypasses deduplication and renders with high priority
     const forcedRes = await service.pushDailySummary({ force: true });
     expect(forcedRes.sent).toBe(true);
     expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(2);
+    expect(cardRenderer.renderDailySummary).toHaveBeenNthCalledWith(
+      2,
+      expect.any(Object),
+      { priority: 'high', channelId: 'chan-1' },
+    );
 
     // Evening match arrives -> auto-push sends updated full-day summary (2 matches)
     dailyStatsStore.recordMatchPlayerStats([
@@ -282,7 +292,7 @@ describe('DailySummaryService & aggregation', () => {
   it('degrades gracefully when reviewProvider throws and still sends the stats summary card', async () => {
     const db = openDatabase(':memory:');
     openDbs.push(db);
-    const dailyStatsStore = new DailyStatsStore(db);
+    const dailyStatsStore = new DailyStatsStore(db, 'chan-1');
     dailyStatsStore.recordMatchPlayerStats([
       makeRecord({ matchId: 'm-1', accountId: 'acc-alice' }),
     ]);
@@ -321,6 +331,7 @@ describe('DailySummaryService & aggregation', () => {
         overallHeadline: null,
         reviews: [],
       }),
+      { priority: 'normal', channelId: 'chan-1' },
     );
   });
 });

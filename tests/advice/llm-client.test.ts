@@ -1,7 +1,10 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import pino from 'pino';
-import { ProxyAgent } from 'undici';
+import { Agent, ProxyAgent } from 'undici';
 import { describe, expect, it, vi } from 'vitest';
 import type { AdviceLogger } from '../../src/advice/types.js';
+import { SsrfBlockedError, type SafeDnsLookupFn } from '../../src/security/ssrf-guard.js';
 import {
   LlmClientError,
   OpenAiCompatLlmClient,
@@ -635,5 +638,305 @@ describe('OpenAiCompatLlmClient', () => {
     expect(JSON.parse(lines[0]!).status).toBe(429);
     expect(JSON.parse(lines[1]!).status).toBe(200);
     closeSpy.mockRestore();
+  });
+
+  it('blocks http://, localhost, internal hosts, and private IPs by default without calling fetch or retrying', async () => {
+    const blockedUrls = [
+      'http://relay.example.com/v1',
+      'https://localhost/v1',
+      'https://host.docker.internal/v1',
+      'https://127.0.0.1/v1',
+      'https://169.254.169.254/v1',
+      'https://10.0.0.1/v1',
+    ];
+
+    for (const baseUrl of blockedUrls) {
+      const fetchImpl = vi.fn<typeof fetch>();
+      const client = new OpenAiCompatLlmClient({
+        baseUrl,
+        apiKey,
+        model: 'gpt-4o-mini',
+        maxRetries: 3,
+        retryBaseDelayMs: 0,
+        fetchImpl,
+      });
+
+      await expect(
+        client.completeJson({ messages: [{ role: 'user', content: 'ping' }] }),
+      ).rejects.toMatchObject({
+        name: 'LlmClientError',
+        retryable: false,
+      });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      await client.close();
+    }
+  });
+
+  it('blocks DNS resolving to private IPs via lookupImpl and attaches/closes safePublicDispatcher', async () => {
+    const privateLookup: SafeDnsLookupFn = (_host, _opts, cb) => {
+      cb(null, [{ address: '10.20.30.40', family: 4 }]);
+    };
+    const fetchImpl = vi.fn<typeof fetch>();
+    const blockedClient = new OpenAiCompatLlmClient({
+      baseUrl: 'https://rebind.example.com/v1',
+      apiKey,
+      model: 'gpt-4o-mini',
+      maxRetries: 2,
+      retryBaseDelayMs: 0,
+      fetchImpl,
+      lookupImpl: privateLookup,
+    });
+
+    await expect(
+      blockedClient.completeJson({ messages: [{ role: 'user', content: 'ping' }] }),
+    ).rejects.toMatchObject({
+      name: 'LlmClientError',
+      retryable: false,
+      message: expect.stringMatching(/non-public IP/i),
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await blockedClient.close();
+
+    // Public DNS lookup passes pre-check, attaches safe Agent dispatcher, sets redirect:'error', and closes idempotently
+    const closeSpy = vi.spyOn(Agent.prototype, 'close').mockResolvedValue(undefined);
+    const publicLookup: SafeDnsLookupFn = (_host, _opts, cb) => {
+      cb(null, [{ address: '93.184.216.34', family: 4 }]);
+    };
+    const okFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(chatCompletionResponse('{"ok":true}'));
+    const safeClient = new OpenAiCompatLlmClient({
+      baseUrl: 'https://public.example.com/v1',
+      apiKey,
+      model: 'gpt-4o-mini',
+      fetchImpl: okFetch,
+      lookupImpl: publicLookup,
+    });
+
+    try {
+      const result = await safeClient.completeJson({ messages: [{ role: 'user', content: 'hi' }] });
+      expect(result.data).toEqual({ ok: true });
+      const init = okFetch.mock.calls[0]?.[1] as { dispatcher?: unknown; redirect?: string } | undefined;
+      expect(init?.redirect).toBe('error');
+      expect(init?.dispatcher).toBeInstanceOf(Agent);
+    } finally {
+      await safeClient.close();
+      await safeClient.close();
+    }
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    closeSpy.mockRestore();
+  });
+
+  it('never retries runtime DNS-rebinding SsrfBlockedError or redirect errors', async () => {
+    const ssrfFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(
+        new TypeError('fetch failed', {
+          cause: new SsrfBlockedError('SSRF guard blocked "evil.example": non-public IP'),
+        }),
+      );
+    const ssrfClient = new OpenAiCompatLlmClient({
+      baseUrl: 'https://evil.example/v1',
+      apiKey,
+      model: 'gpt-4o-mini',
+      maxRetries: 2,
+      retryBaseDelayMs: 0,
+      fetchImpl: ssrfFetch,
+    });
+    await expect(
+      ssrfClient.completeJson({ messages: [{ role: 'user', content: 'hi' }] }),
+    ).rejects.toMatchObject({
+      name: 'LlmClientError',
+      retryable: false,
+      message: expect.stringMatching(/SSRF guard blocked/i),
+    });
+    expect(ssrfFetch).toHaveBeenCalledTimes(1);
+
+    const redirectRejectFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(
+        new TypeError('fetch failed', {
+          cause: new Error('unexpected redirect'),
+        }),
+      );
+    const redirectClient = new OpenAiCompatLlmClient({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey,
+      model: 'gpt-4o-mini',
+      maxRetries: 2,
+      retryBaseDelayMs: 0,
+      fetchImpl: redirectRejectFetch,
+    });
+    await expect(
+      redirectClient.completeJson({ messages: [{ role: 'user', content: 'hi' }] }),
+    ).rejects.toMatchObject({
+      name: 'LlmClientError',
+      retryable: false,
+      message: expect.stringMatching(/redirect/i),
+    });
+    expect(redirectRejectFetch).toHaveBeenCalledTimes(1);
+    expect(redirectRejectFetch.mock.calls[0]?.[1]?.redirect).toBe('error');
+
+    const redirectStatusFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/' } }),
+      );
+    const redirectStatusClient = new OpenAiCompatLlmClient({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey,
+      model: 'gpt-4o-mini',
+      maxRetries: 2,
+      retryBaseDelayMs: 0,
+      fetchImpl: redirectStatusFetch,
+    });
+    await expect(
+      redirectStatusClient.completeJson({ messages: [{ role: 'user', content: 'hi' }] }),
+    ).rejects.toMatchObject({
+      name: 'LlmClientError',
+      status: 302,
+      retryable: false,
+    });
+    expect(redirectStatusFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows local http:// endpoint when allowPrivateUrl is true', async () => {
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        const parsed = JSON.parse(body) as { max_tokens?: number; response_format?: unknown };
+        if (parsed.max_tokens === 1 && parsed.response_format === undefined) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: 'probe', choices: [{ message: { content: 'ok' } }] }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'chat-local',
+            model: 'ollama-local',
+            choices: [{ message: { content: '{"local":true}' } }],
+          }),
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const client = new OpenAiCompatLlmClient({
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'local-key',
+      model: 'ollama-local',
+      allowPrivateUrl: true,
+    });
+
+    try {
+      const probe = await client.probeConnection(5_000);
+      expect(probe.ok).toBe(true);
+      expect(probe.status).toBe(200);
+      expect(probe.latencyMs).toBeGreaterThanOrEqual(0);
+
+      const completion = await client.completeJson({
+        messages: [{ role: 'user', content: 'hi' }],
+      });
+      expect(completion.data).toEqual({ local: true });
+      expect(completion.model).toBe('ollama-local');
+    } finally {
+      await client.close();
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+    }
+  });
+
+  it('probeConnection sends minimal ping payload, enforces SSRF guard, and never leaks apiKey', async () => {
+    const okFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(chatCompletionResponse('ok'));
+    const okClient = new OpenAiCompatLlmClient({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey,
+      model: 'deepseek-chat',
+      maxRetries: 3,
+      fetchImpl: okFetch,
+    });
+    const okRes = await okClient.probeConnection(5_000);
+    expect(okRes.ok).toBe(true);
+    expect(okRes.status).toBe(200);
+    expect(okRes.latencyMs).toBeGreaterThanOrEqual(0);
+    expect(okFetch).toHaveBeenCalledTimes(1);
+    const okInit = okFetch.mock.calls[0]?.[1];
+    expect(okInit?.redirect).toBe('error');
+    const okBody = JSON.parse(String(okInit?.body));
+    expect(okBody).toEqual({
+      model: 'deepseek-chat',
+      messages: [{ role: 'user', content: 'ping' }],
+      max_tokens: 1,
+      temperature: 0,
+    });
+    expect(okBody).not.toHaveProperty('response_format');
+
+    const authFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ error: `bad key ${apiKey}` }, 401));
+    const authClient = new OpenAiCompatLlmClient({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey,
+      model: 'deepseek-chat',
+      maxRetries: 3,
+      fetchImpl: authFetch,
+    });
+    const authRes = await authClient.probeConnection();
+    expect(authRes.ok).toBe(false);
+    expect(authRes.status).toBe(401);
+    expect(authRes.error).toContain('401');
+    expect(authRes.error).not.toContain(apiKey);
+    expect(authFetch).toHaveBeenCalledTimes(1);
+
+    const ssrfFetch = vi.fn<typeof fetch>();
+    const ssrfClient = new OpenAiCompatLlmClient({
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      apiKey,
+      model: 'deepseek-chat',
+      fetchImpl: ssrfFetch,
+    });
+    const ssrfRes = await ssrfClient.probeConnection();
+    expect(ssrfRes.ok).toBe(false);
+    expect(ssrfRes.error).toMatch(/https|SSRF/i);
+    expect(ssrfRes.error).not.toContain(apiKey);
+    expect(ssrfFetch).not.toHaveBeenCalled();
+
+    const netFetch = vi.fn<typeof fetch>().mockRejectedValueOnce(new Error(`leak Bearer ${apiKey}`));
+    const netClient = new OpenAiCompatLlmClient({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey,
+      model: 'deepseek-chat',
+      maxRetries: 3,
+      fetchImpl: netFetch,
+    });
+    const netRes = await netClient.probeConnection();
+    expect(netRes.ok).toBe(false);
+    expect(netRes.error).toMatch(/network error/i);
+    expect(netRes.error).not.toContain(apiKey);
+    expect(netFetch).toHaveBeenCalledTimes(1);
+
+    const invalidTimeoutRes = await okClient.probeConnection(0);
+    expect(invalidTimeoutRes.ok).toBe(false);
+    expect(invalidTimeoutRes.latencyMs).toBe(0);
+  });
+
+  it('creates and idempotently closes safePublicDispatcher by default when no custom fetchImpl or proxy is passed', async () => {
+    const closeSpy = vi.spyOn(Agent.prototype, 'close').mockResolvedValue(undefined);
+    const defaultClient = new OpenAiCompatLlmClient({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey,
+      model: 'gpt-4o-mini',
+    });
+    try {
+      await defaultClient.close();
+      await defaultClient.close();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      closeSpy.mockRestore();
+    }
   });
 });

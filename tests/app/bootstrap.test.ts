@@ -1,7 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig } from '../../src/config/env.js';
 import type {
@@ -11,17 +13,21 @@ import type {
 } from '../../src/kook/ws-client.js';
 import { MatchPoller } from '../../src/pipeline/poller.js';
 import { PubgNotFoundError } from '../../src/pubg/client.js';
+import { PubgKeyPool } from '../../src/pubg/key-pool.js';
 import type {
   PubgMatchDetail,
   PubgPlatform,
   PubgPlayerSummary,
 } from '../../src/pubg/types.js';
 import type { MatchReportViewModel } from '../../src/render/card-html.js';
+import { SecretBox } from '../../src/security/secret-box.js';
+import { ChannelStore } from '../../src/storage/channel-store.js';
 import { openDatabase } from '../../src/storage/db.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
 import {
   createApp,
+  createAppLogger,
   type AppLogger,
   type BotApp,
 } from '../../src/index.js';
@@ -91,12 +97,38 @@ function createSilentLogger(): AppLogger & {
 }
 
 function makeConfig(dbPath: string, overrides: Partial<AppConfig> = {}): AppConfig {
+  const kookChannelId =
+    'kookChannelId' in overrides ? overrides.kookChannelId : 'chan-pubg-1';
+  const pubgApiKey = 'pubgApiKey' in overrides ? overrides.pubgApiKey : 'test-pubg-key';
+  const interactionMode = overrides.interactionMode ?? 'push_only';
+  const superAdminKookIds = overrides.superAdminKookIds ?? [];
+  const hasLegacyChannel = kookChannelId !== undefined && pubgApiKey !== undefined;
+  const selfServeOnboardingExplicit = 'selfServeOnboardingEnabled' in overrides;
+  const selfServeOnboardingEnabled = selfServeOnboardingExplicit
+    ? Boolean(overrides.selfServeOnboardingEnabled)
+    : !(
+        superAdminKookIds.length === 0 &&
+        hasLegacyChannel &&
+        interactionMode === 'push_only'
+      );
+  const channelsFilePath =
+    overrides.channelsFilePath ??
+    (dbPath === ':memory:' || dbPath.startsWith('file:')
+      ? join(tmpdir(), '__nonexistent_kook_pubg_channels__.json')
+      : join(dirname(dbPath), 'channels.json'));
+  const systemNotifyChannelId =
+    'systemNotifyChannelId' in overrides
+      ? overrides.systemNotifyChannelId
+      : hasLegacyChannel
+        ? kookChannelId
+        : undefined;
+
   return {
     kookBotToken: 'test-kook-token',
-    kookChannelId: 'chan-pubg-1',
-    pubgApiKey: 'test-pubg-key',
+    ...(kookChannelId !== undefined ? { kookChannelId } : {}),
+    ...(pubgApiKey !== undefined ? { pubgApiKey } : {}),
     pubgPlatform: 'steam',
-    interactionMode: 'push_only',
+    interactionMode,
     adviceMode: 'rules',
     pollIntervalSec: 120,
     pollSchedule: [],
@@ -119,6 +151,22 @@ function makeConfig(dbPath: string, overrides: Partial<AppConfig> = {}): AppConf
     updateCheckRepo: 'Lord2333/KookPUBGBot',
     updateCheckBranch: 'main',
     updateCheckIntervalHours: 6,
+    channelsFilePath,
+    configMasterKey: null,
+    superAdminKookIds,
+    selfServeOnboardingEnabled,
+    selfServeOnboardingExplicit,
+    inviteCodeRequired: false,
+    llmAllowPrivateUrl: undefined,
+    dynamicAllowDefaultPubgKey: false,
+    dynamicAllowDefaultLlm: false,
+    maxActiveChannels: 8,
+    minPollIntervalSec: 30,
+    telemetryConcurrency: 1,
+    renderTimeoutMs: 20_000,
+    renderMaxQueueSize: 50,
+    browserMaxRendersBeforeRecycle: 50,
+    ...(systemNotifyChannelId !== undefined ? { systemNotifyChannelId } : {}),
     ...overrides,
   };
 }
@@ -154,7 +202,7 @@ function makeMockClients() {
     }),
     sendChannelImage: vi.fn(async (_channelId: string, _url: string) => ({ msgId: 'img-1' })),
     sendChannelMessage: vi.fn(
-      async (_channelId: string, _content: string, _quoteMsgId?: string) => ({ msgId: 'msg-1' }),
+      async (_channelId: string, _content: string, _options?: unknown) => ({ msgId: 'msg-1' }),
     ),
     getGatewayUrl: vi.fn(async (): Promise<string> => 'wss://gateway.kookapp.cn/ws?compress=0'),
   };
@@ -206,8 +254,12 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       // Pre-seed SQLite with cached Alice (stays in config), Bob (removed from config),
       // and a crashed 'processing' match row from a previous run.
       const setupDb = openDatabase(dbPath);
-      const setupRoster = new RosterStore(setupDb, () => new Date(BASE_NOW_MS - 60_000).toISOString());
-      const setupMatches = new MatchStore(setupDb, () => BASE_NOW_MS - 60_000);
+      const setupRoster = new RosterStore(
+        setupDb,
+        'chan-pubg-1',
+        () => new Date(BASE_NOW_MS - 60_000).toISOString(),
+      );
+      const setupMatches = new MatchStore(setupDb, 'chan-pubg-1', () => BASE_NOW_MS - 60_000);
       setupRoster.upsertPlayer({
         accountId: 'account.alice',
         pubgName: 'Alice',
@@ -268,6 +320,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         kookClient,
         cardRenderer,
         createKookWsClient,
+        maxStartupJitterMs: 0,
         nowMs: () => Date.now(),
       });
       activeApps.push(app);
@@ -278,7 +331,9 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       // 1. Only uncached Charlie was looked up by name; cached Alice was reused without API call
       expect(pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
-      expect(pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Charlie']);
+      expect(pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Charlie'], {
+        priority: 'background',
+      });
 
       // 2. Poller started and ran an immediate poll with Alice + Charlie (Bob deactivated)
       expect(pubgClient.fetchPlayersByIds).toHaveBeenCalledTimes(1);
@@ -301,8 +356,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       // 4. Verify persisted SQLite state: declarative sync, baselining, crash recovery
       const verifyDb = openDatabase(dbPath);
       openDbs.push(verifyDb);
-      const verifyRoster = new RosterStore(verifyDb);
-      const verifyMatches = new MatchStore(verifyDb);
+      const verifyRoster = new RosterStore(verifyDb, 'chan-pubg-1');
+      const verifyMatches = new MatchStore(verifyDb, 'chan-pubg-1');
 
       const active = verifyRoster.listActive();
       expect(active.map((p) => p.pubgName)).toEqual(['Alice', 'Charlie']);
@@ -315,7 +370,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       // Crashed 'processing' row was recovered to 'retry_pending' (so claimRosterMatch now succeeds!)
       const crashedRow = verifyDb
-        .prepare("SELECT status FROM processed_matches WHERE match_id = 'match-crashed' AND roster_id = 'roster-1'")
+        .prepare("SELECT status FROM processed_matches WHERE channel_id = 'chan-pubg-1' AND match_id = 'match-crashed' AND roster_id = 'roster-1'")
         .get() as { status: string } | undefined;
       expect(crashedRow?.status).toBe('retry_pending');
       expect(verifyMatches.getStats().lastPollAt).not.toBeNull();
@@ -349,13 +404,17 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(kookClient.getGatewayUrl).not.toHaveBeenCalled();
     });
 
-    it('preserves existing active players, upserts/baselines resolved seeds, rejects start() on transient PUBG error, and syncs cleanly on subsequent boot', async () => {
+    it('isolates transient Mode A PUBG startup sync error into deferred needsDeclarativeSync without crashing startup, preserves existing players, and recovers automatically on subsequent poll', async () => {
       vi.useFakeTimers();
       vi.setSystemTime(BASE_NOW_MS);
 
       const dbPath = createTempDbPath();
       const setupDb = openDatabase(dbPath);
-      const setupRoster = new RosterStore(setupDb, () => new Date(BASE_NOW_MS - 60_000).toISOString());
+      const setupRoster = new RosterStore(
+        setupDb,
+        'chan-pubg-1',
+        () => new Date(BASE_NOW_MS - 60_000).toISOString(),
+      );
       setupRoster.upsertPlayer({
         accountId: 'account.alice',
         pubgName: 'Alice',
@@ -370,7 +429,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       });
       setupDb.close();
 
-      // Boot 1: steam lookup succeeds for Charlie, kakao lookup hits transient 503 -> must NOT deactivate Bob
+      // Boot 1: steam lookup succeeds for Charlie, kakao lookup hits transient 503 -> must NOT crash or deactivate Bob
       const boot1 = makeMockClients();
       boot1.pubgClient.fetchPlayersByNames
         .mockResolvedValueOnce([
@@ -381,7 +440,15 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
             matchIds: ['match-charlie-baseline-1'],
           },
         ])
-        .mockRejectedValueOnce(new Error('HTTP 503 Service Unavailable'));
+        .mockRejectedValueOnce(new Error('HTTP 503 Service Unavailable'))
+        .mockResolvedValueOnce([
+          {
+            accountId: 'account.kakao',
+            name: 'KakaoFriend',
+            platform: 'kakao',
+            matchIds: ['match-kakao-baseline-1'],
+          },
+        ]);
       const logger1 = createSilentLogger();
 
       const seedPlayers = [
@@ -393,6 +460,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       const app1 = await createApp(
         makeConfig(dbPath, {
           interactionMode: 'push_only',
+          pollIntervalSec: 45,
           seedPlayers,
         }),
         {
@@ -400,68 +468,50 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
           pubgClient: boot1.pubgClient,
           kookClient: boot1.kookClient,
           cardRenderer: boot1.cardRenderer,
+          maxStartupJitterMs: 0,
           nowMs: () => Date.now(),
         },
       );
       activeApps.push(app1);
 
-      await expect(app1.start()).rejects.toThrow(/transient PUBG API error/i);
+      await expect(app1.start()).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(0);
       expect(logger1.error).toHaveBeenCalledWith(
-        expect.objectContaining({ mode: 'push_only', hadTransientError: true }),
+        expect.objectContaining({
+          channelId: 'chan-pubg-1',
+          mode: 'push_only',
+          hadTransientError: true,
+        }),
         expect.any(String),
       );
-      expect(vi.getTimerCount()).toBe(0);
-      await app1.stop();
-      activeApps.pop();
 
       // Verify existing active player Bob was NOT deactivated and Charlie WAS cached & baselined
       const midDb = openDatabase(dbPath);
-      const midRoster = new RosterStore(midDb);
-      const midMatches = new MatchStore(midDb);
+      const midRoster = new RosterStore(midDb, 'chan-pubg-1');
+      const midMatches = new MatchStore(midDb, 'chan-pubg-1');
       expect(midRoster.findByAccountId('account.bob')?.isActive).toBe(true);
       expect(midRoster.findByAccountId('account.alice')?.isActive).toBe(true);
       expect(midRoster.findByAccountId('account.charlie')?.isActive).toBe(true);
       expect(midMatches.isMatchFullyDone('match-charlie-baseline-1')).toBe(true);
       midDb.close();
 
-      // Boot 2: PUBG recovers -> reuses cached Alice & Charlie, looks up only KakaoFriend, completes Mode A sync
-      const boot2 = makeMockClients();
-      boot2.pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
-        {
-          accountId: 'account.kakao',
-          name: 'KakaoFriend',
-          platform: 'kakao',
-          matchIds: ['match-kakao-baseline-1'],
-        },
-      ]);
-
-      const app2 = await createApp(
-        makeConfig(dbPath, {
-          interactionMode: 'push_only',
-          seedPlayers,
-        }),
-        {
-          logger: createSilentLogger(),
-          pubgClient: boot2.pubgClient,
-          kookClient: boot2.kookClient,
-          cardRenderer: boot2.cardRenderer,
-          runPollerImmediatelyOnStart: false,
-          nowMs: () => Date.now(),
-        },
+      // Advance past 30s backoff to next 45s poll -> beforePollSync retries ONLY KakaoFriend and completes sync
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(3);
+      expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenLastCalledWith(
+        'kakao',
+        ['KakaoFriend'],
+        { priority: 'background' },
       );
-      activeApps.push(app2);
 
-      await expect(app2.start()).resolves.toBeUndefined();
-      expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
-      expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend']);
-
-      await app2.stop();
+      await app1.stop();
       activeApps.pop();
+      expect(vi.getTimerCount()).toBe(0);
 
       const finalDb = openDatabase(dbPath);
       openDbs.push(finalDb);
-      const finalRoster = new RosterStore(finalDb);
-      const finalMatches = new MatchStore(finalDb);
+      const finalRoster = new RosterStore(finalDb, 'chan-pubg-1');
+      const finalMatches = new MatchStore(finalDb, 'chan-pubg-1');
       expect(finalRoster.findByAccountId('account.bob')?.isActive).toBe(false);
       expect(new Set(finalRoster.listActive().map((p) => p.pubgName))).toEqual(
         new Set(['Alice', 'Charlie', 'KakaoFriend']),
@@ -517,6 +567,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
             createdSockets1.push(ws);
             return ws;
           },
+          maxStartupJitterMs: 0,
           nowMs: () => Date.now(),
         },
       );
@@ -527,7 +578,11 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       // Seeded via fetchPlayersByNames once on fresh DB
       expect(boot1Mocks.pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
-      expect(boot1Mocks.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Alice', 'Bob']);
+      expect(boot1Mocks.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith(
+        'steam',
+        ['Alice', 'Bob'],
+        { priority: 'background' },
+      );
 
       // Poller started and ran immediately
       expect(boot1Mocks.pubgClient.fetchPlayersByIds).toHaveBeenCalledTimes(1);
@@ -564,7 +619,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(boot1Mocks.kookClient.sendChannelMessage).toHaveBeenCalledWith(
         'chan-pubg-1',
         expect.stringContaining('已将玩家「Bob」移出监控名单'),
-        'msg-remove-bob',
+        { replyMsgId: 'msg-remove-bob' },
       );
 
       // Send `!pubg list` via WebSocket event -> confirms only Alice remains active
@@ -590,7 +645,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(boot1Mocks.kookClient.sendChannelMessage).toHaveBeenLastCalledWith(
         'chan-pubg-1',
         expect.stringContaining('Alice（备注：阿丽）'),
-        'msg-list-1',
+        { replyMsgId: 'msg-list-1' },
       );
       const listReplyText = boot1Mocks.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
       expect(listReplyText).not.toContain('Bob');
@@ -600,8 +655,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       // Confirm seeded matches were baselined and initial_seed_completed='1'
       const checkDb1 = openDatabase(dbPath);
-      const checkMatches1 = new MatchStore(checkDb1);
-      const checkRoster1 = new RosterStore(checkDb1);
+      const checkMatches1 = new MatchStore(checkDb1, 'chan-pubg-1');
+      const checkRoster1 = new RosterStore(checkDb1, 'chan-pubg-1');
       expect(checkRoster1.isInitialSeedCompleted()).toBe(true);
       expect(checkMatches1.isMatchFullyDone('match-seed-1')).toBe(true);
       expect(checkMatches1.isMatchFullyDone('match-seed-2')).toBe(true);
@@ -634,6 +689,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
             createdSockets2.push(ws);
             return ws;
           },
+          maxStartupJitterMs: 0,
           nowMs: () => Date.now(),
         },
       );
@@ -647,7 +703,11 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       // Poller only polls Alice (Bob stays deactivated; Charlie was not imported)
       expect(boot2Mocks.pubgClient.fetchPlayersByIds).toHaveBeenCalledTimes(1);
-      expect(boot2Mocks.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.alice']);
+      expect(boot2Mocks.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith(
+        'steam',
+        ['account.alice'],
+        { priority: 'background' },
+      );
 
       // WebSocket still started on subsequent boot
       expect(boot2Mocks.kookClient.getGatewayUrl).toHaveBeenCalledTimes(1);
@@ -712,8 +772,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(cardRenderer.close).toHaveBeenCalledTimes(1);
       expect(pubgClient.close).toHaveBeenCalledTimes(1);
 
-      // SQLite DB is closed (attempting to query throws)
-      expect(() => db.prepare('SELECT 1').get()).toThrow();
+      // Externally injected overrides.db remains owned by caller (stays open after stop())
+      expect(() => db.prepare('SELECT 1').get()).not.toThrow();
 
       // Zero hanging timers remain
       expect(vi.getTimerCount()).toBe(0);
@@ -755,7 +815,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       await app.stop();
       expect(cardRenderer.close).toHaveBeenCalledTimes(1);
-      expect(() => db.prepare('SELECT 1').get()).toThrow();
+      // Caller-owned overrides.db remains open
+      expect(() => db.prepare('SELECT 1').get()).not.toThrow();
       expect(vi.getTimerCount()).toBe(0);
     });
 
@@ -768,10 +829,15 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       const { pubgClient, kookClient, cardRenderer } = makeMockClients();
 
       let resolveLookup!: (value: PubgPlayerSummary[]) => void;
+      let markLookupStarted!: () => void;
+      const lookupStarted = new Promise<void>((resolve) => {
+        markLookupStarted = resolve;
+      });
       pubgClient.fetchPlayersByNames.mockImplementationOnce(
         () =>
           new Promise<PubgPlayerSummary[]>((resolve) => {
             resolveLookup = resolve;
+            markLookupStarted();
           }),
       );
 
@@ -797,6 +863,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       activeApps.push(app);
 
       const startPromise = app.start();
+      await lookupStarted;
       const stopPromise = app.stop();
 
       resolveLookup([
@@ -874,7 +941,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
     it('reuses cached accountId and baselines missed matches when reactivating a previously deactivated Mode A player', async () => {
       const dbPath = createTempDbPath();
       const setupDb = openDatabase(dbPath);
-      const setupRoster = new RosterStore(setupDb);
+      const setupRoster = new RosterStore(setupDb, 'chan-pubg-1');
       setupRoster.upsertPlayer({
         accountId: 'account.bob',
         pubgName: 'Bob',
@@ -913,15 +980,17 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       await app.stop();
 
       expect(pubgClient.fetchPlayersByNames).not.toHaveBeenCalled();
-      expect(pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.bob']);
+      expect(pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.bob'], {
+        priority: 'background',
+      });
 
       const verifyDb = openDatabase(dbPath);
       openDbs.push(verifyDb);
-      expect(new RosterStore(verifyDb).findByAccountId('account.bob')).toMatchObject({
+      expect(new RosterStore(verifyDb, 'chan-pubg-1').findByAccountId('account.bob')).toMatchObject({
         isActive: true,
         displayName: '回归老王',
       });
-      expect(new MatchStore(verifyDb).isMatchFullyDone('match-missed-while-inactive')).toBe(true);
+      expect(new MatchStore(verifyDb, 'chan-pubg-1').isMatchFullyDone('match-missed-while-inactive')).toBe(true);
     });
 
     it('groups uncached seed lookups by platform and retries Mode B initial seed after a transient API failure', async () => {
@@ -964,11 +1033,15 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       await app1.stop();
       activeApps.pop();
 
-      expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Alice']);
-      expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend']);
+      expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Alice'], {
+        priority: 'background',
+      });
+      expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend'], {
+        priority: 'background',
+      });
 
       const midDb = openDatabase(dbPath);
-      const midRoster = new RosterStore(midDb);
+      const midRoster = new RosterStore(midDb, 'chan-pubg-1');
       expect(midRoster.isInitialSeedCompleted()).toBe(false);
       expect(midRoster.listActive().map((p) => p.pubgName)).toEqual(['Alice']);
       midDb.close();
@@ -1008,12 +1081,14 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       await app2.stop();
 
       expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
-      expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend']);
+      expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend'], {
+        priority: 'background',
+      });
 
       const finalDb = openDatabase(dbPath);
       openDbs.push(finalDb);
-      const finalRoster = new RosterStore(finalDb);
-      const finalMatches = new MatchStore(finalDb);
+      const finalRoster = new RosterStore(finalDb, 'chan-pubg-1');
+      const finalMatches = new MatchStore(finalDb, 'chan-pubg-1');
       expect(finalRoster.isInitialSeedCompleted()).toBe(true);
       expect(finalRoster.listActive().map((p) => p.pubgName)).toEqual(['Alice', 'KakaoFriend']);
       expect(finalMatches.isMatchFullyDone('m-steam-1')).toBe(true);
@@ -1048,7 +1123,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       const updateCheckFetch = vi.fn(async (url: string | URL) => {
         fetchCalls.push(String(url));
-        return new Response(JSON.stringify({ name: 'kook-pubg-bot', version: '1.0.3' }), {
+        return new Response(JSON.stringify({ name: 'kook-pubg-bot', version: '1.0.4' }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
@@ -1086,8 +1161,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         string,
       ];
       expect(chanId).toBe('chan-pubg-1');
-      expect(msg).toContain('v1.0.2');
       expect(msg).toContain('v1.0.3');
+      expect(msg).toContain('v1.0.4');
       expect(msg).toContain('https://github.com/Lord2333/KookPUBGBot/releases/latest');
 
       await app1.stop();
@@ -1365,6 +1440,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
             };
           },
           nowMs: () => Date.now(),
+          maxStartupJitterMs: 0,
           runPollerImmediatelyOnStart: true,
         },
       );
@@ -1549,6 +1625,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
             };
           },
           runPollerImmediatelyOnStart: true,
+          maxStartupJitterMs: 0,
           nowMs: () => Date.now(),
         },
       );
@@ -1766,6 +1843,822 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       await appRules.stop();
       activeApps.pop();
       expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe('Multi-channel end-to-end architecture (Phase 8 / RF-4 & RF-8)', () => {
+    function makeMatchDetail(matchId: string, accountId: string, playerName: string, finishedAtMs: number): PubgMatchDetail {
+      return {
+        matchId,
+        platform: 'steam',
+        createdAt: new Date(finishedAtMs - 15 * 60_000).toISOString(),
+        durationSec: 900,
+        mapName: 'Baltic_Main',
+        gameMode: 'squad',
+        matchType: 'official',
+        isCustomMatch: false,
+        telemetryUrl: null,
+        rosters: [
+          {
+            rosterId: `roster-${matchId}`,
+            teamId: 1,
+            rank: 1,
+            won: true,
+            participants: [
+              {
+                accountId,
+                name: playerName,
+                kills: 5,
+                assists: 1,
+                dbnos: 3,
+                damageDealt: 620,
+                revives: 1,
+                survivalTimeSec: 900,
+                headshotKills: 1,
+                longestKill: 180,
+                winPlace: 1,
+                heals: 3,
+                boosts: 3,
+                deathType: 'alive',
+              },
+            ],
+          },
+        ],
+      };
+    }
+
+    function extractButtonValueFromCard(content: string, matchLabel: string): string {
+      const cards = JSON.parse(content) as Array<{
+        modules?: Array<{
+          type?: string;
+          elements?: Array<{
+            type?: string;
+            value?: string;
+            text?: { content?: string };
+          }>;
+        }>;
+      }>;
+      for (const card of cards) {
+        for (const mod of card.modules ?? []) {
+          if (mod.type !== 'action-group') {
+            continue;
+          }
+          for (const el of mod.elements ?? []) {
+            if (el.type === 'button' && el.value && el.text?.content?.includes(matchLabel)) {
+              return el.value;
+            }
+          }
+        }
+      }
+      throw new Error(`Button matching "${matchLabel}" not found in card: ${content}`);
+    }
+
+    it('boots mixed channels.json + encrypted SQLite dynamic channel with shared PubgKeyPool, independent LLM relays, and consolidated system notifications', async () => {
+      vi.useFakeTimers();
+      const startMs = Date.parse('2026-12-24T20:00:00+08:00');
+      vi.setSystemTime(startMs);
+
+      const dir = mkdtempSync(join(tmpdir(), 'kook-mc-mixed-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'bot.sqlite');
+      const channelsFilePath = join(dir, 'channels.json');
+      const masterKey = randomBytes(32);
+      const sharedPubgKey = 'pubg-shared-jwt-key-value';
+      const dynPubgKey = 'pubg-dyn-separate-key';
+
+      // Pre-seed one encrypted dynamic channel in SQLite
+      const setupDb = openDatabase(dbPath);
+      const secretBox = new SecretBox(masterKey);
+      const channelStore = new ChannelStore(setupDb, secretBox, () => new Date(startMs).toISOString());
+      channelStore.insertChannel({
+        channelId: 'chan-dyn',
+        guildId: 'guild-dyn',
+        channelName: '动态开黑房',
+        pubgApiKey: dynPubgKey,
+        ownerKookId: 'owner-dyn',
+        adviceMode: 'llm',
+        llmBaseUrl: 'https://relay-b.example.com/v1',
+        llmApiKey: 'sk-dynamic-relay-b-secret',
+        llmModel: 'model-b',
+      });
+      new RosterStore(setupDb, 'chan-dyn', () => new Date(startMs).toISOString()).upsertPlayer({
+        accountId: 'acc-dyn',
+        pubgName: 'DynPlayer',
+        platform: 'steam',
+      });
+      setupDb.close();
+
+      // Two file channels share the exact same PUBG API key via env: placeholders
+      writeFileSync(
+        channelsFilePath,
+        JSON.stringify({
+          version: 1,
+          defaults: {
+            pubgPlatform: 'steam',
+            interactionMode: 'interactive',
+            pollIntervalSec: 120,
+            pollSchedule: {},
+            includeIbr: true,
+            dailySummaryEnabled: false,
+            timezone: 'Asia/Shanghai',
+          },
+          channels: [
+            {
+              channelId: 'chan-file-1',
+              guildId: 'guild-1',
+              name: '文件频道一',
+              enabled: true,
+              pubgApiKey: 'env:SHARED_PUBG_KEY',
+              adviceMode: 'llm',
+              llm: {
+                baseUrl: 'https://relay-a.example.com/v1',
+                apiKey: 'env:RELAY_A_KEY',
+                model: 'model-a',
+                scope: 'match',
+                style: 'balanced',
+              },
+              seedPlayers: [{ pubgName: 'FilePlayer1' }],
+            },
+            {
+              channelId: 'chan-file-2',
+              guildId: 'guild-2',
+              name: '文件频道二',
+              enabled: true,
+              pubgApiKey: 'env:SHARED_PUBG_KEY',
+              adviceMode: 'rules',
+              seedPlayers: [{ pubgName: 'FilePlayer2' }],
+            },
+          ],
+        }),
+        { mode: 0o600 },
+      );
+
+      const pubgFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const auth = new Headers(init?.headers).get('Authorization') ?? '';
+        if (url.includes('filter[playerNames]=FilePlayer1')) {
+          return new Response(
+            JSON.stringify({
+              data: [{ id: 'acc-f1', attributes: { name: 'FilePlayer1' }, relationships: { matches: { data: [] } } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('filter[playerNames]=FilePlayer2')) {
+          return new Response(
+            JSON.stringify({
+              data: [{ id: 'acc-f2', attributes: { name: 'FilePlayer2' }, relationships: { matches: { data: [] } } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('filter[playerIds]=acc-f1')) {
+          return new Response(
+            JSON.stringify({
+              data: [{ id: 'acc-f1', attributes: { name: 'FilePlayer1' }, relationships: { matches: { data: [{ type: 'match', id: 'm-f1' }] } } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('filter[playerIds]=acc-dyn')) {
+          expect(auth).toBe(`Bearer ${dynPubgKey}`);
+          return new Response(
+            JSON.stringify({
+              data: [{ id: 'acc-dyn', attributes: { name: 'DynPlayer' }, relationships: { matches: { data: [{ type: 'match', id: 'm-dyn' }] } } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('filter[playerIds]=acc-f2')) {
+          expect(auth).toBe(`Bearer ${sharedPubgKey}`);
+          return new Response(
+            JSON.stringify({ data: [] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/matches/m-f1')) {
+          const detail = makeMatchDetail('m-f1', 'acc-f1', 'FilePlayer1', startMs - 60_000);
+          return new Response(
+            JSON.stringify({
+              data: {
+                id: 'm-f1',
+                attributes: {
+                  createdAt: detail.createdAt,
+                  duration: detail.durationSec,
+                  mapName: detail.mapName,
+                  gameMode: detail.gameMode,
+                  matchType: detail.matchType,
+                  isCustomMatch: false,
+                },
+              },
+              included: [
+                { type: 'roster', id: 'roster-m-f1', attributes: { won: 'true', stats: { rank: 1, teamId: 1 } }, relationships: { participants: { data: [{ type: 'participant', id: 'p-f1' }] } } },
+                { type: 'participant', id: 'p-f1', attributes: { stats: { playerId: 'acc-f1', name: 'FilePlayer1', kills: 5, assists: 1, DBNOs: 3, damageDealt: 620, revives: 1, timeSurvived: 900, headshotKills: 1, longestKill: 180, winPlace: 1, heals: 3, boosts: 3, deathType: 'alive' } } },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/matches/m-dyn')) {
+          const detail = makeMatchDetail('m-dyn', 'acc-dyn', 'DynPlayer', startMs - 60_000);
+          return new Response(
+            JSON.stringify({
+              data: {
+                id: 'm-dyn',
+                attributes: {
+                  createdAt: detail.createdAt,
+                  duration: detail.durationSec,
+                  mapName: detail.mapName,
+                  gameMode: detail.gameMode,
+                  matchType: detail.matchType,
+                  isCustomMatch: false,
+                },
+              },
+              included: [
+                { type: 'roster', id: 'roster-m-dyn', attributes: { won: 'true', stats: { rank: 1, teamId: 1 } }, relationships: { participants: { data: [{ type: 'participant', id: 'p-dyn' }] } } },
+                { type: 'participant', id: 'p-dyn', attributes: { stats: { playerId: 'acc-dyn', name: 'DynPlayer', kills: 5, assists: 1, DBNOs: 3, damageDealt: 620, revives: 1, timeSurvived: 900, headshotKills: 1, longestKill: 180, winPlace: 1, heals: 3, boosts: 3, deathType: 'alive' } } },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      });
+
+      const pubgKeyPool = new PubgKeyPool({
+        fetchImpl: pubgFetch as unknown as typeof fetch,
+        nowMs: () => Date.now(),
+        sleepMs: async () => {},
+      });
+      const acquireSpy = vi.spyOn(pubgKeyPool, 'acquireClient');
+
+      const llmCalls: Array<{ url: string; model: string }> = [];
+      const llmFetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+        llmCalls.push({ url, model: body.model });
+        const accId = url.includes('relay-a') ? 'acc-f1' : 'acc-dyn';
+        const label = url.includes('relay-a') ? 'RELAY_A_ADVICE' : 'RELAY_B_ADVICE';
+        return new Response(
+          JSON.stringify({
+            model: body.model,
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    advices: [{ accountId: accId, tags: ['火力'], summary: label }],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      const { kookClient, cardRenderer } = makeMockClients();
+      const wsStub = { start: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
+      const updateCheckFetch = vi.fn(async () => {
+        return new Response(JSON.stringify({ name: 'kook-pubg-bot', version: '9.9.9' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+
+      const logger = createSilentLogger();
+      const app = await createApp(
+        makeConfig(dbPath, {
+          kookChannelId: undefined,
+          pubgApiKey: undefined,
+          channelsFilePath,
+          configMasterKey: masterKey,
+          selfServeOnboardingEnabled: true,
+          startupNotifyEnabled: true,
+          updateCheckEnabled: true,
+          systemNotifyChannelId: undefined, // Must NOT spam business channels!
+        }),
+        {
+          logger,
+          env: {
+            SHARED_PUBG_KEY: sharedPubgKey,
+            RELAY_A_KEY: 'sk-file-relay-a-secret',
+          },
+          pubgKeyPool,
+          llmFetchImpl,
+          kookClient,
+          cardRenderer,
+          createKookWsClient: () => wsStub,
+          updateCheckFetch,
+          maxStartupJitterMs: 0,
+          nowMs: () => Date.now(),
+        },
+      );
+      activeApps.push(app);
+
+      await app.start();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // All 3 channels acquired from shared PubgKeyPool; file channels share the exact same fingerprint
+      expect(acquireSpy).toHaveBeenCalledTimes(3);
+      const fp1 = acquireSpy.mock.results[0]?.value.fingerprint;
+      const fp2 = acquireSpy.mock.results[1]?.value.fingerprint;
+      const fpDyn = acquireSpy.mock.results[2]?.value.fingerprint;
+      expect(fp1).toBe(fp2);
+      expect(fpDyn).not.toBe(fp1);
+
+      // Independent LLM endpoints invoked cleanly per channel
+      expect(llmCalls).toEqual(
+        expect.arrayContaining([
+          { url: 'https://relay-a.example.com/v1/chat/completions', model: 'model-a' },
+          { url: 'https://relay-b.example.com/v1/chat/completions', model: 'model-b' },
+        ]),
+      );
+
+      // SYSTEM_NOTIFY_CHANNEL_ID unset -> neither startup notice nor update notice spams business channels!
+      expect(kookClient.sendChannelMessage).not.toHaveBeenCalled();
+
+      // Match cards rendered for both chan-file-1 and chan-dyn
+      expect(cardRenderer.render).toHaveBeenCalledTimes(2);
+      const renderedAdvices = cardRenderer.render.mock.calls.map((c) => c[0].advices[0]?.summary);
+      expect(renderedAdvices).toEqual(expect.arrayContaining(['RELAY_A_ADVICE', 'RELAY_B_ADVICE']));
+
+      // Shutdown cleans up WS, timers, renderer, pool, DB with zero hanging timers
+      await app.stop();
+      activeApps.pop();
+      expect(wsStub.stop).toHaveBeenCalledTimes(1);
+      expect(cardRenderer.close).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('fails fast when SQLite contains encrypted dynamic channel keys and CONFIG_MASTER_KEY is missing or wrong', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'kook-mc-masterkey-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'bot.sqlite');
+      const goodKey = randomBytes(32);
+      const wrongKey = randomBytes(32);
+      const rawSecret = 'pubg-secret-encrypted-at-rest';
+
+      const setupDb = openDatabase(dbPath);
+      new ChannelStore(setupDb, new SecretBox(goodKey)).insertChannel({
+        channelId: 'chan-enc-1',
+        guildId: 'guild-enc-1',
+        pubgApiKey: rawSecret,
+        ownerKookId: 'owner-1',
+      });
+      setupDb.close();
+
+      await expect(
+        createApp(
+          makeConfig(dbPath, {
+            kookChannelId: undefined,
+            pubgApiKey: undefined,
+            configMasterKey: null,
+            selfServeOnboardingEnabled: true,
+          }),
+          { logger: createSilentLogger() },
+        ),
+      ).rejects.toThrow(/CONFIG_MASTER_KEY/i);
+
+      let wrongKeyErr: Error | undefined;
+      try {
+        await createApp(
+          makeConfig(dbPath, {
+            kookChannelId: undefined,
+            pubgApiKey: undefined,
+            configMasterKey: wrongKey,
+            selfServeOnboardingEnabled: true,
+          }),
+          { logger: createSilentLogger() },
+        );
+      } catch (err) {
+        wrongKeyErr = err instanceof Error ? err : new Error(String(err));
+      }
+      expect(wrongKeyErr?.message).toMatch(/CONFIG_MASTER_KEY/i);
+      expect(wrongKeyErr?.message).not.toContain(rawSecret);
+      expect(wrongKeyErr?.message).not.toContain(goodKey.toString('hex'));
+      expect(wrongKeyErr?.message).not.toContain(wrongKey.toString('hex'));
+
+      const okApp = await createApp(
+        makeConfig(dbPath, {
+          kookChannelId: undefined,
+          pubgApiKey: undefined,
+          configMasterKey: goodKey,
+          selfServeOnboardingEnabled: true,
+        }),
+        { logger: createSilentLogger(), runPollerImmediatelyOnStart: false },
+      );
+      await expect(okApp.stop()).resolves.toBeUndefined();
+    });
+
+    it('hot-reloads channels.json via reloadFileChannels(), releases removed handles, and preserves running channels on invalid JSON', async () => {
+      vi.useFakeTimers();
+      const dir = mkdtempSync(join(tmpdir(), 'kook-mc-reload-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'bot.sqlite');
+      const channelsFilePath = join(dir, 'channels.json');
+
+      writeFileSync(
+        channelsFilePath,
+        JSON.stringify({
+          version: 1,
+          channels: [
+            {
+              channelId: 'chan-a',
+              enabled: true,
+              interactionMode: 'push_only',
+              pubgApiKey: 'key-a',
+              pubgHttpProxy: 'http://127.0.0.1:8081',
+            },
+            {
+              channelId: 'chan-b',
+              enabled: true,
+              interactionMode: 'push_only',
+              pubgApiKey: 'key-b',
+            },
+          ],
+        }),
+        { mode: 0o600 },
+      );
+
+      const releasedHandles: string[] = [];
+      const mockClient = makeMockClients().pubgClient;
+      const pubgKeyPool = {
+        acquireClient: vi.fn((params: { apiKey: string }) => ({
+          client: mockClient as never,
+          fingerprint: `fp-${params.apiKey}`,
+          release: () => {
+            releasedHandles.push(params.apiKey);
+          },
+        })),
+        closeAll: vi.fn(async () => {}),
+      };
+
+      const logger = createSilentLogger();
+      const app = await createApp(
+        makeConfig(dbPath, {
+          kookChannelId: undefined,
+          pubgApiKey: undefined,
+          channelsFilePath,
+          selfServeOnboardingEnabled: false,
+        }),
+        {
+          logger,
+          pubgKeyPool,
+          kookClient: makeMockClients().kookClient,
+          cardRenderer: makeMockClients().cardRenderer,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(app);
+      await app.start();
+
+      // Remove chan-a, keep chan-b, add chan-c
+      writeFileSync(
+        channelsFilePath,
+        JSON.stringify({
+          version: 1,
+          channels: [
+            {
+              channelId: 'chan-b',
+              enabled: true,
+              interactionMode: 'push_only',
+              pubgApiKey: 'key-b',
+            },
+            {
+              channelId: 'chan-c',
+              enabled: true,
+              interactionMode: 'push_only',
+              pubgApiKey: 'key-c',
+            },
+          ],
+        }),
+        { mode: 0o600 },
+      );
+
+      const res1 = await app.reloadFileChannels();
+      expect(res1.removed).toEqual(['chan-a']);
+      expect(res1.added).toEqual(['chan-c']);
+      expect(res1.unchanged).toEqual(['chan-b']);
+      expect(releasedHandles).toContain('key-a');
+
+      // Write broken JSON -> reload logs error and preserves chan-b & chan-c without crashing
+      writeFileSync(channelsFilePath, '{ broken json !!!', { mode: 0o600 });
+      const resInvalid = await app.reloadFileChannels();
+      expect(resInvalid.added).toEqual([]);
+      expect(resInvalid.removed).toEqual([]);
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ channelsFilePath }),
+        expect.stringContaining('Failed to reload channels config file'),
+      );
+      expect(releasedHandles).not.toContain('key-b');
+      expect(releasedHandles).not.toContain('key-c');
+
+      await app.stop();
+      activeApps.pop();
+      expect(pubgKeyPool.closeAll).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('supports zero-channel cold start -> !pubg setup DM wizard -> encrypted persistence -> live channel activation, and rejects empty config when onboarding is disabled', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_NOW_MS);
+
+      const dir = mkdtempSync(join(tmpdir(), 'kook-mc-zerostart-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'bot.sqlite');
+      const masterKey = randomBytes(32);
+
+      // Fail-fast when zero channels AND onboarding disabled
+      await expect(
+        createApp(
+          makeConfig(dbPath, {
+            kookChannelId: undefined,
+            pubgApiKey: undefined,
+            selfServeOnboardingEnabled: false,
+          }),
+          { logger: createSilentLogger() },
+        ),
+      ).rejects.toThrow(/No channels are configured/i);
+
+      // Zero-channel cold start with onboarding enabled
+      const dmMessages: string[] = [];
+      const { kookClient: baseKook, cardRenderer } = makeMockClients();
+      const kookClient = {
+        ...baseKook,
+        deleteChannelMessage: vi.fn(async () => {}),
+        createUserChat: vi.fn(async (_userId: string) => ({
+          chatCode: 'chat-owner-1',
+          isFriend: true,
+          isBlocked: false,
+          isTargetBlocked: false,
+        })),
+        sendDirectMessage: vi.fn(async (_chatCode: string, content: string) => {
+          dmMessages.push(content);
+          return { msgId: `dm-${dmMessages.length}` };
+        }),
+        getGuildView: vi.fn(async (guildId: string) => ({
+          id: guildId,
+          name: '新开黑服',
+          userId: 'owner-1',
+          roles: [],
+          channels: [{ id: 'dyn-chan-1', name: '战绩播报', type: 1, isCategory: false }],
+        })),
+        getChannelView: vi.fn(async (channelId: string) => ({
+          id: channelId,
+          guildId: 'guild-new',
+          name: '战绩播报',
+          type: 1,
+          permissionOverwrites: [],
+          permissionUsers: [],
+        })),
+        getUserView: vi.fn(async (userId: string) => ({
+          id: userId,
+          username: 'Owner',
+          roles: [],
+        })),
+      };
+
+      const rawDynPubgKey = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig-value-1234';
+      const wizardPubgClient = {
+        verifyApiKey: vi.fn(async () => ({ ok: true, status: 200, rateLimitRpm: 10 })),
+        fetchPlayersByNames: vi.fn(async () => [
+          {
+            accountId: 'acc-wizard-alice',
+            name: 'Alice',
+            platform: 'steam' as const,
+            matchIds: ['m-old-1'],
+          },
+        ]),
+        close: vi.fn(async () => {}),
+      };
+
+      const poolPubgClient = makeMockClients().pubgClient;
+      const pubgKeyPool = {
+        acquireClient: vi.fn((params: { apiKey: string }) => ({
+          client: poolPubgClient as never,
+          fingerprint: `fp-${params.apiKey.slice(-4)}`,
+          release: () => {},
+        })),
+        closeAll: vi.fn(async () => {}),
+      };
+
+      let capturedOnEvent: KookWsClientOptions['onEvent'] | null = null;
+      const wsStub = { start: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
+
+      const app = await createApp(
+        makeConfig(dbPath, {
+          kookChannelId: undefined,
+          pubgApiKey: undefined,
+          configMasterKey: masterKey,
+          selfServeOnboardingEnabled: true,
+          inviteCodeRequired: false,
+          startupNotifyEnabled: true,
+          systemNotifyChannelId: 'sys-notify-1',
+        }),
+        {
+          logger: createSilentLogger(),
+          kookClient,
+          cardRenderer,
+          pubgKeyPool,
+          wizardCreatePubgClient: () => wizardPubgClient,
+          createKookWsClient: (opts) => {
+            capturedOnEvent = opts.onEvent;
+            return wsStub;
+          },
+          maxStartupJitterMs: 0,
+          nowMs: () => Date.now(),
+        },
+      );
+      activeApps.push(app);
+
+      await app.start();
+      expect(capturedOnEvent).not.toBeNull();
+      expect(kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        'sys-notify-1',
+        expect.stringContaining('活跃频道**：0 / 8'),
+      );
+
+      // Step 1: owner sends !pubg setup in guild channel dyn-chan-1
+      await capturedOnEvent!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'dyn-chan-1',
+        author_id: 'owner-1',
+        content: '!pubg setup',
+        msg_id: 'msg-setup',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, guild_id: 'guild-new', author: { id: 'owner-1', bot: false } },
+      });
+      // DM Step 1: send PUBG key
+      await capturedOnEvent!({
+        channel_type: 'PERSON',
+        type: 9,
+        target_id: 'owner-1',
+        author_id: 'owner-1',
+        content: rawDynPubgKey,
+        msg_id: 'dm-in-1',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, author: { id: 'owner-1', bot: false } },
+      });
+      expect(dmMessages.some((m) => m.includes('手动删除'))).toBe(true);
+
+      // DM Step 2: click steam button & send player name
+      const steamCard = [...dmMessages].reverse().find((m) => m.startsWith('[') && m.includes('steam'))!;
+      await capturedOnEvent!({
+        channel_type: 'PERSON',
+        type: 255,
+        target_id: 'owner-1',
+        author_id: 'owner-1',
+        content: '',
+        msg_id: 'btn-steam',
+        msg_timestamp: Date.now(),
+        extra: {
+          type: 'message_btn_click',
+          body: { user_id: 'owner-1', value: extractButtonValueFromCard(steamCard, 'steam') },
+        },
+      });
+      await capturedOnEvent!({
+        channel_type: 'PERSON',
+        type: 9,
+        target_id: 'owner-1',
+        author_id: 'owner-1',
+        content: 'Alice',
+        msg_id: 'dm-in-2',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, author: { id: 'owner-1', bot: false } },
+      });
+
+      // DM Step 3: click smart schedule button
+      const pollCard = [...dmMessages].reverse().find((m) => m.startsWith('[') && m.includes('智能'))!;
+      await capturedOnEvent!({
+        channel_type: 'PERSON',
+        type: 255,
+        target_id: 'owner-1',
+        author_id: 'owner-1',
+        content: '',
+        msg_id: 'btn-poll',
+        msg_timestamp: Date.now(),
+        extra: {
+          type: 'message_btn_click',
+          body: { user_id: 'owner-1', value: extractButtonValueFromCard(pollCard, '智能') },
+        },
+      });
+
+      // DM Step 4: click rules advice button -> commits encrypted channel & activates live runtime!
+      const llmCard = [...dmMessages].reverse().find((m) => m.startsWith('[') && m.includes('规则'))!;
+      await capturedOnEvent!({
+        channel_type: 'PERSON',
+        type: 255,
+        target_id: 'owner-1',
+        author_id: 'owner-1',
+        content: '',
+        msg_id: 'btn-rules',
+        msg_timestamp: Date.now(),
+        extra: {
+          type: 'message_btn_click',
+          body: { user_id: 'owner-1', value: extractButtonValueFromCard(llmCard, '规则') },
+        },
+      });
+
+      // Flush immediate poll on newly activated dynamic channel
+      await vi.advanceTimersByTimeAsync(0);
+      expect(poolPubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['acc-wizard-alice'], {
+        priority: 'background',
+      });
+
+      // Confirm !pubg list works live in the newly onboarded channel
+      await capturedOnEvent!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'dyn-chan-1',
+        author_id: 'member-1',
+        content: '!pubg list',
+        msg_id: 'msg-list-dyn',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, guild_id: 'guild-new', author: { id: 'member-1', bot: false } },
+      });
+      expect(kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        'dyn-chan-1',
+        expect.stringContaining('Alice'),
+        { replyMsgId: 'msg-list-dyn' },
+      );
+
+      await app.stop();
+      activeApps.pop();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Verify raw PUBG key is stored encrypted (enc:v1:...) in SQLite
+      const checkDb = openDatabase(dbPath);
+      openDbs.push(checkDb);
+      const row = checkDb
+        .prepare("SELECT pubg_api_key_enc FROM channels WHERE channel_id = 'dyn-chan-1'")
+        .get() as { pubg_api_key_enc: string } | undefined;
+      expect(row?.pubg_api_key_enc).toMatch(/^enc:v1:/);
+      expect(row?.pubg_api_key_enc).not.toContain(rawDynPubgKey);
+    });
+
+    it('redacts all top-level and nested secret fields in pino logs', () => {
+      const chunks: string[] = [];
+      const stream = new Writable({
+        write(chunk, _encoding, callback) {
+          chunks.push(chunk.toString());
+          callback();
+        },
+      });
+      const logger = createAppLogger('info', stream);
+
+      const secrets = [
+        'TOP_API_KEY_SECRET',
+        'TOP_PUBG_KEY_SECRET',
+        'TOP_LLM_KEY_SECRET',
+        'TOP_BOT_TOKEN_SECRET',
+        'TOP_MASTER_KEY_SECRET',
+        'TOP_AUTH_SECRET',
+        'TOP_PUBG_ENC_SECRET',
+        'TOP_LLM_ENC_SECRET',
+        'NESTED_API_KEY_SECRET',
+        'NESTED_PUBG_KEY_SECRET',
+        'NESTED_LLM_KEY_SECRET',
+        'NESTED_BOT_TOKEN_SECRET',
+        'NESTED_MASTER_KEY_SECRET',
+        'NESTED_AUTH_SECRET',
+        'NESTED_PUBG_ENC_SECRET',
+        'NESTED_LLM_ENC_SECRET',
+        'HEADERS_AUTH_SECRET',
+        'REQ_HEADERS_AUTH_SECRET',
+      ];
+
+      logger.info(
+        {
+          apiKey: secrets[0],
+          pubgApiKey: secrets[1],
+          llmApiKey: secrets[2],
+          botToken: secrets[3],
+          masterKey: secrets[4],
+          authorization: secrets[5],
+          pubg_api_key_enc: secrets[6],
+          llm_api_key_enc: secrets[7],
+          nested: {
+            apiKey: secrets[8],
+            pubgApiKey: secrets[9],
+            llmApiKey: secrets[10],
+            botToken: secrets[11],
+            masterKey: secrets[12],
+            authorization: secrets[13],
+            pubg_api_key_enc: secrets[14],
+            llm_api_key_enc: secrets[15],
+          },
+          headers: { authorization: secrets[16] },
+          req: { headers: { authorization: secrets[17] } },
+        },
+        'redact check',
+      );
+
+      const output = chunks.join('');
+      for (const secret of secrets) {
+        expect(output).not.toContain(secret);
+      }
+      expect(output).toContain('[REDACTED]');
     });
   });
 });

@@ -3,24 +3,30 @@ import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import pino from 'pino';
-import { createDailySummaryReviewProvider } from './advice/daily-summary-provider.js';
-import type { DailySummaryReviewProvider } from './advice/daily-summary-types.js';
-import { createAdviceProvider } from './advice/factory.js';
-import { OpenAiCompatLlmClient } from './advice/llm-client.js';
-import type { AdviceLogger, AdviceProvider } from './advice/types.js';
+import type {
+  LlmChatMessage,
+  LlmJsonCompletionRequest,
+  LlmJsonCompletionResult,
+} from './advice/llm-client.js';
+import type { AdviceLogger } from './advice/types.js';
+import { loadFileChannelsConfig, type LoadedChannelsResult } from './config/channels-config.js';
 import {
   loadConfig,
+  resolveLegacyPrimaryChannelId,
   type AppConfig,
   type LlmScope,
   type LlmStyle,
-  type PubgPlatform,
-  type SeedPlayerInput,
 } from './config/env.js';
 import {
   formatScheduleStatusSummary,
   formatTimestamp,
-  KookCommandHandler,
+  MultiChannelCommandRouter,
 } from './kook/command-handler.js';
+import {
+  OnboardingWizard,
+  type OnboardingWizardOptions,
+  type ReloadFileChannelsResult,
+} from './kook/onboarding-wizard.js';
 import { KookRestClient } from './kook/rest-client.js';
 import {
   KookWsClient,
@@ -29,23 +35,57 @@ import {
   type TimerOverrides,
   type WsLike,
 } from './kook/ws-client.js';
-import { DailySummaryService } from './pipeline/daily-summary.js';
-import { MatchProcessor, type PipelineLogger } from './pipeline/match-processor.js';
-import { MatchPoller, type PollScheduleStatus } from './pipeline/poller.js';
-import { PubgClient, PubgNotFoundError } from './pubg/client.js';
-import type { PubgPlayerSummary } from './pubg/types.js';
-import { PlaywrightCardRenderer } from './render/card-renderer.js';
-import { DailyStatsStore } from './storage/daily-stats-store.js';
-import { openDatabase } from './storage/db.js';
-import { LlmSettingsStore } from './storage/llm-settings-store.js';
-import { MatchStore } from './storage/match-store.js';
+import type { PipelineLogger } from './pipeline/match-processor.js';
+import type { PollScheduleStatus } from './pipeline/poller.js';
+import { TelemetrySemaphore } from './pipeline/telemetry-semaphore.js';
+import type { PubgClient } from './pubg/client.js';
 import {
-  RosterStore,
-  type ResolvedSeedPlayer,
-  type TrackedPlayer,
-} from './storage/roster-store.js';
+  PubgKeyPool,
+  type AcquirePubgClientParams,
+  type PooledPubgClientHandle,
+} from './pubg/key-pool.js';
+import { PubgReadCache } from './pubg/match-cache.js';
+import { PlaywrightCardRenderer } from './render/card-renderer.js';
+import {
+  ChannelManager,
+  type ReconcileFileChannelsResult,
+} from './runtime/channel-manager.js';
+import {
+  fingerprintSecret,
+  redactSecretTokens,
+  SecretBox,
+} from './security/secret-box.js';
+import type { SafeDnsLookupFn } from './security/ssrf-guard.js';
+import { ChannelStore } from './storage/channel-store.js';
+import { openDatabase } from './storage/db.js';
+import { GlobalMetaStore } from './storage/global-meta-store.js';
+import { InviteCodeStore } from './storage/invite-code-store.js';
 import { UpdateChecker, type UpdateCheckerFetch } from './version/update-checker.js';
 import { formatDisplayVersion, readLocalVersion } from './version/version.js';
+
+export const PINO_REDACT_PATHS = [
+  'apiKey',
+  'pubgApiKey',
+  'llmApiKey',
+  'botToken',
+  'masterKey',
+  'authorization',
+  'pubg_api_key_enc',
+  'llm_api_key_enc',
+  '*.apiKey',
+  '*.pubgApiKey',
+  '*.llmApiKey',
+  '*.botToken',
+  '*.masterKey',
+  '*.authorization',
+  '*.pubg_api_key_enc',
+  '*.llm_api_key_enc',
+  'headers.authorization',
+  'req.headers.authorization',
+] as const;
+
+const DEFAULT_MAX_STARTUP_JITTER_MS = 15_000;
+const WIZARD_CLEANUP_INTERVAL_MS = 60_000;
 
 export type AppLogger = LoggerLike & PipelineLogger & AdviceLogger;
 
@@ -57,13 +97,41 @@ export type AppPubgClient = Pick<
   close?: () => Promise<void>;
 };
 
-export type AppLlmClient = Pick<OpenAiCompatLlmClient, 'completeJson'> & {
+export type AppPubgKeyPool = Pick<PubgKeyPool, 'acquireClient' | 'closeAll'>;
+
+export interface AppLlmClient {
+  completeJson(request: LlmJsonCompletionRequest): Promise<LlmJsonCompletionResult>;
   close?: () => Promise<void>;
-};
+}
 
 export type AppKookRestClient = Pick<
   KookRestClient,
   'uploadAsset' | 'sendChannelImage' | 'sendChannelMessage' | 'getGatewayUrl'
+> &
+  Partial<
+    Pick<
+      KookRestClient,
+      | 'deleteChannelMessage'
+      | 'createUserChat'
+      | 'sendDirectMessage'
+      | 'getGuildView'
+      | 'getChannelView'
+      | 'getUserView'
+    >
+  >;
+
+type FullKookRestClient = Pick<
+  KookRestClient,
+  | 'uploadAsset'
+  | 'sendChannelImage'
+  | 'sendChannelMessage'
+  | 'getGatewayUrl'
+  | 'deleteChannelMessage'
+  | 'createUserChat'
+  | 'sendDirectMessage'
+  | 'getGuildView'
+  | 'getChannelView'
+  | 'getUserView'
 >;
 
 export type AppCardRenderer = Pick<
@@ -76,16 +144,23 @@ export type AppKookWsClient = Pick<KookWsClient, 'start' | 'stop'>;
 export interface AppOverrides {
   db?: DatabaseSync;
   logger?: AppLogger;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  pubgKeyPool?: AppPubgKeyPool;
   pubgClient?: AppPubgClient;
+  llmFetchImpl?: typeof fetch;
+  llmLookupImpl?: SafeDnsLookupFn;
   llmClient?: AppLlmClient;
   kookClient?: AppKookRestClient;
   cardRenderer?: AppCardRenderer;
-  adviceProvider?: AdviceProvider;
-  dailySummaryReviewProvider?: DailySummaryReviewProvider;
+  wizardCreatePubgClient?: OnboardingWizardOptions['createPubgClient'];
+  wizardCreateLlmClient?: OnboardingWizardOptions['createLlmClient'];
+  assertPublicLlmUrl?: OnboardingWizardOptions['assertPublicLlmUrl'];
   createWebSocket?: (url: string) => WsLike;
   wsTimers?: TimerOverrides;
   createKookWsClient?: (options: KookWsClientOptions) => AppKookWsClient;
   nowMs?: () => number;
+  maxStartupJitterMs?: number;
   runPollerImmediatelyOnStart?: boolean;
   updateCheckFetch?: UpdateCheckerFetch;
   currentVersion?: string;
@@ -94,38 +169,89 @@ export interface AppOverrides {
 export interface BotApp {
   start(): Promise<void>;
   stop(): Promise<void>;
+  reloadFileChannels(): Promise<ReconcileFileChannelsResult>;
 }
 
 export interface StartupOnlineNoticeInput {
   version: string;
-  interactionMode: AppConfig['interactionMode'];
-  pubgPlatform: AppConfig['pubgPlatform'];
-  activePlayers: number;
-  includeIbr: boolean;
-  scheduleStatus: PollScheduleStatus;
   startedAtIso: string;
   timezone: string;
+  // Legacy single-channel fields
+  interactionMode?: AppConfig['interactionMode'];
+  pubgPlatform?: AppConfig['pubgPlatform'];
+  activePlayers?: number;
+  includeIbr?: boolean;
+  scheduleStatus?: PollScheduleStatus;
   adviceMode?: AppConfig['adviceMode'];
   llm?: {
     model: string;
     scope: LlmScope;
     style: LlmStyle;
   };
+  // Multi-channel global summary fields
+  activeChannels?: number;
+  maxActiveChannels?: number;
+  totalTrackedPlayers?: number;
+  selfServeOnboardingEnabled?: boolean;
+  inviteCodeRequired?: boolean;
+}
+
+export function createAppLogger(
+  level: AppConfig['logLevel'],
+  destination?: pino.DestinationStream,
+): pino.Logger {
+  const options: pino.LoggerOptions = {
+    level,
+    redact: {
+      paths: [...PINO_REDACT_PATHS],
+      censor: '[REDACTED]',
+    },
+  };
+  return destination ? pino(options, destination) : pino(options);
 }
 
 export function buildStartupOnlineMessage(input: StartupOnlineNoticeInput): string {
+  const startedText = formatTimestamp(input.startedAtIso, input.timezone);
+
+  if (
+    input.activeChannels !== undefined &&
+    input.maxActiveChannels !== undefined &&
+    input.scheduleStatus === undefined
+  ) {
+    const onboardingDesc = input.selfServeOnboardingEnabled
+      ? '已开启（支持 `!pubg setup` 私信向导）'
+      : '已关闭';
+    const inviteDesc = input.inviteCodeRequired ? '已开启' : '已关闭';
+    const lines = [
+      `**🚀 KookPUBGBot 已上线运行** \`${formatDisplayVersion(input.version)}\``,
+      '---',
+      `- **活跃频道**：${input.activeChannels} / ${input.maxActiveChannels}`,
+      `- **监控玩家总数**：${input.totalTrackedPlayers ?? input.activePlayers ?? 0} 人`,
+      `- **自助开通**：${onboardingDesc}`,
+      `- **邀请码校验**：${inviteDesc}`,
+      `- **上线时间**：\`${startedText}\``,
+    ];
+    if (input.selfServeOnboardingEnabled) {
+      lines.push(
+        '> 管理员在目标文字频道发送 `!pubg setup` 即可通过私信完成频道接入，超管可在私信使用 `!pubg admin` 查看全局状态。',
+      );
+    }
+    return lines.join('\n');
+  }
+
   const modeDesc =
     input.interactionMode === 'interactive'
       ? '`interactive`（频道交互 + 自动推送）'
       : '`push_only`（纯自动推送）';
-  const startedText = formatTimestamp(input.startedAtIso, input.timezone);
   const lines = [
     `**🚀 KookPUBGBot 已上线运行** \`${formatDisplayVersion(input.version)}\``,
     '---',
     `- **运行模式**：${modeDesc}`,
-    `- **默认平台**：\`${input.pubgPlatform}\``,
-    `- **监控玩家**：${input.activePlayers} 人`,
-    `- **检测频率**：${formatScheduleStatusSummary(input.scheduleStatus)}`,
+    `- **默认平台**：\`${input.pubgPlatform ?? 'steam'}\``,
+    `- **监控玩家**：${input.activePlayers ?? input.totalTrackedPlayers ?? 0} 人`,
+    ...(input.scheduleStatus
+      ? [`- **检测频率**：${formatScheduleStatusSummary(input.scheduleStatus)}`]
+      : []),
     `- **激战模式 (IBR)**：${input.includeIbr ? '已开启' : '已关闭'}`,
     ...(input.adviceMode === 'llm' && input.llm
       ? [
@@ -144,332 +270,435 @@ export function buildStartupOnlineMessage(input: StartupOnlineNoticeInput): stri
   return lines.join('\n');
 }
 
-interface NormalizedSeedPlayer {
-  pubgName: string;
-  platform: PubgPlatform;
-  displayName: string | null;
-}
-
-interface SeedResolutionResult {
-  resolved: ResolvedSeedPlayer[];
-  matchIdsByAccountId: Map<string, string[]>;
-  hadTransientError: boolean;
-}
-
 function formatError(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  const raw = err instanceof Error ? err.message : String(err);
+  return redactSecretTokens(raw);
 }
 
-function normalizeSeedPlayers(
-  seedPlayers: SeedPlayerInput[],
-  defaultPlatform: PubgPlatform,
-): NormalizedSeedPlayer[] {
-  const deduped = new Map<string, NormalizedSeedPlayer>();
-  for (const seed of seedPlayers) {
-    const pubgName = seed.pubgName.trim();
-    if (!pubgName) {
-      continue;
-    }
-    const platform: PubgPlatform = seed.platform ?? defaultPlatform;
-    const displayName = seed.displayName?.trim() || null;
-    const key = `${platform}:${pubgName.toLowerCase()}`;
-    deduped.set(key, { pubgName, platform, displayName });
-  }
-  return Array.from(deduped.values());
+function createSinglePubgClientPoolAdapter(pubgClient: AppPubgClient): AppPubgKeyPool {
+  let closed = false;
+  return {
+    acquireClient(params: AcquirePubgClientParams): PooledPubgClientHandle {
+      return {
+        client: pubgClient as unknown as PubgClient,
+        fingerprint: fingerprintSecret(params.apiKey),
+        release: () => {
+          // Lifecycle is owned by closeAll() on app shutdown so shared override mocks close once.
+        },
+      };
+    },
+    async closeAll(): Promise<void> {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      if (typeof pubgClient.close === 'function') {
+        await pubgClient.close();
+      }
+    },
+  };
 }
 
-async function resolveSeedPlayers(
-  seedPlayers: SeedPlayerInput[],
-  defaultPlatform: PubgPlatform,
-  rosterStore: RosterStore,
-  pubgClient: Pick<AppPubgClient, 'fetchPlayersByNames'>,
-  logger: AppLogger,
-): Promise<SeedResolutionResult> {
-  const normalized = normalizeSeedPlayers(seedPlayers, defaultPlatform);
-  const resolved: ResolvedSeedPlayer[] = [];
-  const matchIdsByAccountId = new Map<string, string[]>();
-  const uncachedByPlatform = new Map<PubgPlatform, NormalizedSeedPlayer[]>();
-  let hadTransientError = false;
+function createLlmClientFetchAdapter(llmClient: AppLlmClient): typeof fetch {
+  return (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+    const parsed = JSON.parse(rawBody) as {
+      messages?: LlmChatMessage[];
+      temperature?: number;
+      max_tokens?: number;
+    };
+    const result = await llmClient.completeJson({
+      messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+      ...(parsed.temperature !== undefined ? { temperature: parsed.temperature } : {}),
+      ...(parsed.max_tokens !== undefined ? { maxTokens: parsed.max_tokens } : {}),
+    });
+    return new Response(
+      JSON.stringify({
+        model: result.model,
+        choices: [{ message: { content: JSON.stringify(result.data) } }],
+      }),
+      {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      },
+    );
+  }) as unknown as typeof fetch;
+}
 
-  for (const seed of normalized) {
-    // Reuse already-cached SQLite account_ids (including inactive rows) to avoid redundant PUBG API calls
-    const cached = rosterStore.findByPubgName(seed.pubgName, seed.platform, true);
-    if (cached !== null) {
-      resolved.push({
-        accountId: cached.accountId,
-        pubgName: cached.pubgName,
-        platform: cached.platform,
-        displayName: seed.displayName,
-      });
-      continue;
-    }
+function adaptKookRestClient(client: AppKookRestClient): FullKookRestClient {
+  return {
+    uploadAsset: (png, filename) => client.uploadAsset(png, filename),
+    sendChannelImage: (channelId, url) => client.sendChannelImage(channelId, url),
+    sendChannelMessage: (channelId, content, options) =>
+      options !== undefined
+        ? client.sendChannelMessage(channelId, content, options)
+        : client.sendChannelMessage(channelId, content),
+    getGatewayUrl: () => client.getGatewayUrl(),
+    deleteChannelMessage: client.deleteChannelMessage
+      ? (msgId) => client.deleteChannelMessage!(msgId)
+      : async () => {},
+    createUserChat: client.createUserChat
+      ? (targetUserId) => client.createUserChat!(targetUserId)
+      : async () => {
+          throw new Error('KookRestClient.createUserChat is not available on the provided override');
+        },
+    sendDirectMessage: client.sendDirectMessage
+      ? (chatCode, content, options) =>
+          options !== undefined
+            ? client.sendDirectMessage!(chatCode, content, options)
+            : client.sendDirectMessage!(chatCode, content)
+      : async () => {
+          throw new Error('KookRestClient.sendDirectMessage is not available on the provided override');
+        },
+    getGuildView: client.getGuildView
+      ? (guildId) => client.getGuildView!(guildId)
+      : async () => {
+          throw new Error('KookRestClient.getGuildView is not available on the provided override');
+        },
+    getChannelView: client.getChannelView
+      ? (channelId) => client.getChannelView!(channelId)
+      : async () => {
+          throw new Error('KookRestClient.getChannelView is not available on the provided override');
+        },
+    getUserView: client.getUserView
+      ? (userId, guildId) => client.getUserView!(userId, guildId)
+      : async () => {
+          throw new Error('KookRestClient.getUserView is not available on the provided override');
+        },
+  };
+}
 
-    const group = uncachedByPlatform.get(seed.platform);
-    if (group) {
-      group.push(seed);
-    } else {
-      uncachedByPlatform.set(seed.platform, [seed]);
-    }
+function resolveDefaultLlmForWizard(
+  config: AppConfig,
+  loaded: LoadedChannelsResult,
+): OnboardingWizardOptions['config']['defaultLlm'] {
+  const fromDefaults = loaded.defaults.llm;
+  if (fromDefaults?.baseUrl && fromDefaults.apiKey && fromDefaults.model) {
+    return {
+      baseUrl: fromDefaults.baseUrl,
+      apiKey: fromDefaults.apiKey,
+      model: fromDefaults.model,
+      ...(fromDefaults.scope !== undefined ? { scope: fromDefaults.scope } : {}),
+      ...(fromDefaults.style !== undefined ? { style: fromDefaults.style } : {}),
+      ...(fromDefaults.extraPrompt !== undefined ? { extraPrompt: fromDefaults.extraPrompt } : {}),
+      ...(fromDefaults.timeoutMs !== undefined ? { timeoutMs: fromDefaults.timeoutMs } : {}),
+      ...(fromDefaults.maxRetries !== undefined ? { maxRetries: fromDefaults.maxRetries } : {}),
+    };
   }
-
-  for (const [platform, uncachedSeeds] of uncachedByPlatform) {
-    const names = uncachedSeeds.map((seed) => seed.pubgName);
-    let summaries: PubgPlayerSummary[];
-    try {
-      summaries = await pubgClient.fetchPlayersByNames(platform, names);
-    } catch (err) {
-      if (err instanceof PubgNotFoundError) {
-        logger.warn(
-          { platform, names },
-          'Uncached seed players not found on PUBG API; skipping',
-        );
-        continue;
-      }
-      hadTransientError = true;
-      logger.error(
-        { err: formatError(err), platform, names },
-        'Failed to resolve uncached seed players from PUBG API',
-      );
-      continue;
-    }
-
-    const summaryByLowerName = new Map<string, PubgPlayerSummary>();
-    for (const summary of summaries) {
-      if (summary.name) {
-        summaryByLowerName.set(summary.name.toLowerCase(), summary);
-      }
-    }
-
-    for (const seed of uncachedSeeds) {
-      const summary = summaryByLowerName.get(seed.pubgName.toLowerCase());
-      if (!summary) {
-        logger.warn(
-          { platform, pubgName: seed.pubgName },
-          'Seed player missing from PUBG API lookup response; skipping',
-        );
-        continue;
-      }
-      resolved.push({
-        accountId: summary.accountId,
-        pubgName: summary.name || seed.pubgName,
-        platform: summary.platform,
-        displayName: seed.displayName,
-      });
-      matchIdsByAccountId.set(summary.accountId, summary.matchIds);
-    }
+  if (config.llm) {
+    return {
+      baseUrl: config.llm.baseUrl,
+      apiKey: config.llm.apiKey,
+      model: config.llm.model,
+      scope: config.llm.scope,
+      style: config.llm.style,
+      timeoutMs: config.llm.timeoutMs,
+      maxRetries: config.llm.maxRetries,
+      ...(config.llm.extraPrompt !== undefined ? { extraPrompt: config.llm.extraPrompt } : {}),
+    };
   }
-
-  return { resolved, matchIdsByAccountId, hadTransientError };
+  return undefined;
 }
 
 export async function createApp(
   config: AppConfig,
   overrides?: AppOverrides,
 ): Promise<BotApp> {
-  const logger: AppLogger = overrides?.logger ?? pino({ level: config.logLevel });
+  const logger: AppLogger = overrides?.logger ?? createAppLogger(config.logLevel);
   const nowMs = overrides?.nowMs ?? (() => Date.now());
   const nowIso = (): string => new Date(nowMs()).toISOString();
+  const env = overrides?.env ?? process.env;
+  const cwd = overrides?.cwd ?? process.cwd();
+  const currentVersion = overrides?.currentVersion ?? readLocalVersion();
 
-  const db = overrides?.db ?? openDatabase(config.dbPath);
+  // 1. Load file / legacy single-channel configuration before opening SQLite so
+  // v1 -> v2 migration receives the resolved legacyPrimaryChannelId.
+  const loaded = loadFileChannelsConfig(config, env, cwd);
+  for (const warning of loaded.warnings) {
+    logger.warn(redactSecretTokens(warning));
+  }
+
+  // 2. Determine legacy primary channel attribution for v1 -> v2 lossless migration.
+  const legacyPrimaryChannelId =
+    loaded.legacyPrimaryChannelId ?? resolveLegacyPrimaryChannelId(config, loaded.channels);
+
+  // 3. Open SQLite database (runs automatic VACUUM INTO cold backup + v1 -> v2 migration).
+  const db = overrides?.db ?? openDatabase(config.dbPath, { legacyPrimaryChannelId, logger });
   const ownsDb = overrides?.db === undefined;
 
-  let rosterStore: RosterStore;
-  let matchStore: MatchStore;
-  let dailyStatsStore: DailyStatsStore;
-  let llmSettingsStore: LlmSettingsStore;
-  let pubgClient: AppPubgClient;
-  let llmClient: AppLlmClient | null = null;
-  let kookClient: AppKookRestClient;
-  let adviceProvider: AdviceProvider;
-  let dailySummaryReviewProvider: DailySummaryReviewProvider;
+  let secretBox: SecretBox | null = null;
+  let channelStore: ChannelStore;
+  let globalMetaStore: GlobalMetaStore;
+  let inviteCodeStore: InviteCodeStore;
+  let pubgKeyPool: AppPubgKeyPool;
   let cardRenderer: AppCardRenderer;
-  let matchProcessor: MatchProcessor;
-  let dailySummaryService: DailySummaryService;
-  let poller: MatchPoller;
+  let kookClient: FullKookRestClient;
+  let channelManager: ChannelManager;
+  let onboardingWizard: OnboardingWizard;
+  let commandRouter: MultiChannelCommandRouter;
   let wsClient: AppKookWsClient | null = null;
   let updateChecker: UpdateChecker | null = null;
-  const currentVersion = overrides?.currentVersion ?? readLocalVersion();
+  let shouldStartWs = false;
+  let enabledDynamicCount = 0;
+
   const inFlightCommandTasks = new Set<Promise<void>>();
   let startedAtMs: number | null = null;
+  let wizardCleanupTimer: ReturnType<typeof setInterval> | null = null;
+
+  let started = false;
+  let stopRequested = false;
+  let startPromise: Promise<void> | null = null;
+  let stopPromise: Promise<void> | null = null;
+  let dbClosed = false;
+  let llmOverrideClosed = false;
+
+  async function reloadFileChannelsOrThrow(): Promise<
+    ReconcileFileChannelsResult & Pick<ReloadFileChannelsResult, 'totalFileChannels'>
+  > {
+    const next = loadFileChannelsConfig(config, env, cwd);
+    for (const warning of next.warnings) {
+      logger.warn(redactSecretTokens(warning));
+    }
+    const reconciled = await channelManager.reconcileFileChannels(next.channels, next.defaults);
+    logger.info(
+      {
+        added: reconciled.added.length,
+        updated: reconciled.updated.length,
+        removed: reconciled.removed.length,
+        unchanged: reconciled.unchanged.length,
+        skippedOverCapacity: reconciled.skippedOverCapacity.length,
+        totalFileChannels: next.channels.length,
+      },
+      'Reloaded file channels configuration',
+    );
+    return {
+      ...reconciled,
+      totalFileChannels: next.channels.length,
+    };
+  }
+
+  async function reloadFileChannels(): Promise<ReconcileFileChannelsResult> {
+    try {
+      const result = await reloadFileChannelsOrThrow();
+      return {
+        added: result.added,
+        updated: result.updated,
+        removed: result.removed,
+        unchanged: result.unchanged,
+        skippedOverCapacity: result.skippedOverCapacity,
+      };
+    } catch (err) {
+      logger.error(
+        {
+          err: formatError(err),
+          channelsFilePath: config.channelsFilePath,
+        },
+        'Failed to reload channels config file; preserving currently running channels',
+      );
+      return {
+        added: [],
+        updated: [],
+        removed: [],
+        unchanged: [],
+        skippedOverCapacity: [],
+      };
+    }
+  }
+
+  async function closeLlmOverride(): Promise<void> {
+    if (llmOverrideClosed) {
+      return;
+    }
+    llmOverrideClosed = true;
+    if (overrides?.llmClient && typeof overrides.llmClient.close === 'function') {
+      await overrides.llmClient.close();
+    }
+  }
 
   try {
-    rosterStore = new RosterStore(db, nowIso);
-    matchStore = new MatchStore(db, nowMs);
-    dailyStatsStore = new DailyStatsStore(db, nowIso);
-    llmSettingsStore = new LlmSettingsStore(db);
+    // 4. SecretBox & encrypted record fail-fast verification.
+    secretBox = config.configMasterKey ? new SecretBox(config.configMasterKey) : null;
+    channelStore = new ChannelStore(db, secretBox, nowIso);
+    const hasEncryptedRecords = channelStore.hasEncryptedRecords();
 
-    pubgClient =
-      overrides?.pubgClient ??
-      new PubgClient({
-        apiKey: config.pubgApiKey,
-        proxyUrl: config.pubgHttpProxy,
-      });
-
-    kookClient =
-      overrides?.kookClient ??
-      new KookRestClient({
-        botToken: config.kookBotToken,
-      });
-
-    const llmRuntimeConfig =
-      config.adviceMode === 'llm' && config.llm !== undefined ? config.llm : undefined;
-    let getRuntimeLlmSettings: (() => { scope: LlmScope; style: LlmStyle }) | null = null;
-
-    if (llmRuntimeConfig) {
-      const runtimeConfig = llmRuntimeConfig;
-      getRuntimeLlmSettings = () => {
-        const effective = llmSettingsStore.getEffectiveSettings({
-          scope: runtimeConfig.scope,
-          style: runtimeConfig.style,
-        });
-        return { scope: effective.scope, style: effective.style };
-      };
-
-      if (overrides?.llmClient) {
-        llmClient = overrides.llmClient;
-      } else if (!overrides?.adviceProvider || !overrides?.dailySummaryReviewProvider) {
-        llmClient = new OpenAiCompatLlmClient({
-          baseUrl: runtimeConfig.baseUrl,
-          apiKey: runtimeConfig.apiKey,
-          model: runtimeConfig.model,
-          timeoutMs: runtimeConfig.timeoutMs,
-          maxRetries: runtimeConfig.maxRetries,
-          ...(runtimeConfig.httpProxy ? { httpProxy: runtimeConfig.httpProxy } : {}),
-          logger,
-        });
+    if (!secretBox) {
+      if (hasEncryptedRecords) {
+        throw new Error(
+          'Encrypted channel secrets exist in SQLite, but CONFIG_MASTER_KEY is not configured. Please restore CONFIG_MASTER_KEY before starting.',
+        );
+      }
+      logger.warn(
+        'CONFIG_MASTER_KEY not configured; dynamic channels cannot persist custom encrypted keys',
+      );
+    } else if (hasEncryptedRecords) {
+      try {
+        channelStore.listAll();
+      } catch (err) {
+        throw new Error(
+          `Failed to decrypt stored channel secrets with the configured CONFIG_MASTER_KEY (${formatError(err)}). Please verify CONFIG_MASTER_KEY matches the key used to encrypt the database.`,
+        );
       }
     }
 
-    const llmProviderOptions =
-      llmRuntimeConfig && llmClient && getRuntimeLlmSettings
-        ? { llmClient, getRuntimeSettings: getRuntimeLlmSettings }
-        : undefined;
-
-    adviceProvider =
-      overrides?.adviceProvider ??
-      createAdviceProvider(config.adviceMode, logger, llmRuntimeConfig, llmProviderOptions);
-
-    dailySummaryReviewProvider =
-      overrides?.dailySummaryReviewProvider ??
-      createDailySummaryReviewProvider(
-        config.adviceMode,
-        logger,
-        llmRuntimeConfig,
-        llmProviderOptions,
+    // 5. Dynamic-only empty check.
+    enabledDynamicCount = channelStore.countEnabledDynamic();
+    if (
+      loaded.channels.length === 0 &&
+      enabledDynamicCount === 0 &&
+      !config.selfServeOnboardingEnabled
+    ) {
+      throw new Error(
+        'No channels are configured (file/legacy or enabled dynamic channels) and SELF_SERVE_ONBOARDING_ENABLED is disabled.',
       );
+    }
+
+    // 6. Shared process-wide singletons.
+    globalMetaStore = new GlobalMetaStore(db);
+    inviteCodeStore = new InviteCodeStore(db, nowIso);
+
+    pubgKeyPool =
+      overrides?.pubgKeyPool ??
+      (overrides?.pubgClient
+        ? createSinglePubgClientPoolAdapter(overrides.pubgClient)
+        : new PubgKeyPool({
+            defaultRateLimitRpm: loaded.defaults.pubgRateLimitRpm,
+            nowMs,
+          }));
+
+    const matchCache = new PubgReadCache({ nowMs });
+    const telemetrySemaphore = new TelemetrySemaphore(config.telemetryConcurrency);
 
     cardRenderer =
       overrides?.cardRenderer ??
       new PlaywrightCardRenderer({
         idleTimeoutMs: config.browserIdleTimeoutSec * 1000,
+        renderTimeoutMs: config.renderTimeoutMs,
+        maxQueueSize: config.renderMaxQueueSize,
+        maxRendersBeforeRecycle: config.browserMaxRendersBeforeRecycle,
       });
 
-    matchProcessor = new MatchProcessor({
-      rosterStore,
-      matchStore,
-      dailyStatsStore,
-      pubgClient,
-      adviceProvider,
+    kookClient = overrides?.kookClient
+      ? adaptKookRestClient(overrides.kookClient)
+      : new KookRestClient({
+          botToken: config.kookBotToken,
+          nowMs,
+        });
+
+    const llmFetchImpl =
+      overrides?.llmFetchImpl ??
+      (overrides?.llmClient ? createLlmClientFetchAdapter(overrides.llmClient) : undefined);
+
+    channelManager = new ChannelManager({
+      db,
+      appConfig: config,
+      defaults: loaded.defaults,
+      fileChannels: loaded.channels,
+      channelStore,
+      pubgKeyPool,
+      matchCache,
+      telemetrySemaphore,
       cardRenderer,
       kookClient,
+      logger,
+      nowMs,
+      maxStartupJitterMs: overrides?.maxStartupJitterMs ?? DEFAULT_MAX_STARTUP_JITTER_MS,
+      runPollersImmediatelyOnStart: overrides?.runPollerImmediatelyOnStart ?? true,
+      ...(llmFetchImpl ? { llmFetchImpl } : {}),
+      ...(overrides?.llmLookupImpl ? { llmLookupImpl: overrides.llmLookupImpl } : {}),
+    });
+
+    const defaultPubgApiKey = loaded.defaults.pubgApiKey ?? config.pubgApiKey;
+    const defaultPubgHttpProxy = loaded.defaults.pubgHttpProxy ?? config.pubgHttpProxy;
+    const defaultLlm = resolveDefaultLlmForWizard(config, loaded);
+
+    onboardingWizard = new OnboardingWizard({
+      db,
+      restClient: kookClient,
+      channelStore,
+      inviteCodeStore,
+      channelManager,
       config: {
-        kookChannelId: config.kookChannelId,
-        includeIbr: config.includeIbr,
-        includeArcade: config.includeArcade,
-        includeCustom: config.includeCustom,
-        maxMatchAgeMinutes: config.maxMatchAgeMinutes,
-        timezone: config.timezone,
+        selfServeOnboardingEnabled: config.selfServeOnboardingEnabled,
+        inviteCodeRequired: config.inviteCodeRequired,
+        hasMasterKey: secretBox !== null,
+        superAdminKookIds: config.superAdminKookIds,
+        dynamicAllowDefaultPubgKey: config.dynamicAllowDefaultPubgKey,
+        dynamicAllowDefaultLlm: config.dynamicAllowDefaultLlm,
+        ...(defaultPubgApiKey !== undefined ? { defaultPubgApiKey } : {}),
+        ...(defaultPubgHttpProxy !== undefined ? { defaultPubgHttpProxy } : {}),
+        ...(defaultLlm !== undefined ? { defaultLlm } : {}),
+        defaults: {
+          pubgPlatform: loaded.defaults.pubgPlatform,
+          interactionMode: loaded.defaults.interactionMode,
+          pubgRateLimitRpm: loaded.defaults.pubgRateLimitRpm,
+          pollIntervalSec: loaded.defaults.pollIntervalSec,
+          pollSchedule: loaded.defaults.pollSchedule,
+          pollActiveIdleMinutes: loaded.defaults.pollActiveIdleMinutes,
+          maxMatchAgeMinutes: loaded.defaults.maxMatchAgeMinutes,
+          includeIbr: loaded.defaults.includeIbr,
+          includeArcade: loaded.defaults.includeArcade,
+          includeCustom: loaded.defaults.includeCustom,
+          dailySummaryEnabled: loaded.defaults.dailySummaryEnabled,
+          timezone: loaded.defaults.timezone,
+        },
+        minPollIntervalSec: config.minPollIntervalSec,
       },
-      logger,
-      nowMs,
-    });
-
-    dailySummaryService = new DailySummaryService({
-      dailyStatsStore,
-      reviewProvider: dailySummaryReviewProvider,
-      cardRenderer,
-      kookClient,
-      kookChannelId: config.kookChannelId,
-      timezone: config.timezone,
-      logger,
-      nowMs,
-    });
-
-    poller = new MatchPoller({
-      rosterStore,
-      matchStore,
-      pubgClient,
-      matchProcessor,
-      pollIntervalSec: config.pollIntervalSec,
-      pollSchedule: config.pollSchedule,
-      timezone: config.timezone,
-      activeIdleMinutes: config.pollActiveIdleMinutes,
-      ...(config.dailySummaryEnabled
-        ? {
-            onSessionIdle: async (referenceMatchMs: number) => {
-              await dailySummaryService.pushDailySummary({ referenceMs: referenceMatchMs });
-            },
-          }
+      ...(overrides?.wizardCreatePubgClient
+        ? { createPubgClient: overrides.wizardCreatePubgClient }
         : {}),
-      logger,
+      ...(overrides?.wizardCreateLlmClient
+        ? { createLlmClient: overrides.wizardCreateLlmClient }
+        : {}),
+      ...(overrides?.assertPublicLlmUrl
+        ? { assertPublicLlmUrl: overrides.assertPublicLlmUrl }
+        : {}),
+      onReloadFileChannels: reloadFileChannelsOrThrow,
       nowMs,
-      runImmediatelyOnStart: overrides?.runPollerImmediatelyOnStart ?? true,
+      logger,
     });
 
+    commandRouter = new MultiChannelCommandRouter({
+      channelManager,
+      restClient: kookClient,
+      onboardingWizard,
+      superAdminKookIds: config.superAdminKookIds,
+      logger,
+      startedAtMs: () => startedAtMs,
+      nowMs,
+      appVersion: currentVersion,
+    });
+
+    // 7. Consolidated UpdateChecker (only notifies SYSTEM_NOTIFY_CHANNEL_ID when configured).
     if (config.updateCheckEnabled) {
       updateChecker = new UpdateChecker({
         currentVersion,
         repo: config.updateCheckRepo,
         branch: config.updateCheckBranch,
-        kookChannelId: config.kookChannelId,
+        ...(config.systemNotifyChannelId
+          ? { systemNotifyChannelId: config.systemNotifyChannelId }
+          : {}),
         kookClient,
-        matchStore,
+        globalMetaStore,
         logger,
         intervalMs: config.updateCheckIntervalHours * 60 * 60 * 1000,
-        proxyUrl: config.pubgHttpProxy,
+        proxyUrl: defaultPubgHttpProxy,
         ...(overrides?.updateCheckFetch ? { fetchImpl: overrides.updateCheckFetch } : {}),
       });
     }
 
-    // Mode B (interactive) only: construct KookCommandHandler and KookWsClient.
-    // Mode A (push_only) intentionally never constructs KookWsClient or connects to KOOK gateway.
-    if (config.interactionMode === 'interactive') {
-      const commandHandler = new KookCommandHandler({
-        rosterStore,
-        matchStore,
-        llmSettingsStore,
-        pubgClient,
-        kookClient,
-        matchProcessor,
-        dailySummaryService,
-        poller,
-        config: {
-          kookChannelId: config.kookChannelId,
-          pubgPlatform: config.pubgPlatform,
-          adminKookIds: config.adminKookIds,
-          interactionMode: config.interactionMode,
-          adviceMode: config.adviceMode,
-          timezone: config.timezone,
-          ...(llmRuntimeConfig
-            ? {
-                llm: {
-                  model: llmRuntimeConfig.model,
-                  scope: llmRuntimeConfig.scope,
-                  style: llmRuntimeConfig.style,
-                },
-              }
-            : {}),
-        },
-        logger,
-        startedAtMs: () => startedAtMs,
-        nowMs,
-        appVersion: currentVersion,
-      });
+    // 8. Conditional KookWsClient construction: preserve zero-WS legacy Mode A behavior.
+    shouldStartWs =
+      config.selfServeOnboardingEnabled ||
+      config.superAdminKookIds.length > 0 ||
+      loaded.channels.some((c) => c.enabled && c.interactionMode === 'interactive') ||
+      enabledDynamicCount > 0 ||
+      (loaded.channels.length === 0 && enabledDynamicCount === 0);
 
+    if (shouldStartWs) {
       const wsOptions: KookWsClientOptions = {
         restClient: kookClient,
         onEvent: (event) => {
-          const task = Promise.resolve(commandHandler.handleEvent(event)).finally(() => {
+          const task = Promise.resolve(commandRouter.handleEvent(event)).finally(() => {
             inFlightCommandTasks.delete(task);
           });
           inFlightCommandTasks.add(task);
@@ -485,9 +714,7 @@ export async function createApp(
         : new KookWsClient(wsOptions);
     }
   } catch (err) {
-    if (llmClient !== null && typeof llmClient.close === 'function') {
-      await llmClient.close().catch(() => undefined);
-    }
+    await closeLlmOverride().catch(() => undefined);
     if (ownsDb) {
       try {
         db.close();
@@ -498,175 +725,11 @@ export async function createApp(
     throw err;
   }
 
-  let started = false;
-  let stopRequested = false;
-  let startPromise: Promise<void> | null = null;
-  let stopPromise: Promise<void> | null = null;
-  let dbClosed = false;
-
-  async function baselineNewlyAddedPlayers(
-    added: TrackedPlayer[],
-    matchIdsByAccountId: ReadonlyMap<string, string[]>,
-  ): Promise<number> {
-    if (added.length === 0) {
-      return 0;
+  function clearWizardCleanupTimer(): void {
+    if (wizardCleanupTimer !== null) {
+      clearInterval(wizardCleanupTimer);
+      wizardCleanupTimer = null;
     }
-
-    const matchIdsToBaseline: string[] = [];
-    const missingByPlatform = new Map<PubgPlatform, string[]>();
-
-    for (const player of added) {
-      const knownMatchIds = matchIdsByAccountId.get(player.accountId);
-      if (knownMatchIds !== undefined) {
-        matchIdsToBaseline.push(...knownMatchIds);
-      } else {
-        const group = missingByPlatform.get(player.platform);
-        if (group) {
-          group.push(player.accountId);
-        } else {
-          missingByPlatform.set(player.platform, [player.accountId]);
-        }
-      }
-    }
-
-    // Only hit fetchPlayersByIds for reactivated cached players whose recent matches aren't yet loaded
-    for (const [platform, accountIds] of missingByPlatform) {
-      if (stopRequested) {
-        return 0;
-      }
-      try {
-        const summaries = await pubgClient.fetchPlayersByIds(platform, accountIds);
-        for (const summary of summaries) {
-          matchIdsToBaseline.push(...summary.matchIds);
-        }
-      } catch (err) {
-        logger.warn(
-          { err: formatError(err), platform, accountIds },
-          'Failed to fetch match history for reactivated seed players during baseline',
-        );
-      }
-    }
-
-    if (stopRequested || matchIdsToBaseline.length === 0) {
-      return 0;
-    }
-
-    const baselinedCount = poller.bootstrapPlayerMatches(matchIdsToBaseline);
-    if (baselinedCount > 0) {
-      logger.info(
-        { addedPlayers: added.length, baselinedMatches: baselinedCount },
-        'Baselined historical matches for newly added seed players',
-      );
-    }
-    return baselinedCount;
-  }
-
-  async function syncRosterOnStartup(): Promise<void> {
-    if (config.interactionMode === 'push_only') {
-      const { resolved, matchIdsByAccountId, hadTransientError } = await resolveSeedPlayers(
-        config.seedPlayers,
-        config.pubgPlatform,
-        rosterStore,
-        pubgClient,
-        logger,
-      );
-      if (stopRequested) {
-        return;
-      }
-
-      if (hadTransientError) {
-        const added: TrackedPlayer[] = [];
-        for (const item of resolved) {
-          const { player, isNew } = rosterStore.upsertPlayer({
-            accountId: item.accountId,
-            pubgName: item.pubgName,
-            platform: item.platform,
-            displayName: item.displayName ?? null,
-          });
-          if (isNew) {
-            added.push(player);
-          }
-        }
-        await baselineNewlyAddedPlayers(added, matchIdsByAccountId);
-        logger.error(
-          {
-            mode: 'push_only',
-            resolvedCount: resolved.length,
-            addedCount: added.length,
-            hadTransientError: true,
-          },
-          'Transient PUBG API error during Mode A roster sync; aborting startup without deactivating existing players',
-        );
-        throw new Error(
-          'Mode A startup roster sync failed due to a transient PUBG API error; aborting startup for retry',
-        );
-      }
-
-      const { added, deactivatedCount } = rosterStore.syncDeclarativeModeA(resolved);
-      logger.info(
-        {
-          mode: 'push_only',
-          resolvedCount: resolved.length,
-          addedCount: added.length,
-          deactivatedCount,
-        },
-        'Synchronized Mode A declarative roster',
-      );
-      await baselineNewlyAddedPlayers(added, matchIdsByAccountId);
-      return;
-    }
-
-    // Mode B (interactive): check initial_seed_completed BEFORE resolving seeds
-    // so subsequent boots make zero PUBG name-lookup API calls.
-    if (rosterStore.isInitialSeedCompleted()) {
-      logger.info(
-        { mode: 'interactive' },
-        'Initial Mode B seed already completed; skipping seed resolution',
-      );
-      return;
-    }
-
-    const { resolved, matchIdsByAccountId, hadTransientError } = await resolveSeedPlayers(
-      config.seedPlayers,
-      config.pubgPlatform,
-      rosterStore,
-      pubgClient,
-      logger,
-    );
-    if (stopRequested) {
-      return;
-    }
-
-    if (hadTransientError) {
-      const added: TrackedPlayer[] = [];
-      for (const item of resolved) {
-        const existing = rosterStore.findByAccountId(item.accountId);
-        if (!existing || !existing.isActive) {
-          const { player, isNew } = rosterStore.upsertPlayer({
-            accountId: item.accountId,
-            pubgName: item.pubgName,
-            platform: item.platform,
-            displayName: item.displayName ?? null,
-          });
-          if (isNew) {
-            added.push(player);
-          }
-        }
-      }
-      logger.warn(
-        { mode: 'interactive', addedCount: added.length },
-        'Transient PUBG API error during initial Mode B seed; deferring initial_seed_completed flag until next restart',
-      );
-      await baselineNewlyAddedPlayers(added, matchIdsByAccountId);
-      return;
-    }
-
-    const { seeded, added } = rosterStore.seedOnceModeB(resolved);
-    logger.info(
-      { mode: 'interactive', seeded, addedCount: added.length },
-      'Completed initial Mode B roster seed',
-    );
-    await baselineNewlyAddedPlayers(added, matchIdsByAccountId);
   }
 
   async function start(): Promise<void> {
@@ -681,26 +744,16 @@ export async function createApp(
     }
 
     const runStart = (async (): Promise<void> => {
-      let pollerStarted = false;
+      let managerStarted = false;
       let wsStarted = false;
       let updateCheckerStarted = false;
 
       try {
-        await syncRosterOnStartup();
+        await channelManager.startAll();
+        managerStarted = true;
         if (stopRequested) {
           return;
         }
-
-        const recovered = matchStore.recoverStaleProcessing(0);
-        if (recovered > 0) {
-          logger.info(
-            { recoveredCount: recovered },
-            'Recovered stale processing match rows back to retry_pending',
-          );
-        }
-
-        poller.start();
-        pollerStarted = true;
 
         if (wsClient !== null) {
           wsStarted = true;
@@ -708,6 +761,11 @@ export async function createApp(
           if (stopRequested) {
             return;
           }
+
+          wizardCleanupTimer = setInterval(() => {
+            onboardingWizard.cleanupExpiredSessions();
+          }, WIZARD_CLEANUP_INTERVAL_MS);
+          wizardCleanupTimer.unref?.();
         }
 
         if (updateChecker !== null) {
@@ -717,89 +775,136 @@ export async function createApp(
 
         started = true;
         startedAtMs = nowMs();
-        const activePlayers = rosterStore.listActive().length;
-        const scheduleStatus = poller.getScheduleStatus();
-        const llmEnabled = Boolean(config.adviceMode === 'llm' && config.llm);
-        const effectiveLlm =
-          llmEnabled && config.llm
-            ? llmSettingsStore.getEffectiveSettings({
-                scope: config.llm.scope,
-                style: config.llm.style,
+
+        const healthSummary = channelManager.getGlobalHealthSummary();
+        const isLegacySingleChannel =
+          loaded.channels.length === 1 &&
+          loaded.channels[0]?.source === 'legacy_env' &&
+          healthSummary.activeChannels === 1;
+        const primaryRuntime = isLegacySingleChannel
+          ? channelManager.getChannel(loaded.channels[0]!.channelId)
+          : undefined;
+        const primaryConfig = primaryRuntime?.config;
+        const primaryLlmEnabled = Boolean(
+          primaryConfig?.adviceMode === 'llm' && primaryConfig.llm,
+        );
+        const primaryEffectiveLlm =
+          primaryLlmEnabled && primaryRuntime && primaryConfig?.llm
+            ? primaryRuntime.llmSettingsStore.getEffectiveSettings({
+                scope: primaryConfig.llm.scope,
+                style: primaryConfig.llm.style,
               })
             : null;
-        let llmBaseHost: string | undefined;
-        if (llmEnabled && config.llm) {
+        let primaryLlmBaseHost: string | undefined;
+        if (primaryLlmEnabled && primaryConfig?.llm) {
           try {
-            llmBaseHost = new URL(config.llm.baseUrl).host;
+            primaryLlmBaseHost = new URL(primaryConfig.llm.baseUrl).host;
           } catch {
-            llmBaseHost = undefined;
+            primaryLlmBaseHost = undefined;
           }
         }
+
         logger.info(
           {
             version: currentVersion,
-            interactionMode: config.interactionMode,
-            pubgPlatform: config.pubgPlatform,
-            adviceMode: config.adviceMode,
-            llmEnabled,
-            ...(llmEnabled && config.llm && effectiveLlm
-              ? {
-                  llmModel: config.llm.model,
-                  llmScope: effectiveLlm.scope,
-                  llmStyle: effectiveLlm.style,
-                  ...(llmBaseHost ? { llmBaseHost } : {}),
-                }
-              : {}),
-            pollIntervalSec: config.pollIntervalSec,
-            pollScheduleRules: config.pollSchedule.length,
-            activePlayers,
-            proxyEnabled: Boolean(config.pubgHttpProxy),
+            activeChannels: healthSummary.activeChannels,
+            maxActiveChannels: healthSummary.maxActiveChannels,
+            totalTrackedPlayers: healthSummary.totalTrackedPlayers,
+            fileChannelsCount: loaded.channels.length,
+            dynamicChannelsCount: enabledDynamicCount,
+            selfServeOnboardingEnabled: config.selfServeOnboardingEnabled,
+            inviteCodeRequired: config.inviteCodeRequired,
+            wsStarted: shouldStartWs,
+            systemNotifyConfigured: Boolean(config.systemNotifyChannelId),
             startupNotifyEnabled: config.startupNotifyEnabled,
             dailySummaryEnabled: config.dailySummaryEnabled,
             updateCheckEnabled: config.updateCheckEnabled,
+            ...(primaryConfig
+              ? {
+                  interactionMode: primaryConfig.interactionMode,
+                  pubgPlatform: primaryConfig.pubgPlatform,
+                  adviceMode: primaryConfig.adviceMode,
+                  llmEnabled: primaryLlmEnabled,
+                  ...(primaryLlmEnabled && primaryConfig.llm && primaryEffectiveLlm
+                    ? {
+                        llmModel: primaryConfig.llm.model,
+                        llmScope: primaryEffectiveLlm.scope,
+                        llmStyle: primaryEffectiveLlm.style,
+                        ...(primaryLlmBaseHost ? { llmBaseHost: primaryLlmBaseHost } : {}),
+                      }
+                    : {}),
+                  pollIntervalSec: primaryConfig.pollIntervalSec,
+                  pollScheduleRules: primaryConfig.pollSchedule.length,
+                  activePlayers: healthSummary.totalTrackedPlayers,
+                  proxyEnabled: Boolean(primaryConfig.pubgHttpProxy),
+                }
+              : {
+                  adviceMode: config.adviceMode,
+                  llmEnabled: Boolean(config.adviceMode === 'llm' && config.llm),
+                  proxyEnabled: Boolean(config.pubgHttpProxy ?? loaded.defaults.pubgHttpProxy),
+                }),
           },
           'KookPUBGBot started',
         );
 
         if (config.startupNotifyEnabled && !stopRequested) {
-          const onlineMessage = buildStartupOnlineMessage({
-            version: currentVersion,
-            interactionMode: config.interactionMode,
-            pubgPlatform: config.pubgPlatform,
-            activePlayers,
-            includeIbr: config.includeIbr,
-            scheduleStatus,
-            startedAtIso: new Date(startedAtMs).toISOString(),
-            timezone: config.timezone,
-            adviceMode: config.adviceMode,
-            ...(llmEnabled && config.llm && effectiveLlm
-              ? {
-                  llm: {
-                    model: config.llm.model,
-                    scope: effectiveLlm.scope,
-                    style: effectiveLlm.style,
-                  },
-                }
-              : {}),
-          });
-          try {
-            await kookClient.sendChannelMessage(config.kookChannelId, onlineMessage);
-          } catch (notifyErr) {
-            logger.warn(
-              { err: formatError(notifyErr), channelId: config.kookChannelId },
-              'Failed to send startup online notification to KOOK channel',
+          if (!config.systemNotifyChannelId) {
+            logger.info(
+              'Skipping startup online notification because SYSTEM_NOTIFY_CHANNEL_ID is not configured',
             );
+          } else {
+            const onlineMessage =
+              primaryRuntime && primaryConfig
+                ? buildStartupOnlineMessage({
+                    version: currentVersion,
+                    interactionMode: primaryConfig.interactionMode,
+                    pubgPlatform: primaryConfig.pubgPlatform,
+                    activePlayers: primaryRuntime.rosterStore.listActive().length,
+                    includeIbr: primaryConfig.includeIbr,
+                    scheduleStatus: primaryRuntime.poller.getScheduleStatus(),
+                    startedAtIso: new Date(startedAtMs).toISOString(),
+                    timezone: primaryConfig.timezone,
+                    adviceMode: primaryConfig.adviceMode,
+                    ...(primaryLlmEnabled && primaryConfig.llm && primaryEffectiveLlm
+                      ? {
+                          llm: {
+                            model: primaryConfig.llm.model,
+                            scope: primaryEffectiveLlm.scope,
+                            style: primaryEffectiveLlm.style,
+                          },
+                        }
+                      : {}),
+                  })
+                : buildStartupOnlineMessage({
+                    version: currentVersion,
+                    startedAtIso: new Date(startedAtMs).toISOString(),
+                    timezone: config.timezone,
+                    activeChannels: healthSummary.activeChannels,
+                    maxActiveChannels: healthSummary.maxActiveChannels,
+                    totalTrackedPlayers: healthSummary.totalTrackedPlayers,
+                    selfServeOnboardingEnabled: config.selfServeOnboardingEnabled,
+                    inviteCodeRequired: config.inviteCodeRequired,
+                  });
+            try {
+              await kookClient.sendChannelMessage(config.systemNotifyChannelId, onlineMessage);
+            } catch (notifyErr) {
+              logger.warn(
+                { err: formatError(notifyErr), channelId: config.systemNotifyChannelId },
+                'Failed to send startup online notification to KOOK channel',
+              );
+            }
           }
         }
       } catch (err) {
+        clearWizardCleanupTimer();
         if (updateCheckerStarted && updateChecker !== null) {
           await updateChecker.stop().catch(() => undefined);
         }
         if (wsStarted && wsClient !== null) {
           await wsClient.stop().catch(() => undefined);
         }
-        if (pollerStarted) {
-          await poller.stop().catch(() => undefined);
+        if (managerStarted) {
+          await channelManager.stopAll().catch(() => undefined);
         }
         throw err;
       }
@@ -825,13 +930,9 @@ export async function createApp(
         await startPromise.catch(() => undefined);
       }
 
-      if (updateChecker !== null) {
-        try {
-          await updateChecker.stop();
-        } catch (err) {
-          logger.warn({ err: formatError(err) }, 'Error while stopping UpdateChecker');
-        }
-      }
+      // Shutdown order: wizard timer -> WS -> in-flight commands -> updateChecker ->
+      // channelManager -> pubgKeyPool (+ llm override) -> cardRenderer -> SQLite DB.
+      clearWizardCleanupTimer();
 
       if (wsClient !== null) {
         try {
@@ -845,10 +946,30 @@ export async function createApp(
         await Promise.allSettled(Array.from(inFlightCommandTasks));
       }
 
+      if (updateChecker !== null) {
+        try {
+          await updateChecker.stop();
+        } catch (err) {
+          logger.warn({ err: formatError(err) }, 'Error while stopping UpdateChecker');
+        }
+      }
+
       try {
-        await poller.stop();
+        await channelManager.stopAll();
       } catch (err) {
-        logger.warn({ err: formatError(err) }, 'Error while stopping MatchPoller');
+        logger.warn({ err: formatError(err) }, 'Error while stopping ChannelManager');
+      }
+
+      try {
+        await pubgKeyPool.closeAll();
+      } catch (err) {
+        logger.warn({ err: formatError(err) }, 'Error while closing PubgKeyPool');
+      }
+
+      try {
+        await closeLlmOverride();
+      } catch (err) {
+        logger.warn({ err: formatError(err) }, 'Error while closing LLM override client');
       }
 
       try {
@@ -857,23 +978,7 @@ export async function createApp(
         logger.warn({ err: formatError(err) }, 'Error while closing PlaywrightCardRenderer');
       }
 
-      if (typeof pubgClient.close === 'function') {
-        try {
-          await pubgClient.close();
-        } catch (err) {
-          logger.warn({ err: formatError(err) }, 'Error while closing PubgClient');
-        }
-      }
-
-      if (llmClient !== null && typeof llmClient.close === 'function') {
-        try {
-          await llmClient.close();
-        } catch (err) {
-          logger.warn({ err: formatError(err) }, 'Error while closing OpenAiCompatLlmClient');
-        }
-      }
-
-      if (!dbClosed) {
+      if (ownsDb && !dbClosed) {
         dbClosed = true;
         try {
           db.close();
@@ -888,7 +993,7 @@ export async function createApp(
     return stopPromise;
   }
 
-  return { start, stop };
+  return { start, stop, reloadFileChannels };
 }
 
 function isMainModule(): boolean {
@@ -907,10 +1012,18 @@ function isMainModule(): boolean {
 
 export async function main(): Promise<void> {
   const config = loadConfig();
-  const logger = pino({ level: config.logLevel });
+  const logger = createAppLogger(config.logLevel);
   const app = await createApp(config, { logger });
 
   let shuttingDown = false;
+  let reloading = false;
+
+  const removeSignalHandlers = (): void => {
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+    process.off('SIGHUP', onSigHup);
+  };
+
   const handleSignal = (signal: NodeJS.Signals): void => {
     if (shuttingDown) {
       return;
@@ -926,23 +1039,38 @@ export async function main(): Promise<void> {
         logger.error({ err: formatError(err), signal }, 'Graceful shutdown encountered an error');
         process.exitCode = 1;
       })
-      .finally(() => {
-        process.off('SIGINT', onSigInt);
-        process.off('SIGTERM', onSigTerm);
-      });
+      .finally(removeSignalHandlers);
   };
 
   const onSigInt = (): void => handleSignal('SIGINT');
   const onSigTerm = (): void => handleSignal('SIGTERM');
+  const onSigHup = (): void => {
+    if (shuttingDown || reloading) {
+      return;
+    }
+    reloading = true;
+    logger.info({ signal: 'SIGHUP' }, 'Received SIGHUP; reloading file channels configuration');
+    void app
+      .reloadFileChannels()
+      .catch((err: unknown) => {
+        logger.error(
+          { err: formatError(err), signal: 'SIGHUP' },
+          'Unexpected error while reloading file channels configuration',
+        );
+      })
+      .finally(() => {
+        reloading = false;
+      });
+  };
 
   process.on('SIGINT', onSigInt);
   process.on('SIGTERM', onSigTerm);
+  process.on('SIGHUP', onSigHup);
 
   try {
     await app.start();
   } catch (err) {
-    process.off('SIGINT', onSigInt);
-    process.off('SIGTERM', onSigTerm);
+    removeSignalHandlers();
     await app.stop().catch(() => undefined);
     throw err;
   }
@@ -950,7 +1078,7 @@ export async function main(): Promise<void> {
 
 if (isMainModule()) {
   main().catch((err: unknown) => {
-    const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    const detail = redactSecretTokens(err instanceof Error ? (err.stack ?? err.message) : String(err));
     process.stderr.write(`Fatal error in KookPUBGBot: ${detail}\n`);
     process.exitCode = 1;
   });

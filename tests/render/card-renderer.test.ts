@@ -13,6 +13,9 @@ import {
 import {
   detectAvailableChromiumPath,
   PlaywrightCardRenderer,
+  RendererClosedError,
+  RenderQueueFullError,
+  RenderTimeoutError,
   type BrowserContextLike,
   type BrowserLike,
   type ElementHandleLike,
@@ -667,6 +670,619 @@ describe('PlaywrightCardRenderer (unit lifecycle & serialization)', () => {
     // Idempotent second close
     await renderer.close();
     expect(mock.getMetrics().browserCloseCount).toBe(1);
+  });
+});
+
+describe('PlaywrightCardRenderer (Phase 5 multi-channel queue & hardening)', () => {
+  const renderersToClose: PlaywrightCardRenderer[] = [];
+
+  afterEach(async () => {
+    while (renderersToClose.length > 0) {
+      const r = renderersToClose.pop();
+      await r?.close();
+    }
+  });
+
+  function createDeferred<T = void>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function extractJobId(html: string): string {
+    const match = html.match(/JOB_TAG:([A-Za-z0-9_-]+)/);
+    return match?.[1] ?? 'unknown';
+  }
+
+  function makeTaggedVm(tag: string): MatchReportViewModel {
+    return makeViewModel({ matchId: `JOB_TAG:${tag}` });
+  }
+
+  function makeTaggedDailyVm(tag: string): DailySummaryCardViewModel {
+    return makeDailyViewModel({ overallHeadline: `JOB_TAG:${tag}` });
+  }
+
+  function createSimpleBrowser(opts?: {
+    id?: string;
+    onSetContent?: (html: string, jobId: string) => Promise<void> | void;
+    onClose?: () => Promise<void>;
+    onPageClose?: () => Promise<void>;
+    onContextClose?: () => Promise<void>;
+    killSpy?: ReturnType<typeof vi.fn>;
+    processNull?: boolean;
+  }) {
+    const id = opts?.id ?? 'browser';
+    let connected = true;
+    const disconnectListeners: Array<() => void> = [];
+    const closeSpy = vi.fn(async () => {
+      connected = false;
+      if (opts?.onClose) {
+        await opts.onClose();
+      }
+    });
+    const pageCloseSpy = vi.fn(async () => {
+      if (opts?.onPageClose) {
+        await opts.onPageClose();
+      }
+    });
+    const contextCloseSpy = vi.fn(async () => {
+      if (opts?.onContextClose) {
+        await opts.onContextClose();
+      }
+    });
+    const killSpy = opts?.killSpy ?? vi.fn();
+
+    const browser: BrowserLike = {
+      async newContext(): Promise<BrowserContextLike> {
+        return {
+          async newPage(): Promise<PageLike> {
+            let lastJobId = 'unknown';
+            return {
+              async route() {
+                return undefined;
+              },
+              async setContent(html) {
+                lastJobId = extractJobId(html);
+                if (opts?.onSetContent) {
+                  await opts.onSetContent(html, lastJobId);
+                }
+              },
+              async setViewportSize() {
+                return undefined;
+              },
+              async $(selector): Promise<ElementHandleLike | null> {
+                if (selector !== '#card-root') {
+                  return null;
+                }
+                return {
+                  async boundingBox() {
+                    return { x: 0, y: 0, width: 960, height: 800 };
+                  },
+                  async screenshot() {
+                    return Buffer.concat([PNG_SIGNATURE, Buffer.from(`${id}:${lastJobId}`)]);
+                  },
+                };
+              },
+              async screenshot() {
+                return PNG_SIGNATURE;
+              },
+              close: pageCloseSpy,
+            };
+          },
+          close: contextCloseSpy,
+        };
+      },
+      isConnected: () => connected,
+      on(event, listener) {
+        if (event === 'disconnected') {
+          disconnectListeners.push(listener);
+        }
+      },
+      process: opts?.processNull
+        ? () => null
+        : () => ({
+            kill: killSpy,
+          }),
+      close: closeSpy,
+    };
+
+    return {
+      browser,
+      closeSpy,
+      pageCloseSpy,
+      contextCloseSpy,
+      killSpy,
+      triggerDisconnect: () => {
+        connected = false;
+        for (const listener of disconnectListeners) {
+          listener();
+        }
+      },
+    };
+  }
+
+  it('preempts normal jobs with high-priority jobs (FIFO within high) and includes renderDailySummary', async () => {
+    const executionOrder: string[] = [];
+    const blocker = createDeferred<void>();
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      launchBrowser: async () =>
+        createSimpleBrowser({
+          onSetContent: async (_html, jobId) => {
+            executionOrder.push(jobId);
+            if (jobId === 'BLOCKER') {
+              await blocker.promise;
+            }
+          },
+        }).browser,
+    });
+    renderersToClose.push(renderer);
+
+    const pBlocker = renderer.render(makeTaggedVm('BLOCKER'), {
+      priority: 'normal',
+      channelId: 'ch1',
+    });
+    await delay(5);
+
+    const pN1 = renderer.render(makeTaggedVm('N1'), { priority: 'normal', channelId: 'ch1' });
+    const pN2 = renderer.render(makeTaggedVm('N2'), { priority: 'normal', channelId: 'ch2' });
+    const pH1 = renderer.render(makeTaggedVm('H1'), { priority: 'high', channelId: 'ch3' });
+    const pH2 = renderer.renderDailySummary(makeTaggedDailyVm('H2'), {
+      priority: 'high',
+      channelId: 'ch4',
+    });
+
+    blocker.resolve();
+    await Promise.all([pBlocker, pN1, pN2, pH1, pH2]);
+
+    expect(executionOrder).toEqual(['BLOCKER', 'H1', 'H2', 'N1', 'N2']);
+  });
+
+  it('schedules normal-priority jobs Round-Robin per channelId (chA×3 + chB×2 + chC×1 -> A, B, C, A, B, A)', async () => {
+    const executionOrder: string[] = [];
+    const blocker = createDeferred<void>();
+    const midHighGate = createDeferred<void>();
+    let highEnqueued = false;
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      launchBrowser: async () =>
+        createSimpleBrowser({
+          onSetContent: async (_html, jobId) => {
+            executionOrder.push(jobId);
+            if (jobId === 'BLOCKER') {
+              await blocker.promise;
+            }
+            if (jobId === 'A1' && !highEnqueued) {
+              highEnqueued = true;
+              await midHighGate.promise;
+            }
+          },
+        }).browser,
+    });
+    renderersToClose.push(renderer);
+
+    const pBlocker = renderer.render(makeTaggedVm('BLOCKER'), { channelId: 'init' });
+    await delay(5);
+
+    const queued = [
+      renderer.render(makeTaggedVm('A1'), { channelId: 'chA' }),
+      renderer.render(makeTaggedVm('A2'), { channelId: 'chA' }),
+      renderer.render(makeTaggedVm('A3'), { channelId: 'chA' }),
+      renderer.render(makeTaggedVm('B1'), { channelId: 'chB' }),
+      renderer.render(makeTaggedVm('B2'), { channelId: 'chB' }),
+      renderer.render(makeTaggedVm('C1'), { channelId: 'chC' }),
+    ];
+
+    blocker.resolve();
+    await delay(5);
+
+    // Enqueue a high-priority job while A1 is running; it should preempt B1 without breaking RR order
+    const pHigh = renderer.render(makeTaggedVm('H1'), { priority: 'high', channelId: 'chZ' });
+    midHighGate.resolve();
+
+    await Promise.all([pBlocker, ...queued, pHigh]);
+
+    expect(executionOrder).toEqual(['BLOCKER', 'A1', 'H1', 'B1', 'C1', 'A2', 'B2', 'A3']);
+  });
+
+  it('rejects immediately with RenderQueueFullError when waiting jobs reach maxQueueSize', async () => {
+    const blocker = createDeferred<void>();
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      maxQueueSize: 2,
+      launchBrowser: async () =>
+        createSimpleBrowser({
+          onSetContent: async (_html, jobId) => {
+            if (jobId === 'ACTIVE') {
+              await blocker.promise;
+            }
+          },
+        }).browser,
+    });
+    renderersToClose.push(renderer);
+
+    const active = renderer.render(makeTaggedVm('ACTIVE'), { channelId: 'ch1' });
+    await delay(5);
+
+    const w1 = renderer.render(makeTaggedVm('W1'), { channelId: 'ch1' });
+    const w2 = renderer.render(makeTaggedVm('W2'), { channelId: 'ch2' });
+
+    await expect(
+      renderer.render(makeTaggedVm('OVERFLOW'), { channelId: 'ch3' }),
+    ).rejects.toThrow(RenderQueueFullError);
+
+    blocker.resolve();
+    await Promise.all([active, w1, w2]);
+
+    // Queue accepts work again once slots drain
+    const after = await renderer.render(makeTaggedVm('AFTER'), { channelId: 'ch1' });
+    expect(after.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+
+    // maxQueueSize: 0 permits 1 active job while rejecting any waiting job
+    const zeroBlocker = createDeferred<void>();
+    const zeroQueueRenderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      maxQueueSize: 0,
+      launchBrowser: async () =>
+        createSimpleBrowser({
+          onSetContent: async () => {
+            await zeroBlocker.promise;
+          },
+        }).browser,
+    });
+    renderersToClose.push(zeroQueueRenderer);
+
+    const zActive = zeroQueueRenderer.render(makeTaggedVm('Z1'));
+    await expect(zeroQueueRenderer.render(makeTaggedVm('Z2'))).rejects.toBeInstanceOf(
+      RenderQueueFullError,
+    );
+    zeroBlocker.resolve();
+    await zActive;
+  });
+
+  it('closes only the timed-out browser before releasing the slot and prevents late cleanup from killing the next job browser', async () => {
+    const timeline: string[] = [];
+    const job1Hang = createDeferred<void>();
+    const job2Gate = createDeferred<void>();
+    let launchIdx = 0;
+    const instances: ReturnType<typeof createSimpleBrowser>[] = [];
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 40,
+      closeTimeoutMs: 200,
+      launchBrowser: async () => {
+        launchIdx += 1;
+        const idx = launchIdx;
+        timeline.push(`launch-${idx}`);
+        const inst = createSimpleBrowser({
+          id: `b${idx}`,
+          onSetContent: async (_html, jobId) => {
+            timeline.push(`start-${jobId}-b${idx}`);
+            if (jobId === 'HANG1') {
+              await job1Hang.promise;
+            } else if (jobId === 'JOB2') {
+              await job2Gate.promise;
+            }
+          },
+          onClose: async () => {
+            await delay(20);
+            timeline.push(`closed-b${idx}`);
+          },
+        });
+        instances.push(inst);
+        return inst.browser;
+      },
+    });
+    renderersToClose.push(renderer);
+
+    const p1 = renderer.render(makeTaggedVm('HANG1'), { channelId: 'ch1' });
+    const p2 = renderer.render(makeTaggedVm('JOB2'), { channelId: 'ch2' });
+
+    await expect(p1).rejects.toBeInstanceOf(RenderTimeoutError);
+
+    // Give Job 2 time to launch and enter setContent
+    await delay(15);
+
+    // Job 1's browser MUST have finished closing BEFORE Job 2 launched
+    expect(timeline.indexOf('closed-b1')).toBeGreaterThan(-1);
+    expect(timeline.indexOf('launch-2')).toBeGreaterThan(timeline.indexOf('closed-b1'));
+    expect(instances[0]!.closeSpy).toHaveBeenCalledTimes(1);
+    expect(instances[1]!.closeSpy).toHaveBeenCalledTimes(0);
+
+    // Simulate Job 1's abandoned setContent failing late AND browser1 emitting late disconnect
+    job1Hang.reject(new Error('Late target crashed after timeout'));
+    instances[0]!.triggerDisconnect();
+    await delay(15);
+
+    // Job 2's browser MUST remain untouched
+    expect(instances[1]!.closeSpy).toHaveBeenCalledTimes(0);
+
+    job2Gate.resolve();
+    const buf2 = await p2;
+    expect(buf2.toString()).toContain('b2:JOB2');
+
+    // Job 3 should reuse browser2 without relaunching
+    const buf3 = await renderer.render(makeTaggedVm('JOB3'), { channelId: 'ch3' });
+    expect(buf3.toString()).toContain('b2:JOB3');
+    expect(launchIdx).toBe(2);
+  });
+
+  it('kills a late-resolving orphan browser when launchBrowser() times out', async () => {
+    const orphanLaunch = createDeferred<BrowserLike>();
+    const orphanInst = createSimpleBrowser({ id: 'orphan' });
+    const healthyInst = createSimpleBrowser({ id: 'healthy' });
+    let launchCount = 0;
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 40,
+      closeTimeoutMs: 200,
+      launchBrowser: () => {
+        launchCount += 1;
+        if (launchCount === 1) {
+          return orphanLaunch.promise;
+        }
+        return Promise.resolve(healthyInst.browser);
+      },
+    });
+    renderersToClose.push(renderer);
+
+    const p1 = renderer.render(makeTaggedVm('SLOW_LAUNCH'));
+    await expect(p1).rejects.toBeInstanceOf(RenderTimeoutError);
+
+    // Second job launches a fresh healthy browser and succeeds
+    const buf2 = await renderer.render(makeTaggedVm('OK2'));
+    expect(buf2.toString()).toContain('healthy:OK2');
+    expect(orphanInst.closeSpy).toHaveBeenCalledTimes(0);
+    expect(healthyInst.closeSpy).toHaveBeenCalledTimes(0);
+
+    // Orphan finally resolves after timeout while healthy browser is active
+    orphanLaunch.resolve(orphanInst.browser);
+    await delay(20);
+
+    expect(orphanInst.closeSpy).toHaveBeenCalledTimes(1);
+    expect(healthyInst.closeSpy).toHaveBeenCalledTimes(0);
+
+    // Subsequent render still reuses healthy browser
+    const buf3 = await renderer.render(makeTaggedVm('OK3'));
+    expect(buf3.toString()).toContain('healthy:OK3');
+    expect(launchCount).toBe(2);
+  });
+
+  it('does not trigger unhandled rejection if a timed-out launchBrowser() rejects late', async () => {
+    const failingLaunch = createDeferred<BrowserLike>();
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 30,
+      launchBrowser: () => failingLaunch.promise,
+    });
+    renderersToClose.push(renderer);
+
+    await expect(renderer.render(makeTaggedVm('LATE_FAIL'))).rejects.toBeInstanceOf(
+      RenderTimeoutError,
+    );
+    failingLaunch.reject(new Error('Chromium exited unexpectedly'));
+    await delay(15);
+  });
+
+  it('degrades hung browser.close() (and hung page/context close) to process().kill("SIGKILL") after closeTimeoutMs', async () => {
+    const killSpy = vi.fn(() => {
+      throw new Error('ESRCH');
+    });
+    const hungClose = createDeferred<void>();
+    const hungPageClose = createDeferred<void>();
+    const hungContextClose = createDeferred<void>();
+    const hungRender = createDeferred<void>();
+    let launchCount = 0;
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 35,
+      closeTimeoutMs: 40,
+      launchBrowser: async () => {
+        launchCount += 1;
+        if (launchCount === 1) {
+          return createSimpleBrowser({
+            id: 'hung',
+            killSpy,
+            onSetContent: () => hungRender.promise,
+            onClose: () => hungClose.promise,
+            onPageClose: () => hungPageClose.promise,
+            onContextClose: () => hungContextClose.promise,
+          }).browser;
+        }
+        return createSimpleBrowser({ id: 'fresh', processNull: true }).browser;
+      },
+    });
+    renderersToClose.push(renderer);
+
+    const startedAt = Date.now();
+    await expect(renderer.render(makeTaggedVm('STUCK'))).rejects.toBeInstanceOf(
+      RenderTimeoutError,
+    );
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(killSpy).toHaveBeenCalledTimes(1);
+    expect(killSpy).toHaveBeenCalledWith('SIGKILL');
+    // Should finish quickly after renderTimeoutMs + closeTimeoutMs rather than hanging
+    expect(elapsedMs).toBeLessThan(1_000);
+
+    // Queue is completely unblocked and relaunches a fresh browser
+    const recovered = await renderer.render(makeTaggedVm('RECOVERED'));
+    expect(recovered.toString()).toContain('fresh:RECOVERED');
+    expect(launchCount).toBe(2);
+
+    // Resolve lingering deferreds so nothing leaks
+    hungRender.resolve();
+    hungClose.resolve();
+    hungPageClose.resolve();
+    hungContextClose.resolve();
+  });
+
+  it('recycles browser after maxRendersBeforeRecycle successful renders and supports 0 to disable', async () => {
+    let launchCount = 0;
+    const closedBrowsers: number[] = [];
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      maxRendersBeforeRecycle: 3,
+      launchBrowser: async () => {
+        launchCount += 1;
+        const id = launchCount;
+        return createSimpleBrowser({
+          id: `b${id}`,
+          onClose: async () => {
+            closedBrowsers.push(id);
+          },
+        }).browser;
+      },
+    });
+    renderersToClose.push(renderer);
+
+    await renderer.render(makeTaggedVm('R1'));
+    await renderer.render(makeTaggedVm('R2'));
+    expect(launchCount).toBe(1);
+    expect(closedBrowsers).toEqual([]);
+
+    // 3rd render triggers proactive recycle before releasing slot
+    await renderer.render(makeTaggedVm('R3'));
+    expect(launchCount).toBe(1);
+    expect(closedBrowsers).toEqual([1]);
+
+    // 4th render transparently launches browser #2
+    const buf4 = await renderer.render(makeTaggedVm('R4'));
+    expect(buf4.toString()).toContain('b2:R4');
+    expect(launchCount).toBe(2);
+    expect(closedBrowsers).toEqual([1]);
+
+    // maxRendersBeforeRecycle: 0 disables recycling completely
+    let noRecycleLaunches = 0;
+    let noRecycleCloses = 0;
+    const noRecycleRenderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      maxRendersBeforeRecycle: 0,
+      launchBrowser: async () => {
+        noRecycleLaunches += 1;
+        return createSimpleBrowser({
+          onClose: async () => {
+            noRecycleCloses += 1;
+          },
+        }).browser;
+      },
+    });
+    renderersToClose.push(noRecycleRenderer);
+
+    for (let i = 1; i <= 5; i += 1) {
+      await noRecycleRenderer.render(makeTaggedVm(`NR${i}`));
+    }
+    expect(noRecycleLaunches).toBe(1);
+    expect(noRecycleCloses).toBe(0);
+  });
+
+  it('rejects queued not-yet-started jobs with RendererClosedError on close(), waits for in-flight job, and rejects new calls', async () => {
+    const inFlight = createDeferred<void>();
+    let browserCloseCount = 0;
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      launchBrowser: async () =>
+        createSimpleBrowser({
+          id: 'main',
+          onSetContent: async (_html, jobId) => {
+            if (jobId === 'INFLIGHT') {
+              await inFlight.promise;
+            }
+          },
+          onClose: async () => {
+            browserCloseCount += 1;
+          },
+        }).browser,
+    });
+
+    const pInFlight = renderer.render(makeTaggedVm('INFLIGHT'), { channelId: 'ch1' });
+    await delay(5);
+
+    const pQueuedHigh = renderer.render(makeTaggedVm('QH'), { priority: 'high', channelId: 'ch2' });
+    const pQueuedNormalA = renderer.render(makeTaggedVm('QNA'), { channelId: 'chA' });
+    const pQueuedNormalB = renderer.renderDailySummary(makeTaggedDailyVm('QNB'), {
+      channelId: 'chB',
+    });
+
+    const closePromise = renderer.close();
+
+    // Queued jobs fail immediately while in-flight job is still blocked
+    await expect(pQueuedHigh).rejects.toBeInstanceOf(RendererClosedError);
+    await expect(pQueuedNormalA).rejects.toBeInstanceOf(RendererClosedError);
+    await expect(pQueuedNormalB).rejects.toBeInstanceOf(RendererClosedError);
+
+    // Subsequent calls after close() reject immediately
+    await expect(renderer.render(makeTaggedVm('AFTER1'))).rejects.toBeInstanceOf(
+      RendererClosedError,
+    );
+    await expect(
+      renderer.renderDailySummary(makeTaggedDailyVm('AFTER2')),
+    ).rejects.toBeInstanceOf(RendererClosedError);
+
+    // Browser is NOT closed while the in-flight job is still running
+    expect(browserCloseCount).toBe(0);
+
+    inFlight.resolve();
+    const buf = await pInFlight;
+    await closePromise;
+    await renderer.close(); // idempotent
+
+    expect(buf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+    expect(buf.toString()).toContain('main:INFLIGHT');
+    expect(browserCloseCount).toBe(1);
+  });
+
+  it('serializes a new render() arriving while idle auto-close is still closing the previous browser', async () => {
+    const idleCloseGate = createDeferred<void>();
+    const timeline: string[] = [];
+    let launchCount = 0;
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 30,
+      closeTimeoutMs: 500,
+      launchBrowser: async () => {
+        launchCount += 1;
+        const idx = launchCount;
+        timeline.push(`launch-${idx}`);
+        return createSimpleBrowser({
+          id: `b${idx}`,
+          onClose: async () => {
+            timeline.push(`closing-${idx}`);
+            if (idx === 1) {
+              await idleCloseGate.promise;
+            }
+            timeline.push(`closed-${idx}`);
+          },
+        }).browser;
+      },
+    });
+    renderersToClose.push(renderer);
+
+    await renderer.render(makeTaggedVm('FIRST'));
+    await delay(50);
+
+    expect(timeline).toEqual(['launch-1', 'closing-1']);
+
+    const pSecond = renderer.render(makeTaggedVm('SECOND'));
+    await delay(10);
+    // Must not launch browser #2 while browser #1 is still closing
+    expect(launchCount).toBe(1);
+
+    idleCloseGate.resolve();
+    const buf2 = await pSecond;
+    expect(buf2.toString()).toContain('b2:SECOND');
+    expect(timeline).toEqual(['launch-1', 'closing-1', 'closed-1', 'launch-2']);
   });
 });
 

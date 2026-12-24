@@ -9,10 +9,22 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
+      # Persists SQLite v2 DB (plus automatic v1 backup), players.json, poll-schedule.json,
+      # and optional multi-channel config ./data/channels.json (recommended chmod 600 / env:VAR placeholders).
+      # Ensure host ./data is writable by container UID 1000 (node): chown -R 1000:1000 ./data
       - ./data:/app/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # 957 MiB RAM VPS tuning notes:
+    # - Keep TELEMETRY_CONCURRENCY=1, MAX_ACTIVE_CHANNELS<=8, RENDER_TIMEOUT_MS=20000,
+    #   and BROWSER_MAX_RENDERS_BEFORE_RECYCLE=50 in .env (plus >=1 GiB host swapfile recommended).
+    # - Optionally cap container memory (leave headroom for OS/Docker), e.g.:
+    #   mem_limit: 768m
+    #   shm_size: "128m"
+    # - Hot-reload ./data/channels.json without restart:
+    #   docker kill -s HUP kook-pubg-bot   (or DM !pubg admin reload)
     logging:
+      # Rotates JSON logs to protect 20 GB VPS disk (max ~30 MB on disk)
       driver: json-file
       options:
         max-size: "10m"

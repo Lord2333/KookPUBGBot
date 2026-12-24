@@ -1,6 +1,7 @@
 import { ProxyAgent } from 'undici';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openDatabase } from '../../src/storage/db.js';
+import { GlobalMetaStore } from '../../src/storage/global-meta-store.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import {
   buildReleasePageUrl,
@@ -33,12 +34,12 @@ function makeJsonResponse(body: unknown, status = 200): Response {
 }
 
 describe('version utilities', () => {
-  it('reads current package.json version as 1.0.2 and formats display version as v1.0.2', () => {
+  it('reads current package.json version as 1.0.3 and formats display version as v1.0.3', () => {
     const localVersion = readLocalVersion();
-    expect(localVersion).toBe('1.0.2');
-    expect(formatDisplayVersion(localVersion)).toBe('v1.0.2');
-    expect(normalizeVersion('v1.0.2')).toBe('1.0.2');
-    expect(normalizeVersion('  V1.0.2  ')).toBe('1.0.2');
+    expect(localVersion).toBe('1.0.3');
+    expect(formatDisplayVersion(localVersion)).toBe('v1.0.3');
+    expect(normalizeVersion('v1.0.3')).toBe('1.0.3');
+    expect(normalizeVersion('  V1.0.3  ')).toBe('1.0.3');
   });
 
   it('compares semver versions numerically including v-prefix and prereleases', () => {
@@ -81,14 +82,14 @@ describe('UpdateChecker', () => {
     vi.useRealTimers();
   });
 
-  function createMatchStore() {
+  function createMetaStore() {
     const db = openDatabase(':memory:');
     openDbs.push(db);
-    return new MatchStore(db);
+    return { db, metaStore: new GlobalMetaStore(db) };
   }
 
-  it('notifies KOOK channel once with latest release URL when GitHub package.json has a newer version, and deduplicates across restarts', async () => {
-    const matchStore = createMatchStore();
+  it('notifies systemNotifyChannelId once with latest release URL when GitHub package.json has a newer version, and deduplicates across restarts', async () => {
+    const { metaStore } = createMetaStore();
     const sendChannelMessage = vi.fn(async () => ({ msgId: 'msg-update-1' }));
     const logger = createSilentLogger();
     const fetchedUrls: string[] = [];
@@ -102,9 +103,9 @@ describe('UpdateChecker', () => {
       currentVersion: '1.0.1',
       repo: 'Lord2333/KookPUBGBot',
       branch: 'main',
-      kookChannelId: 'chan-1',
+      systemNotifyChannelId: 'sys-chan-1',
       kookClient: { sendChannelMessage },
-      matchStore,
+      globalMetaStore: metaStore,
       logger,
       fetchImpl,
     });
@@ -124,20 +125,20 @@ describe('UpdateChecker', () => {
     ]);
     expect(sendChannelMessage).toHaveBeenCalledTimes(1);
     const [channelId, content] = sendChannelMessage.mock.calls[0] as unknown as [string, string];
-    expect(channelId).toBe('chan-1');
+    expect(channelId).toBe('sys-chan-1');
     expect(content).toContain('v1.0.1');
     expect(content).toContain('v1.0.2');
     expect(content).toContain('https://github.com/Lord2333/KookPUBGBot/releases/latest');
-    expect(matchStore.getLastNotifiedVersion()).toBe('1.0.2');
+    expect(metaStore.getLastNotifiedVersion()).toBe('1.0.2');
 
     // Second check (simulating fresh restart with same SQLite DB) does not re-notify for 1.0.2
     const restartedChecker = new UpdateChecker({
       currentVersion: '1.0.1',
       repo: 'Lord2333/KookPUBGBot',
       branch: 'main',
-      kookChannelId: 'chan-1',
+      systemNotifyChannelId: 'sys-chan-1',
       kookClient: { sendChannelMessage },
-      matchStore,
+      globalMetaStore: metaStore,
       logger,
       fetchImpl,
     });
@@ -156,9 +157,9 @@ describe('UpdateChecker', () => {
       currentVersion: '1.0.1',
       repo: 'Lord2333/KookPUBGBot',
       branch: 'main',
-      kookChannelId: 'chan-1',
+      systemNotifyChannelId: 'sys-chan-1',
       kookClient: { sendChannelMessage },
-      matchStore,
+      globalMetaStore: metaStore,
       logger,
       fetchImpl: fetchV103,
     });
@@ -168,11 +169,70 @@ describe('UpdateChecker', () => {
     expect(third.latestVersion).toBe('1.0.3');
     expect(third.notified).toBe(true);
     expect(sendChannelMessage).toHaveBeenCalledTimes(2);
-    expect(matchStore.getLastNotifiedVersion()).toBe('1.0.3');
+    expect(metaStore.getLastNotifiedVersion()).toBe('1.0.3');
+  });
+
+  it('logs new version via logger.info without calling sendChannelMessage when systemNotifyChannelId is unset or blank', async () => {
+    const { metaStore } = createMetaStore();
+    const sendChannelMessage = vi.fn(async () => ({ msgId: 'should-not-send' }));
+    const logger = createSilentLogger();
+
+    const checker = new UpdateChecker({
+      currentVersion: '1.0.1',
+      repo: 'Lord2333/KookPUBGBot',
+      branch: 'main',
+      systemNotifyChannelId: '   ',
+      kookClient: { sendChannelMessage },
+      globalMetaStore: metaStore,
+      logger,
+      fetchImpl: vi.fn(async () => makeJsonResponse({ version: '1.2.0' })),
+    });
+    activeCheckers.push(checker);
+
+    const res = await checker.checkOnce();
+    expect(res).toEqual({
+      checked: true,
+      currentVersion: '1.0.1',
+      latestVersion: '1.2.0',
+      hasUpdate: true,
+      notified: false,
+      releaseUrl: buildReleasePageUrl('Lord2333/KookPUBGBot'),
+    });
+    expect(sendChannelMessage).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        currentVersion: '1.0.1',
+        latestVersion: '1.2.0',
+      }),
+      expect.stringContaining('SYSTEM_NOTIFY_CHANNEL_ID'),
+    );
+    expect(metaStore.getLastNotifiedVersion()).toBeNull();
+  });
+
+  it('keeps deprecated kookChannelId and matchStore compatibility aliases working', async () => {
+    const { db } = createMetaStore();
+    const matchStore = new MatchStore(db, 'legacy-chan');
+    const sendChannelMessage = vi.fn(async () => ({ msgId: 'msg-legacy' }));
+    const logger = createSilentLogger();
+
+    const checker = new UpdateChecker({
+      currentVersion: '1.0.1',
+      repo: 'Lord2333/KookPUBGBot',
+      kookChannelId: 'legacy-chan',
+      kookClient: { sendChannelMessage },
+      matchStore,
+      logger,
+      fetchImpl: vi.fn(async () => makeJsonResponse({ version: '1.0.5' })),
+    });
+    activeCheckers.push(checker);
+
+    const res = await checker.checkOnce();
+    expect(res.notified).toBe(true);
+    expect(sendChannelMessage).toHaveBeenCalledWith('legacy-chan', expect.stringContaining('v1.0.5'));
   });
 
   it('does not send notification when remote version is equal or older', async () => {
-    const matchStore = createMatchStore();
+    const { metaStore } = createMetaStore();
     const sendChannelMessage = vi.fn(async () => ({ msgId: 'msg-none' }));
     const logger = createSilentLogger();
 
@@ -180,9 +240,9 @@ describe('UpdateChecker', () => {
       currentVersion: '1.0.1',
       repo: 'Lord2333/KookPUBGBot',
       branch: 'main',
-      kookChannelId: 'chan-1',
+      systemNotifyChannelId: 'sys-chan-1',
       kookClient: { sendChannelMessage },
-      matchStore,
+      globalMetaStore: metaStore,
       logger,
       fetchImpl: vi.fn(async () => makeJsonResponse({ version: '1.0.1' })),
     });
@@ -196,7 +256,7 @@ describe('UpdateChecker', () => {
   });
 
   it('falls back to GitHub Contents API when raw.githubusercontent.com fails and passes ProxyAgent when proxyUrl is configured', async () => {
-    const matchStore = createMatchStore();
+    const { metaStore } = createMetaStore();
     const sendChannelMessage = vi.fn(async () => ({ msgId: 'msg-fallback' }));
     const logger = createSilentLogger();
     const seenCalls: Array<{ url: string; dispatcher: unknown; signal: unknown }> = [];
@@ -217,9 +277,9 @@ describe('UpdateChecker', () => {
       currentVersion: '1.0.1',
       repo: 'Lord2333/KookPUBGBot',
       branch: 'main',
-      kookChannelId: 'chan-1',
+      systemNotifyChannelId: 'sys-chan-1',
       kookClient: { sendChannelMessage },
-      matchStore,
+      globalMetaStore: metaStore,
       logger,
       fetchImpl,
       proxyUrl: 'http://proxy.internal:7890',
@@ -242,7 +302,7 @@ describe('UpdateChecker', () => {
   });
 
   it('handles GitHub network failures gracefully without throwing and does not persist notified version when KOOK send fails', async () => {
-    const matchStore = createMatchStore();
+    const { metaStore } = createMetaStore();
     const logger = createSilentLogger();
 
     const failingFetch: UpdateCheckerFetch = vi.fn(async () => {
@@ -256,9 +316,9 @@ describe('UpdateChecker', () => {
       currentVersion: '1.0.1',
       repo: 'Lord2333/KookPUBGBot',
       branch: 'main',
-      kookChannelId: 'chan-1',
+      systemNotifyChannelId: 'sys-chan-1',
       kookClient: { sendChannelMessage },
-      matchStore,
+      globalMetaStore: metaStore,
       logger,
       fetchImpl: failingFetch,
     });
@@ -274,9 +334,9 @@ describe('UpdateChecker', () => {
       currentVersion: '1.0.1',
       repo: 'Lord2333/KookPUBGBot',
       branch: 'main',
-      kookChannelId: 'chan-1',
+      systemNotifyChannelId: 'sys-chan-1',
       kookClient: { sendChannelMessage },
-      matchStore,
+      globalMetaStore: metaStore,
       logger,
       fetchImpl: vi.fn(async () => makeJsonResponse({ version: '1.2.0' })),
     });
@@ -286,12 +346,12 @@ describe('UpdateChecker', () => {
     expect(kookFailRes.checked).toBe(true);
     expect(kookFailRes.hasUpdate).toBe(true);
     expect(kookFailRes.notified).toBe(false);
-    expect(matchStore.getLastNotifiedVersion()).toBeNull();
+    expect(metaStore.getLastNotifiedVersion()).toBeNull();
   });
 
   it('runs periodic checks via start() and cleans up all timers on stop()', async () => {
     vi.useFakeTimers();
-    const matchStore = createMatchStore();
+    const { metaStore } = createMetaStore();
     const sendChannelMessage = vi.fn(async () => ({ msgId: 'msg-sched' }));
     const logger = createSilentLogger();
     const fetchImpl: UpdateCheckerFetch = vi.fn(async () =>
@@ -302,9 +362,9 @@ describe('UpdateChecker', () => {
       currentVersion: '1.0.1',
       repo: 'Lord2333/KookPUBGBot',
       branch: 'main',
-      kookChannelId: 'chan-1',
+      systemNotifyChannelId: 'sys-chan-1',
       kookClient: { sendChannelMessage },
-      matchStore,
+      globalMetaStore: metaStore,
       logger,
       fetchImpl,
       intervalMs: 60_000,

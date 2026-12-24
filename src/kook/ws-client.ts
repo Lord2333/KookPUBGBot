@@ -1,6 +1,14 @@
 import WebSocket from 'ws';
 import type { KookRestClient } from './rest-client.js';
 
+export interface KookEventAuthor {
+  id?: string;
+  username?: string;
+  nickname?: string;
+  bot?: boolean;
+  roles?: number[];
+}
+
 export interface KookEventPayload {
   channel_type: string;
   type: number;
@@ -11,13 +19,63 @@ export interface KookEventPayload {
   msg_timestamp: number;
   extra?: {
     type?: string | number;
-    author?: {
-      id?: string;
-      username?: string;
-      nickname?: string;
-      bot?: boolean;
-    };
+    guild_id?: string;
+    channel_name?: string;
+    code?: string;
+    author?: KookEventAuthor;
     body?: Record<string, unknown>;
+  };
+}
+
+export interface KookButtonClickBody {
+  value?: string;
+  msg_id?: string;
+  user_id?: string;
+  target_id?: string;
+  guild_id?: string;
+  user_info?: Record<string, unknown>;
+}
+
+export interface KookButtonClickEvent {
+  userId: string;
+  value: string;
+  msgId: string;
+  targetId: string;
+  guildId?: string;
+  channelType: string;
+}
+
+/**
+ * Extracts a normalized button click payload from a KOOK system event.
+ * KOOK places the clicking user's ID exclusively in `extra.body.user_id`
+ * (`event.author_id` is the system user `'1'` and is never used).
+ */
+export function extractButtonClickEvent(event: KookEventPayload): KookButtonClickEvent | null {
+  if (event.type !== 255 || event.extra?.type !== 'message_btn_click') {
+    return null;
+  }
+  const body = asRecord(event.extra.body);
+  if (!body) {
+    return null;
+  }
+  const userId = typeof body.user_id === 'string' ? body.user_id.trim() : '';
+  const value = typeof body.value === 'string' ? body.value : '';
+  if (userId.length === 0 || value.trim().length === 0) {
+    return null;
+  }
+  const msgId = typeof body.msg_id === 'string' ? body.msg_id.trim() : '';
+  const targetId = typeof body.target_id === 'string' ? body.target_id.trim() : '';
+  const guildId =
+    typeof body.guild_id === 'string' && body.guild_id.trim().length > 0
+      ? body.guild_id.trim()
+      : undefined;
+  return {
+    userId,
+    value,
+    msgId,
+    targetId,
+    ...(guildId !== undefined ? { guildId } : {}),
+    channelType: event.channel_type,
   };
 }
 

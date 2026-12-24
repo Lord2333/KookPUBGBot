@@ -1,5 +1,6 @@
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { ProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import { redactSecretTokens } from '../security/secret-box.js';
 import type {
   PubgMatchDetail,
   PubgParticipant,
@@ -15,9 +16,29 @@ const DEFAULT_MAX_PLAYERS_REQUESTS_PER_MIN = 10;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 const DEFAULT_TELEMETRY_TIMEOUT_MS = 60_000;
 const DEFAULT_STATUS_TIMEOUT_MS = 5_000;
+const DEFAULT_VERIFY_KEY_TIMEOUT_MS = 10_000;
 const MAX_RETRIES = 3;
 const BASE_BACKOFF_MS = 500;
-const MAX_RETRY_AFTER_MS = 120_000;
+export const MAX_RETRY_AFTER_MS = 120_000;
+
+export type PubgRequestPriority = 'interactive' | 'background';
+
+export interface PubgPlayersRequestOptions {
+  priority?: PubgRequestPriority;
+}
+
+export interface PubgRateLimiterLike {
+  acquire(priority?: PubgRequestPriority): Promise<void>;
+  syncFromHeaders?(headers: Headers): void;
+  setMaxRequestsPerWindow?(limit: number): void;
+}
+
+export interface PubgVerifyApiKeyResult {
+  ok: boolean;
+  status?: number;
+  rateLimitRpm?: number;
+  error?: string;
+}
 
 export interface PubgApiHealthResult {
   ok: boolean;
@@ -52,6 +73,9 @@ export type PubgFetchImpl = (
 export interface PubgClientOptions {
   apiKey: string;
   proxyUrl?: string;
+  dispatcher?: Dispatcher;
+  playersRateLimiter?: PubgRateLimiterLike;
+  rateLimitRpm?: number;
   fetchImpl?: PubgFetchImpl;
   nowMs?: () => number;
   sleepMs?: (ms: number) => Promise<void>;
@@ -86,41 +110,191 @@ export class PubgApiError extends Error {
   }
 }
 
-class SlidingWindowRateLimiter {
+interface RateLimitWaiter {
+  resolve: () => void;
+  reject: (err: unknown) => void;
+}
+
+const POSITIVE_INT_HEADER_RE = /^\d+$/;
+
+function parsePositiveIntHeader(raw: string | null): number | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!POSITIVE_INT_HEADER_RE.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return undefined;
+  }
+  return parsed;
+}
+
+function toHeaders(headers: PubgResponseLike['headers']): Headers {
+  if (headers instanceof Headers) {
+    return headers;
+  }
+  const normalized = new Headers();
+  for (const name of [
+    'X-RateLimit-Limit',
+    'X-RateLimit-Remaining',
+    'X-RateLimit-Reset',
+    'Retry-After',
+  ]) {
+    const value = headers.get(name) ?? headers.get(name.toLowerCase());
+    if (value !== null) {
+      normalized.set(name, value);
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Sliding-window rate limiter with two FIFO priority lanes ('interactive' > 'background')
+ * and bidirectional synchronization from PUBG X-RateLimit-* response headers.
+ */
+export class PrioritySlidingWindowRateLimiter implements PubgRateLimiterLike {
   private readonly timestamps: number[] = [];
-  private queue: Promise<void> = Promise.resolve();
+  private readonly interactiveQueue: RateLimitWaiter[] = [];
+  private readonly backgroundQueue: RateLimitWaiter[] = [];
+  private maxRequests: number;
+  private blockedUntilMs = 0;
+  private pumpScheduled = false;
+  private pumping = false;
 
   constructor(
-    private readonly maxRequests: number,
-    private readonly windowMs: number,
-    private readonly nowMs: () => number,
-    private readonly sleepMs: (ms: number) => Promise<void>,
-  ) {}
+    maxRequests: number,
+    private readonly windowMs: number = PLAYERS_RATE_LIMIT_WINDOW_MS,
+    private readonly nowMs: () => number = () => Date.now(),
+    private readonly sleepMs: (ms: number) => Promise<void> = (ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      }),
+  ) {
+    if (!Number.isFinite(maxRequests) || maxRequests < 1) {
+      throw new RangeError(`maxRequests must be >= 1, got ${maxRequests}`);
+    }
+    if (!Number.isFinite(windowMs) || windowMs < 1) {
+      throw new RangeError(`windowMs must be >= 1, got ${windowMs}`);
+    }
+    this.maxRequests = Math.floor(maxRequests);
+  }
 
-  async acquire(): Promise<void> {
-    const previous = this.queue;
-    let release!: () => void;
-    this.queue = new Promise<void>((resolve) => {
-      release = resolve;
+  getMaxRequestsPerWindow(): number {
+    return this.maxRequests;
+  }
+
+  setMaxRequestsPerWindow(limit: number): void {
+    if (!Number.isFinite(limit) || limit < 1) {
+      throw new RangeError(`maxRequestsPerWindow must be >= 1, got ${limit}`);
+    }
+    this.maxRequests = Math.floor(limit);
+  }
+
+  syncFromHeaders(headers: Headers): void {
+    const serverLimit = parsePositiveIntHeader(headers.get('X-RateLimit-Limit'));
+    if (serverLimit !== undefined) {
+      this.maxRequests = serverLimit;
+    }
+
+    const remainingRaw = headers.get('X-RateLimit-Remaining');
+    if (remainingRaw !== null && remainingRaw.trim() === '0') {
+      const resetRaw = headers.get('X-RateLimit-Reset');
+      if (resetRaw !== null) {
+        const resetSec = Number(resetRaw.trim());
+        if (Number.isFinite(resetSec) && resetSec > 0) {
+          const now = this.nowMs();
+          const rawWaitMs = Math.ceil(resetSec * 1000) - now;
+          if (rawWaitMs > 0) {
+            const clampedWaitMs = Math.min(rawWaitMs, MAX_RETRY_AFTER_MS);
+            this.blockedUntilMs = Math.max(this.blockedUntilMs, now + clampedWaitMs);
+          }
+        }
+      }
+    }
+  }
+
+  acquire(priority: PubgRequestPriority = 'background'): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const waiter: RateLimitWaiter = { resolve, reject };
+      if (priority === 'interactive') {
+        this.interactiveQueue.push(waiter);
+      } else {
+        this.backgroundQueue.push(waiter);
+      }
+      this.schedulePump();
     });
+  }
 
-    await previous;
+  private schedulePump(): void {
+    if (this.pumping || this.pumpScheduled) {
+      return;
+    }
+    this.pumpScheduled = true;
+    queueMicrotask(() => {
+      this.pumpScheduled = false;
+      void this.pump();
+    });
+  }
+
+  private dequeueNext(): RateLimitWaiter | undefined {
+    return this.interactiveQueue.shift() ?? this.backgroundQueue.shift();
+  }
+
+  private async waitForSlot(): Promise<void> {
+    while (true) {
+      const now = this.nowMs();
+      while (this.timestamps.length > 0 && now - this.timestamps[0]! >= this.windowMs) {
+        this.timestamps.shift();
+      }
+      const blockedWaitMs =
+        this.blockedUntilMs > now
+          ? Math.min(this.blockedUntilMs - now, MAX_RETRY_AFTER_MS)
+          : 0;
+      const windowWaitMs =
+        this.timestamps.length >= this.maxRequests
+          ? Math.max(
+              1,
+              this.timestamps[this.timestamps.length - this.maxRequests]! + this.windowMs - now,
+            )
+          : 0;
+      const waitMs = Math.max(blockedWaitMs, windowWaitMs);
+      if (waitMs === 0) {
+        this.timestamps.push(now);
+        return;
+      }
+      await this.sleepMs(waitMs);
+    }
+  }
+
+  private async pump(): Promise<void> {
+    if (this.pumping) {
+      return;
+    }
+    this.pumping = true;
     try {
-      while (true) {
-        const now = this.nowMs();
-        while (this.timestamps.length > 0 && now - this.timestamps[0]! >= this.windowMs) {
-          this.timestamps.shift();
+      while (this.interactiveQueue.length > 0 || this.backgroundQueue.length > 0) {
+        try {
+          await this.waitForSlot();
+        } catch (err) {
+          const waiter = this.dequeueNext();
+          waiter?.reject(err);
+          continue;
         }
-        if (this.timestamps.length < this.maxRequests) {
-          this.timestamps.push(now);
-          return;
+        const waiter = this.dequeueNext();
+        if (waiter) {
+          waiter.resolve();
+        } else {
+          this.timestamps.pop();
         }
-        const oldest = this.timestamps[0]!;
-        const waitMs = Math.max(1, oldest + this.windowMs - now);
-        await this.sleepMs(waitMs);
       }
     } finally {
-      release();
+      this.pumping = false;
+      if (this.interactiveQueue.length > 0 || this.backgroundQueue.length > 0) {
+        this.schedulePump();
+      }
     }
   }
 }
@@ -268,11 +442,15 @@ export class PubgClient {
   private readonly sleepMs: (ms: number) => Promise<void>;
   private readonly requestTimeoutMs: number;
   private readonly telemetryTimeoutMs: number;
-  private readonly proxyAgent?: ProxyAgent;
-  private readonly playersRateLimiter: SlidingWindowRateLimiter;
+  private readonly dispatcher?: Dispatcher;
+  private readonly ownsDispatcher: boolean;
+  private readonly playersRateLimiter: PubgRateLimiterLike;
 
   constructor(options: PubgClientOptions) {
-    const maxReq = options.maxPlayersRequestsPerMin ?? DEFAULT_MAX_PLAYERS_REQUESTS_PER_MIN;
+    const maxReq =
+      options.rateLimitRpm ??
+      options.maxPlayersRequestsPerMin ??
+      DEFAULT_MAX_PLAYERS_REQUESTS_PER_MIN;
     if (!Number.isFinite(maxReq) || maxReq < 1) {
       throw new RangeError(`maxPlayersRequestsPerMin must be >= 1, got ${maxReq}`);
     }
@@ -300,36 +478,48 @@ export class PubgClient {
     this.requestTimeoutMs = requestTimeoutMs;
     this.telemetryTimeoutMs = telemetryTimeoutMs;
 
-    if (options.proxyUrl && options.proxyUrl.trim().length > 0) {
-      this.proxyAgent = new ProxyAgent(options.proxyUrl.trim());
+    if (options.dispatcher) {
+      // External dispatcher is owned by the caller (e.g. PubgKeyPool) and must not be closed here
+      this.dispatcher = options.dispatcher;
+      this.ownsDispatcher = false;
+    } else if (options.proxyUrl && options.proxyUrl.trim().length > 0) {
+      this.dispatcher = new ProxyAgent(options.proxyUrl.trim());
+      this.ownsDispatcher = true;
+    } else {
+      this.dispatcher = undefined;
+      this.ownsDispatcher = false;
     }
 
-    this.playersRateLimiter = new SlidingWindowRateLimiter(
-      maxReq,
-      PLAYERS_RATE_LIMIT_WINDOW_MS,
-      this.nowMs,
-      this.sleepMs,
-    );
+    this.playersRateLimiter =
+      options.playersRateLimiter ??
+      new PrioritySlidingWindowRateLimiter(
+        maxReq,
+        PLAYERS_RATE_LIMIT_WINDOW_MS,
+        this.nowMs,
+        this.sleepMs,
+      );
   }
 
   async close(): Promise<void> {
-    if (this.proxyAgent) {
-      await this.proxyAgent.close();
+    if (this.ownsDispatcher && this.dispatcher) {
+      await this.dispatcher.close();
     }
   }
 
   async fetchPlayersByNames(
     platform: PubgPlatform,
     names: string[],
+    options?: PubgPlayersRequestOptions,
   ): Promise<PubgPlayerSummary[]> {
-    return this.fetchPlayersBatch(platform, 'playerNames', names);
+    return this.fetchPlayersBatch(platform, 'playerNames', names, options?.priority);
   }
 
   async fetchPlayersByIds(
     platform: PubgPlatform,
     accountIds: string[],
+    options?: PubgPlayersRequestOptions,
   ): Promise<PubgPlayerSummary[]> {
-    return this.fetchPlayersBatch(platform, 'playerIds', accountIds);
+    return this.fetchPlayersBatch(platform, 'playerIds', accountIds, options?.priority);
   }
 
   async fetchMatch(platform: PubgPlatform, matchId: string): Promise<PubgMatchDetail> {
@@ -364,11 +554,64 @@ export class PubgClient {
     return response.body as ReadableStream<Uint8Array>;
   }
 
+  async verifyApiKey(timeoutMs = DEFAULT_VERIFY_KEY_TIMEOUT_MS): Promise<PubgVerifyApiKeyResult> {
+    const url = `${this.baseUrl}/shards/steam/players?filter[playerNames]=__kook_key_probe__`;
+    const effectiveTimeoutMs =
+      Number.isFinite(timeoutMs) && timeoutMs >= 1 ? timeoutMs : DEFAULT_VERIFY_KEY_TIMEOUT_MS;
+
+    const init: PubgFetchInit = {
+      method: 'GET',
+      headers: this.buildPubgApiHeaders(),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
+    };
+    if (this.dispatcher) {
+      init.dispatcher = this.dispatcher;
+    }
+
+    try {
+      const response = await this.fetchImpl(url, init);
+      const rateLimitRpm = parsePositiveIntHeader(response.headers.get('X-RateLimit-Limit'));
+      if (response.status === 200 || response.status === 404 || response.status === 429) {
+        this.playersRateLimiter.syncFromHeaders?.(toHeaders(response.headers));
+      }
+      await response.body?.cancel().catch(() => {});
+
+      if (response.status === 200 || response.status === 404 || response.status === 429) {
+        return {
+          ok: true,
+          status: response.status,
+          ...(rateLimitRpm !== undefined ? { rateLimitRpm } : {}),
+        };
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        return {
+          ok: false,
+          status: response.status,
+          error: 'PUBG API Key 无效或无权限',
+        };
+      }
+
+      return {
+        ok: false,
+        status: response.status,
+        error: `HTTP ${response.status}`,
+      };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const sanitized = this.sanitizeSecretFromMessage(detail);
+      return {
+        ok: false,
+        error: sanitized || 'network error',
+      };
+    }
+  }
+
   async checkApiStatus(timeoutMs = DEFAULT_STATUS_TIMEOUT_MS): Promise<PubgApiHealthResult> {
     const url = `${this.baseUrl}/status`;
     const effectiveTimeoutMs =
       Number.isFinite(timeoutMs) && timeoutMs >= 1 ? timeoutMs : DEFAULT_STATUS_TIMEOUT_MS;
-    const proxyEnabled = this.proxyAgent !== undefined;
+    const proxyEnabled = this.dispatcher !== undefined;
     const startedAt = this.nowMs();
 
     const init: PubgFetchInit = {
@@ -378,8 +621,8 @@ export class PubgClient {
       },
       signal: AbortSignal.timeout(effectiveTimeoutMs),
     };
-    if (this.proxyAgent) {
-      init.dispatcher = this.proxyAgent;
+    if (this.dispatcher) {
+      init.dispatcher = this.dispatcher;
     }
 
     try {
@@ -415,6 +658,14 @@ export class PubgClient {
     }
   }
 
+  private sanitizeSecretFromMessage(message: string): string {
+    let result = message;
+    if (this.apiKey.length > 0) {
+      result = result.replaceAll(this.apiKey, '[REDACTED]');
+    }
+    return redactSecretTokens(result);
+  }
+
   private buildPubgApiHeaders(): Record<string, string> {
     return {
       Authorization: `Bearer ${this.apiKey}`,
@@ -426,6 +677,7 @@ export class PubgClient {
     platform: PubgPlatform,
     filterKey: 'playerNames' | 'playerIds',
     values: string[],
+    priority?: PubgRequestPriority,
   ): Promise<PubgPlayerSummary[]> {
     const cleaned = deduplicateClean(values);
     if (cleaned.length === 0) {
@@ -441,6 +693,7 @@ export class PubgClient {
 
       const payload = await this.requestJsonWithRetry<RawPlayersResponse>(url, {
         rateLimited: true,
+        priority,
         headers: this.buildPubgApiHeaders(),
         timeoutMs: this.requestTimeoutMs,
       });
@@ -472,26 +725,41 @@ export class PubgClient {
 
   private async requestJsonWithRetry<T>(
     url: string,
-    options: { rateLimited: boolean; headers: Record<string, string>; timeoutMs: number },
+    options: {
+      rateLimited: boolean;
+      priority?: PubgRequestPriority;
+      headers: Record<string, string>;
+      timeoutMs: number;
+    },
   ): Promise<T> {
     return this.executeWithRetry(url, options, async (response) => (await response.json()) as T);
   }
 
   private async requestWithRetry(
     url: string,
-    options: { rateLimited: boolean; headers: Record<string, string>; timeoutMs: number },
+    options: {
+      rateLimited: boolean;
+      priority?: PubgRequestPriority;
+      headers: Record<string, string>;
+      timeoutMs: number;
+    },
   ): Promise<PubgResponseLike> {
     return this.executeWithRetry(url, options, async (response) => response);
   }
 
   private async executeWithRetry<T>(
     url: string,
-    options: { rateLimited: boolean; headers: Record<string, string>; timeoutMs: number },
+    options: {
+      rateLimited: boolean;
+      priority?: PubgRequestPriority;
+      headers: Record<string, string>;
+      timeoutMs: number;
+    },
     consumeResponse: (response: PubgResponseLike) => Promise<T>,
   ): Promise<T> {
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       if (options.rateLimited) {
-        await this.playersRateLimiter.acquire();
+        await this.playersRateLimiter.acquire(options.priority);
       }
 
       const init: PubgFetchInit = {
@@ -499,8 +767,8 @@ export class PubgClient {
         headers: options.headers,
         signal: AbortSignal.timeout(options.timeoutMs),
       };
-      if (this.proxyAgent) {
-        init.dispatcher = this.proxyAgent;
+      if (this.dispatcher) {
+        init.dispatcher = this.dispatcher;
       }
 
       let response: PubgResponseLike;
@@ -515,6 +783,9 @@ export class PubgClient {
       }
 
       if (response.ok) {
+        if (options.rateLimited) {
+          this.playersRateLimiter.syncFromHeaders?.(toHeaders(response.headers));
+        }
         try {
           return await consumeResponse(response);
         } catch (err) {
@@ -527,11 +798,18 @@ export class PubgClient {
       }
 
       if (response.status === 404) {
+        if (options.rateLimited) {
+          this.playersRateLimiter.syncFromHeaders?.(toHeaders(response.headers));
+        }
         const body = await response.text().catch(() => '');
         throw new PubgNotFoundError(
           `PUBG resource not found (404) for ${url}${body ? `: ${body.slice(0, 200)}` : ''}`,
           url,
         );
+      }
+
+      if (options.rateLimited && response.status === 429) {
+        this.playersRateLimiter.syncFromHeaders?.(toHeaders(response.headers));
       }
 
       if (isRetryableStatus(response.status) && attempt < MAX_RETRIES) {

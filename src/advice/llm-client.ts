@@ -1,6 +1,14 @@
 import { ProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import { redactSecretTokens } from '../security/secret-box.js';
+import {
+  SsrfBlockedError,
+  assertSafePublicLlmUrl,
+  createSafePublicLlmDispatcher,
+  type SafeDnsLookupFn,
+} from '../security/ssrf-guard.js';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RETRIES = 1;
 const DEFAULT_RETRY_BASE_DELAY_MS = 500;
 const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
@@ -30,6 +38,17 @@ export interface OpenAiCompatLlmClientOptions {
   logger?: LlmClientLogger;
   fetchImpl?: typeof fetch;
   retryBaseDelayMs?: number;
+  /** Allow http:// and private/loopback LLM endpoints. Defaults to false (secure by default). */
+  allowPrivateUrl?: boolean;
+  /** Injectable DNS lookup function for SSRF guard tests and DNS-rebinding verification. */
+  lookupImpl?: SafeDnsLookupFn;
+}
+
+export interface LlmProbeConnectionResult {
+  ok: boolean;
+  error?: string;
+  latencyMs: number;
+  status?: number;
 }
 
 export interface LlmJsonCompletionRequest {
@@ -257,6 +276,43 @@ function isTimeoutOrAbortError(err: unknown): boolean {
   );
 }
 
+function isSsrfBlockedError(err: unknown): SsrfBlockedError | null {
+  if (err instanceof SsrfBlockedError) {
+    return err;
+  }
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'cause' in err &&
+    err.cause instanceof SsrfBlockedError
+  ) {
+    return err.cause;
+  }
+  return null;
+}
+
+function isRedirectError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) {
+    return false;
+  }
+  const candidates: unknown[] = [err];
+  if ('cause' in err && err.cause !== undefined) {
+    candidates.push(err.cause);
+  }
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'object' || candidate === null) {
+      continue;
+    }
+    const message =
+      'message' in candidate && typeof candidate.message === 'string' ? candidate.message : '';
+    const code = 'code' in candidate && typeof candidate.code === 'string' ? candidate.code : '';
+    if (/redirect/i.test(message) || code === 'ERR_UNEXPECTED_REDIRECT') {
+      return true;
+    }
+  }
+  return false;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
@@ -297,9 +353,13 @@ export class OpenAiCompatLlmClient {
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
+  private readonly allowPrivateUrl: boolean;
+  private readonly lookupImpl?: SafeDnsLookupFn;
+  private readonly hasCustomFetch: boolean;
   private readonly logger?: LlmClientLogger;
   private readonly fetchImpl: LlmFetchImpl;
   private readonly proxyAgent?: ProxyAgent;
+  private readonly safePublicDispatcher?: Dispatcher;
   private closed = false;
 
   constructor(options: OpenAiCompatLlmClientOptions) {
@@ -335,11 +395,18 @@ export class OpenAiCompatLlmClient {
     this.timeoutMs = timeoutMs;
     this.maxRetries = maxRetries;
     this.retryBaseDelayMs = retryBaseDelayMs;
+    this.allowPrivateUrl = options.allowPrivateUrl ?? false;
+    this.lookupImpl = options.lookupImpl;
+    this.hasCustomFetch = options.fetchImpl !== undefined;
     this.logger = options.logger;
     this.fetchImpl = (options.fetchImpl ?? undiciFetch) as unknown as LlmFetchImpl;
 
     if (options.httpProxy && options.httpProxy.trim().length > 0) {
       this.proxyAgent = new ProxyAgent(options.httpProxy.trim());
+    } else if (!this.allowPrivateUrl && (!this.hasCustomFetch || this.lookupImpl !== undefined)) {
+      this.safePublicDispatcher = createSafePublicLlmDispatcher({
+        lookupImpl: this.lookupImpl,
+      });
     }
   }
 
@@ -348,9 +415,125 @@ export class OpenAiCompatLlmClient {
       return;
     }
     this.closed = true;
+    const errors: unknown[] = [];
     if (this.proxyAgent) {
-      await this.proxyAgent.close();
+      try {
+        await this.proxyAgent.close();
+      } catch (err) {
+        errors.push(err);
+      }
     }
+    if (this.safePublicDispatcher) {
+      try {
+        await this.safePublicDispatcher.close();
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    if (errors.length > 0) {
+      throw errors[0];
+    }
+  }
+
+  async probeConnection(timeoutMs = DEFAULT_PROBE_TIMEOUT_MS): Promise<LlmProbeConnectionResult> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1) {
+      return {
+        ok: false,
+        error: `LLM probe timeoutMs must be >= 1, got ${timeoutMs}`,
+        latencyMs: 0,
+      };
+    }
+
+    const startedAt = Date.now();
+    const elapsed = () => Math.max(0, Math.round(Date.now() - startedAt));
+
+    if (!this.allowPrivateUrl) {
+      try {
+        await this.assertSafeEndpoint();
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? this.sanitizeSecretText(err.message)
+            : `SSRF guard blocked endpoint (${this.endpointForLog})`;
+        return {
+          ok: false,
+          error: message,
+          latencyMs: elapsed(),
+        };
+      }
+    }
+
+    const init: LlmFetchInit = {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: this.model,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 1,
+        temperature: 0,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    };
+    if (!this.allowPrivateUrl) {
+      init.redirect = 'error';
+    }
+    const dispatcher = this.getDispatcher();
+    if (dispatcher) {
+      init.dispatcher = dispatcher;
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(this.endpoint, init);
+    } catch (err) {
+      const ssrfErr = isSsrfBlockedError(err);
+      if (ssrfErr) {
+        return {
+          ok: false,
+          error: this.sanitizeSecretText(ssrfErr.message),
+          latencyMs: elapsed(),
+        };
+      }
+      if (isRedirectError(err)) {
+        return {
+          ok: false,
+          error: `LLM probe blocked: redirect is not allowed (${this.endpointForLog}, model=${this.model})`,
+          latencyMs: elapsed(),
+        };
+      }
+      if (isTimeoutOrAbortError(err)) {
+        return {
+          ok: false,
+          error: `LLM probe timed out (${this.endpointForLog}, model=${this.model})`,
+          latencyMs: elapsed(),
+        };
+      }
+      return {
+        ok: false,
+        error: `LLM probe failed due to network error (${this.endpointForLog}, model=${this.model})`,
+        latencyMs: elapsed(),
+      };
+    }
+
+    await response.body?.cancel().catch(() => {});
+
+    if (response.status === 200) {
+      return {
+        ok: true,
+        latencyMs: elapsed(),
+        status: response.status,
+      };
+    }
+
+    return {
+      ok: false,
+      error: `LLM probe failed with HTTP ${response.status} (${this.endpointForLog}, model=${this.model})`,
+      latencyMs: elapsed(),
+      status: response.status,
+    };
   }
 
   async completeJson(request: LlmJsonCompletionRequest): Promise<LlmJsonCompletionResult> {
@@ -360,6 +543,10 @@ export class OpenAiCompatLlmClient {
         model: this.model,
         retryable: false,
       });
+    }
+
+    if (!this.allowPrivateUrl) {
+      await this.assertSafeEndpoint();
     }
 
     const startedAt = Date.now();
@@ -395,14 +582,37 @@ export class OpenAiCompatLlmClient {
         body: JSON.stringify(bodyPayload),
         signal: AbortSignal.timeout(this.timeoutMs),
       };
-      if (this.proxyAgent) {
-        init.dispatcher = this.proxyAgent;
+      if (!this.allowPrivateUrl) {
+        init.redirect = 'error';
+      }
+      const dispatcher = this.getDispatcher();
+      if (dispatcher) {
+        init.dispatcher = dispatcher;
       }
 
       let response: Response;
       try {
         response = await this.fetchImpl(this.endpoint, init);
       } catch (err) {
+        const ssrfErr = isSsrfBlockedError(err);
+        if (ssrfErr) {
+          throw new LlmClientError(this.sanitizeSecretText(ssrfErr.message), {
+            endpoint: this.endpointForLog,
+            model: this.model,
+            retryable: false,
+          });
+        }
+        if (isRedirectError(err)) {
+          throw new LlmClientError(
+            `LLM request blocked: redirect is not allowed (${this.endpointForLog}, model=${this.model})`,
+            {
+              endpoint: this.endpointForLog,
+              model: this.model,
+              retryable: false,
+            },
+          );
+        }
+
         const attemptElapsedMs = Math.max(0, Math.round(Date.now() - attemptStartedAt));
         const isTimeout = isTimeoutOrAbortError(err);
 
@@ -600,6 +810,35 @@ export class OpenAiCompatLlmClient {
           retryable: false,
         },
       );
+    }
+  }
+
+  private getDispatcher(): Dispatcher | undefined {
+    return this.proxyAgent ?? this.safePublicDispatcher;
+  }
+
+  private sanitizeSecretText(text: string): string {
+    const stripped = this.apiKey ? text.replaceAll(this.apiKey, '[REDACTED]') : text;
+    return redactSecretTokens(stripped);
+  }
+
+  private async assertSafeEndpoint(): Promise<void> {
+    try {
+      await assertSafePublicLlmUrl(this.endpoint, {
+        allowPrivateUrl: false,
+        lookupImpl: this.lookupImpl,
+        skipDnsLookup: this.hasCustomFetch && !this.lookupImpl,
+      });
+    } catch (err) {
+      const message =
+        err instanceof SsrfBlockedError
+          ? this.sanitizeSecretText(err.message)
+          : `SSRF guard blocked endpoint (${this.endpointForLog})`;
+      throw new LlmClientError(message, {
+        endpoint: this.endpointForLog,
+        model: this.model,
+        retryable: false,
+      });
     }
   }
 

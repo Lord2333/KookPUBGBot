@@ -60,20 +60,29 @@ function mapPlayerRow(row: PlayerRow): TrackedPlayer {
 }
 
 export class RosterStore {
+  readonly channelId: string;
+
   constructor(
     private readonly db: DatabaseSync,
+    channelId: string,
     private readonly nowIso: () => string = () => new Date().toISOString(),
-  ) {}
+  ) {
+    const normalized = channelId.trim();
+    if (!normalized) {
+      throw new Error('RosterStore requires a non-empty channelId');
+    }
+    this.channelId = normalized;
+  }
 
   listActive(): TrackedPlayer[] {
     const rows = this.db
       .prepare(
         `SELECT account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at
-         FROM players
-         WHERE is_active = 1
+         FROM channel_players
+         WHERE channel_id = ? AND is_active = 1
          ORDER BY created_at ASC, pubg_name COLLATE NOCASE ASC`,
       )
-      .all() as unknown as PlayerRow[];
+      .all(this.channelId) as unknown as PlayerRow[];
     return rows.map(mapPlayerRow);
   }
 
@@ -82,8 +91,8 @@ export class RosterStore {
     platform?: PubgPlatform,
     includeInactive = false,
   ): TrackedPlayer | null {
-    const conditions = ['pubg_name = ? COLLATE NOCASE'];
-    const params: string[] = [name];
+    const conditions = ['channel_id = ?', 'pubg_name = ? COLLATE NOCASE'];
+    const params: string[] = [this.channelId, name];
 
     if (platform !== undefined) {
       conditions.push('platform = ?');
@@ -97,7 +106,7 @@ export class RosterStore {
     const row = this.db
       .prepare(
         `SELECT account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at
-         FROM players
+         FROM channel_players
          WHERE ${conditions.join(' AND ')}
          ORDER BY is_active DESC, CASE WHEN pubg_name = ? THEN 0 ELSE 1 END, updated_at DESC
          LIMIT 1`,
@@ -111,10 +120,10 @@ export class RosterStore {
     const row = this.db
       .prepare(
         `SELECT account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at
-         FROM players
-         WHERE account_id = ?`,
+         FROM channel_players
+         WHERE channel_id = ? AND account_id = ?`,
       )
-      .get(accountId) as unknown as PlayerRow | undefined;
+      .get(this.channelId, accountId) as unknown as PlayerRow | undefined;
     return row ? mapPlayerRow(row) : null;
   }
 
@@ -122,10 +131,10 @@ export class RosterStore {
     const row = this.db
       .prepare(
         `SELECT account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at
-         FROM players
-         WHERE kook_user_id = ? AND is_active = 1`,
+         FROM channel_players
+         WHERE channel_id = ? AND kook_user_id = ? AND is_active = 1`,
       )
-      .get(kookUserId) as unknown as PlayerRow | undefined;
+      .get(this.channelId, kookUserId) as unknown as PlayerRow | undefined;
     return row ? mapPlayerRow(row) : null;
   }
 
@@ -135,20 +144,22 @@ export class RosterStore {
       const existing = this.db
         .prepare(
           `SELECT account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at
-           FROM players
-           WHERE account_id = ?`,
+           FROM channel_players
+           WHERE channel_id = ? AND account_id = ?`,
         )
-        .get(input.accountId) as unknown as PlayerRow | undefined;
+        .get(this.channelId, input.accountId) as unknown as PlayerRow | undefined;
 
       if (!existing) {
         const platform: PubgPlatform = input.platform ?? 'steam';
         const displayName = input.displayName ?? null;
         this.db
           .prepare(
-            `INSERT INTO players (account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at)
-             VALUES (?, ?, ?, ?, NULL, 1, ?, ?)`,
+            `INSERT INTO channel_players (
+               channel_id, account_id, pubg_name, platform, display_name,
+               kook_user_id, is_active, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)`,
           )
-          .run(input.accountId, input.pubgName, platform, displayName, now, now);
+          .run(this.channelId, input.accountId, input.pubgName, platform, displayName, now, now);
 
         const inserted = this.findByAccountId(input.accountId)!;
         return { player: inserted, isNew: true };
@@ -161,11 +172,11 @@ export class RosterStore {
 
       this.db
         .prepare(
-          `UPDATE players
+          `UPDATE channel_players
            SET pubg_name = ?, platform = ?, display_name = ?, is_active = 1, updated_at = ?
-           WHERE account_id = ?`,
+           WHERE channel_id = ? AND account_id = ?`,
         )
-        .run(input.pubgName, nextPlatform, nextDisplayName, now, input.accountId);
+        .run(input.pubgName, nextPlatform, nextDisplayName, now, this.channelId, input.accountId);
 
       const updated = this.findByAccountId(input.accountId)!;
       return { player: updated, isNew: wasInactive };
@@ -177,20 +188,24 @@ export class RosterStore {
       const target = this.db
         .prepare(
           `SELECT account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at
-           FROM players
-           WHERE account_id = ?`,
+           FROM channel_players
+           WHERE channel_id = ? AND account_id = ?`,
         )
-        .get(accountId) as unknown as PlayerRow | undefined;
+        .get(this.channelId, accountId) as unknown as PlayerRow | undefined;
 
       if (!target) {
-        throw new Error(`Cannot bind KOOK user: player account not found (${accountId})`);
+        throw new Error(
+          `Cannot bind KOOK user: player account not found in channel "${this.channelId}" (${accountId})`,
+        );
       }
 
       if (target.kook_user_id === kookUserId) {
         if (target.is_active === 0) {
           this.db
-            .prepare('UPDATE players SET is_active = 1, updated_at = ? WHERE account_id = ?')
-            .run(this.nowIso(), accountId);
+            .prepare(
+              'UPDATE channel_players SET is_active = 1, updated_at = ? WHERE channel_id = ? AND account_id = ?',
+            )
+            .run(this.nowIso(), this.channelId, accountId);
           return { ok: true, player: this.findByAccountId(accountId)! };
         }
         return { ok: true, player: mapPlayerRow(target) };
@@ -206,14 +221,16 @@ export class RosterStore {
 
       const now = this.nowIso();
       this.db
-        .prepare('UPDATE players SET kook_user_id = NULL, updated_at = ? WHERE kook_user_id = ?')
-        .run(now, kookUserId);
+        .prepare(
+          'UPDATE channel_players SET kook_user_id = NULL, updated_at = ? WHERE channel_id = ? AND kook_user_id = ?',
+        )
+        .run(now, this.channelId, kookUserId);
 
       this.db
         .prepare(
-          'UPDATE players SET kook_user_id = ?, is_active = 1, updated_at = ? WHERE account_id = ?',
+          'UPDATE channel_players SET kook_user_id = ?, is_active = 1, updated_at = ? WHERE channel_id = ? AND account_id = ?',
         )
-        .run(kookUserId, now, accountId);
+        .run(kookUserId, now, this.channelId, accountId);
 
       return { ok: true, player: this.findByAccountId(accountId)! };
     });
@@ -221,8 +238,10 @@ export class RosterStore {
 
   unbindKookUser(kookUserId: string): boolean {
     const result = this.db
-      .prepare('UPDATE players SET kook_user_id = NULL, updated_at = ? WHERE kook_user_id = ?')
-      .run(this.nowIso(), kookUserId);
+      .prepare(
+        'UPDATE channel_players SET kook_user_id = NULL, updated_at = ? WHERE channel_id = ? AND kook_user_id = ?',
+      )
+      .run(this.nowIso(), this.channelId, kookUserId);
     return Number(result.changes) > 0;
   }
 
@@ -231,34 +250,36 @@ export class RosterStore {
     if (platform !== undefined) {
       const result = this.db
         .prepare(
-          `UPDATE players
+          `UPDATE channel_players
            SET is_active = 0, updated_at = ?
-           WHERE pubg_name = ? COLLATE NOCASE AND platform = ? AND is_active = 1`,
+           WHERE channel_id = ? AND pubg_name = ? COLLATE NOCASE AND platform = ? AND is_active = 1`,
         )
-        .run(now, pubgName, platform);
+        .run(now, this.channelId, pubgName, platform);
       return Number(result.changes) > 0;
     }
 
     const result = this.db
       .prepare(
-        `UPDATE players
+        `UPDATE channel_players
          SET is_active = 0, updated_at = ?
-         WHERE pubg_name = ? COLLATE NOCASE AND is_active = 1`,
+         WHERE channel_id = ? AND pubg_name = ? COLLATE NOCASE AND is_active = 1`,
       )
-      .run(now, pubgName);
+      .run(now, this.channelId, pubgName);
     return Number(result.changes) > 0;
   }
 
   updatePubgName(accountId: string, newPubgName: string): void {
     this.db
-      .prepare('UPDATE players SET pubg_name = ?, updated_at = ? WHERE account_id = ?')
-      .run(newPubgName, this.nowIso(), accountId);
+      .prepare(
+        'UPDATE channel_players SET pubg_name = ?, updated_at = ? WHERE channel_id = ? AND account_id = ?',
+      )
+      .run(newPubgName, this.nowIso(), this.channelId, accountId);
   }
 
   isInitialSeedCompleted(): boolean {
     const row = this.db
-      .prepare('SELECT value FROM bot_meta WHERE key = ?')
-      .get(INITIAL_SEED_COMPLETED_KEY) as { value: string } | undefined;
+      .prepare('SELECT value FROM channel_meta WHERE channel_id = ? AND key = ?')
+      .get(this.channelId, INITIAL_SEED_COMPLETED_KEY) as { value: string } | undefined;
     return row?.value === '1';
   }
 
@@ -278,10 +299,10 @@ export class RosterStore {
         const existing = this.db
           .prepare(
             `SELECT account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at
-             FROM players
-             WHERE account_id = ?`,
+             FROM channel_players
+             WHERE channel_id = ? AND account_id = ?`,
           )
-          .get(item.accountId) as unknown as PlayerRow | undefined;
+          .get(this.channelId, item.accountId) as unknown as PlayerRow | undefined;
 
         const platform: PubgPlatform = item.platform ?? existing?.platform ?? 'steam';
         const displayName = item.displayName ?? null;
@@ -289,20 +310,22 @@ export class RosterStore {
         if (!existing) {
           this.db
             .prepare(
-              `INSERT INTO players (account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at)
-               VALUES (?, ?, ?, ?, NULL, 1, ?, ?)`,
+              `INSERT INTO channel_players (
+                 channel_id, account_id, pubg_name, platform, display_name,
+                 kook_user_id, is_active, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)`,
             )
-            .run(item.accountId, item.pubgName, platform, displayName, now, now);
+            .run(this.channelId, item.accountId, item.pubgName, platform, displayName, now, now);
           added.push(this.findByAccountId(item.accountId)!);
         } else {
           const wasInactive = existing.is_active === 0;
           this.db
             .prepare(
-              `UPDATE players
+              `UPDATE channel_players
                SET pubg_name = ?, platform = ?, display_name = ?, is_active = 1, updated_at = ?
-               WHERE account_id = ?`,
+               WHERE channel_id = ? AND account_id = ?`,
             )
-            .run(item.pubgName, platform, displayName, now, item.accountId);
+            .run(item.pubgName, platform, displayName, now, this.channelId, item.accountId);
           if (wasInactive) {
             added.push(this.findByAccountId(item.accountId)!);
           }
@@ -313,18 +336,20 @@ export class RosterStore {
       let deactivatedCount = 0;
       if (desiredIds.length === 0) {
         const res = this.db
-          .prepare('UPDATE players SET is_active = 0, updated_at = ? WHERE is_active = 1')
-          .run(now);
+          .prepare(
+            'UPDATE channel_players SET is_active = 0, updated_at = ? WHERE channel_id = ? AND is_active = 1',
+          )
+          .run(now, this.channelId);
         deactivatedCount = Number(res.changes);
       } else {
         const placeholders = desiredIds.map(() => '?').join(', ');
         const res = this.db
           .prepare(
-            `UPDATE players
+            `UPDATE channel_players
              SET is_active = 0, updated_at = ?
-             WHERE is_active = 1 AND account_id NOT IN (${placeholders})`,
+             WHERE channel_id = ? AND is_active = 1 AND account_id NOT IN (${placeholders})`,
           )
-          .run(now, ...desiredIds);
+          .run(now, this.channelId, ...desiredIds);
         deactivatedCount = Number(res.changes);
       }
 
@@ -359,11 +384,11 @@ export class RosterStore {
 
       this.db
         .prepare(
-          `INSERT INTO bot_meta (key, value)
-           VALUES (?, '1')
-           ON CONFLICT(key) DO UPDATE SET value = '1'`,
+          `INSERT INTO channel_meta (channel_id, key, value)
+           VALUES (?, ?, '1')
+           ON CONFLICT(channel_id, key) DO UPDATE SET value = '1'`,
         )
-        .run(INITIAL_SEED_COMPLETED_KEY);
+        .run(this.channelId, INITIAL_SEED_COMPLETED_KEY);
 
       return { seeded: true, added };
     });

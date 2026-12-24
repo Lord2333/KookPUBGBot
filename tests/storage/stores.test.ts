@@ -13,6 +13,49 @@ import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
 import { LlmSettingsStore } from '../../src/storage/llm-settings-store.js';
 
+const CH_A = 'channel-alpha';
+const CH_B = 'channel-beta';
+
+function makeDailyRecord(
+  overrides: Partial<DailyMatchPlayerRecord> & Pick<DailyMatchPlayerRecord, 'matchId' | 'accountId'>,
+): DailyMatchPlayerRecord {
+  return {
+    gamingDate: '2026-12-15',
+    pubgName: 'Alice',
+    displayName: '阿丽',
+    rosterId: 'roster-1',
+    rank: 2,
+    totalTeams: 25,
+    won: false,
+    mapZh: '艾伦格',
+    modeLabel: '经典四排 FPP',
+    startedAtMs: Date.parse('2026-12-15T12:00:00.000Z'),
+    finishedAtMs: Date.parse('2026-12-15T12:22:00.000Z'),
+    durationSec: 1320,
+    kills: 3,
+    assists: 1,
+    deaths: 1,
+    dbnos: 2,
+    damageDealt: 412.5,
+    revives: 1,
+    survivalTimeSec: 1200,
+    headshotKills: 1,
+    longestKill: 145.3,
+    heals: 4,
+    boosts: 5,
+    healAmount: 185.6,
+    throwablePickups: 6,
+    throwablesUsed: 4,
+    throwableDamage: 92.4,
+    throwableKills: 1,
+    friendlyFireDamage: 0,
+    diedOutsideSafeZone: false,
+    selfKilled: false,
+    telemetryDegraded: false,
+    ...overrides,
+  };
+}
+
 describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSettingsStore', () => {
   const openDbs: DatabaseSync[] = [];
   const tempDirs: string[] = [];
@@ -56,7 +99,7 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
 
     it('rolls back changes when withTransaction callback throws', () => {
       const db = createMemoryDb();
-      const roster = new RosterStore(db);
+      const roster = new RosterStore(db, CH_A);
 
       expect(() =>
         withTransaction(db, () => {
@@ -70,7 +113,7 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
 
     it('supports nested withTransaction via savepoints', () => {
       const db = createMemoryDb();
-      const roster = new RosterStore(db);
+      const roster = new RosterStore(db, CH_A);
 
       withTransaction(db, () => {
         roster.upsertPlayer({ accountId: 'acc-outer', pubgName: 'Outer' });
@@ -91,8 +134,8 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
   describe('RosterStore Mode A declarative sync', () => {
     it('adds initial players, deactivates removed players, preserves surviving accountId and processed_matches, and reactivates returning players', () => {
       const db = createMemoryDb();
-      const roster = new RosterStore(db);
-      const matches = new MatchStore(db);
+      const roster = new RosterStore(db, CH_A);
+      const matches = new MatchStore(db, CH_A);
 
       const first = roster.syncDeclarativeModeA([
         { accountId: 'acc-alice', pubgName: 'Alice', displayName: '阿丽' },
@@ -102,7 +145,6 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       expect(first.deactivatedCount).toBe(0);
       expect(roster.listActive().map((p) => p.pubgName)).toEqual(['Alice', 'Bob']);
 
-      // Persist match history that must survive Mode A syncs
       matches.baselineMatches(['match-history-1']);
       matches.markPushed('match-history-2', 'roster-1');
 
@@ -127,11 +169,9 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       expect(roster.findByPubgName('Bob')).toBeNull();
       expect(roster.findByPubgName('Bob', 'steam', true)?.accountId).toBe('acc-bob');
 
-      // Existing processed_matches remain untouched
       expect(matches.isMatchFullyDone('match-history-1')).toBe(true);
       expect(matches.isMatchFullyDone('match-history-2')).toBe(true);
 
-      // Re-adding Bob reactivates the cached account_id
       const third = roster.syncDeclarativeModeA([
         { accountId: 'acc-alice', pubgName: 'Alice' },
         { accountId: 'acc-bob', pubgName: 'BobRenamed', displayName: '老鲍' },
@@ -148,9 +188,9 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
   });
 
   describe('RosterStore Mode B one-time seeding', () => {
-    it('seeds once on fresh DB, records bot_meta flag, and never resurrects deactivated players on restart', () => {
+    it('seeds once on fresh DB, records channel_meta flag, and never resurrects deactivated players on restart', () => {
       const db = createMemoryDb();
-      const roster = new RosterStore(db);
+      const roster = new RosterStore(db, CH_A);
 
       expect(roster.isInitialSeedCompleted()).toBe(false);
 
@@ -164,8 +204,8 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       expect(roster.isInitialSeedCompleted()).toBe(true);
 
       const metaRow = db
-        .prepare("SELECT value FROM bot_meta WHERE key = 'initial_seed_completed'")
-        .get() as { value: string } | undefined;
+        .prepare("SELECT value FROM channel_meta WHERE channel_id = ? AND key = 'initial_seed_completed'")
+        .get(CH_A) as { value: string } | undefined;
       expect(metaRow?.value).toBe('1');
 
       expect(roster.deactivateByPubgName('Bob')).toBe(true);
@@ -187,7 +227,7 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
   describe('RosterStore 1:1 KOOK user binding and player updates', () => {
     it('enforces 1:1 binding, rejects hijacking, supports migration, idempotent re-bind, and unbind', () => {
       const db = createMemoryDb();
-      const roster = new RosterStore(db);
+      const roster = new RosterStore(db, CH_A);
 
       const addedAlice = roster.upsertPlayer({
         accountId: 'acc-alice',
@@ -204,7 +244,6 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       expect(addedBob.isNew).toBe(true);
       expect(addedBob.player.kookUserId).toBeNull();
 
-      // User1 binds Alice
       const bind1 = roster.bindKookUser('acc-alice', 'kook-user-1');
       expect(bind1.ok).toBe(true);
       if (bind1.ok) {
@@ -212,7 +251,6 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       }
       expect(roster.findByKookUserId('kook-user-1')?.accountId).toBe('acc-alice');
 
-      // Re-binding same user to same account is idempotent
       const bindSame = roster.bindKookUser('acc-alice', 'kook-user-1');
       expect(bindSame.ok).toBe(true);
       if (bindSame.ok) {
@@ -220,7 +258,6 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
         expect(bindSame.player.kookUserId).toBe('kook-user-1');
       }
 
-      // User2 trying to claim Alice is rejected
       const hijack = roster.bindKookUser('acc-alice', 'kook-user-2');
       expect(hijack).toEqual({
         ok: false,
@@ -228,7 +265,6 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
         claimedBy: 'kook-user-1',
       });
 
-      // User1 binding Bob migrates kookUserId from Alice to Bob
       const migrate = roster.bindKookUser('acc-bob', 'kook-user-1');
       expect(migrate.ok).toBe(true);
       if (migrate.ok) {
@@ -239,7 +275,6 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       expect(roster.findByAccountId('acc-bob')?.kookUserId).toBe('kook-user-1');
       expect(roster.findByKookUserId('kook-user-1')?.accountId).toBe('acc-bob');
 
-      // Unbind clears binding while keeping Bob active
       expect(roster.unbindKookUser('kook-user-1')).toBe(true);
       expect(roster.unbindKookUser('kook-user-1')).toBe(false);
       expect(roster.findByKookUserId('kook-user-1')).toBeNull();
@@ -249,7 +284,7 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
 
     it('updates PUBG name and reactivates previously deactivated player on upsertPlayer', () => {
       const db = createMemoryDb();
-      const roster = new RosterStore(db);
+      const roster = new RosterStore(db, CH_A);
 
       roster.upsertPlayer({
         accountId: 'acc-1',
@@ -277,14 +312,13 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
   describe('MatchStore Review Focus #1: dedup lock, sentinels, retries, stale recovery', () => {
     it('deduplicates concurrent/repeat roster claims while allowing distinct rosters in the same match', () => {
       const db = createMemoryDb();
-      const matches = new MatchStore(db);
+      const matches = new MatchStore(db, CH_A);
 
       expect(matches.isMatchFullyDone('m1')).toBe(false);
       expect(matches.claimRosterMatch('m1', 'r1')).toBe(true);
       expect(matches.claimRosterMatch('m1', 'r1')).toBe(false);
       expect(matches.isMatchFullyDone('m1')).toBe(false);
 
-      // Different roster in same match can be claimed independently
       expect(matches.claimRosterMatch('m1', 'r2')).toBe(true);
       expect(matches.claimRosterMatch('m1', 'r2')).toBe(false);
 
@@ -299,7 +333,7 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
 
     it('treats baselined and skipped sentinel rows as done and blocks roster claims', () => {
       const db = createMemoryDb();
-      const matches = new MatchStore(db);
+      const matches = new MatchStore(db, CH_A);
 
       expect(matches.baselineMatches(['m0', 'm0-b'])).toBe(2);
       expect(matches.baselineMatches(['m0'])).toBe(0);
@@ -318,48 +352,41 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
 
     it('retries up to 3 attempts via retry_pending before transitioning to terminal failed', () => {
       const db = createMemoryDb();
-      const matches = new MatchStore(db);
+      const matches = new MatchStore(db, CH_A);
 
-      // Attempt 1
       expect(matches.claimRosterMatch('m1', 'r1')).toBe(true);
       const fail1 = matches.markFailedAttempt('m1', 'r1', 'network timeout');
       expect(fail1).toEqual({ retryCount: 1, terminal: false });
       expect(matches.isMatchFullyDone('m1')).toBe(false);
 
-      // Attempt 2
       expect(matches.claimRosterMatch('m1', 'r1')).toBe(true);
       const fail2 = matches.markFailedAttempt('m1', 'r1', 'HTTP 503');
       expect(fail2).toEqual({ retryCount: 2, terminal: false });
       expect(matches.isMatchFullyDone('m1')).toBe(false);
 
-      // Attempt 3 -> terminal failed
       expect(matches.claimRosterMatch('m1', 'r1')).toBe(true);
       const fail3 = matches.markFailedAttempt('m1', 'r1', 'HTTP 500');
       expect(fail3).toEqual({ retryCount: 3, terminal: true });
       expect(matches.isMatchFullyDone('m1')).toBe(true);
 
-      // Retries exhausted: re-claim must fail
       expect(matches.claimRosterMatch('m1', 'r1')).toBe(false);
     });
 
     it('recovers stale processing rows back to retry_pending including same-ms with olderThanMs=0', () => {
       let currentTimeMs = Date.parse('2026-12-12T05:00:00.000Z');
       const db = createMemoryDb();
-      const matches = new MatchStore(db, () => currentTimeMs);
+      const matches = new MatchStore(db, CH_A, () => currentTimeMs);
 
       expect(matches.claimRosterMatch('m-crash', 'r1')).toBe(true);
       expect(matches.claimRosterMatch('m-crash', 'r1')).toBe(false);
 
-      // With olderThanMs = 60_000, fresh row is NOT recovered
       expect(matches.recoverStaleProcessing(60_000)).toBe(0);
       expect(matches.claimRosterMatch('m-crash', 'r1')).toBe(false);
 
-      // Same-millisecond recovery when olderThanMs = 0
       expect(matches.recoverStaleProcessing(0)).toBe(1);
       expect(matches.isMatchFullyDone('m-crash')).toBe(false);
       expect(matches.claimRosterMatch('m-crash', 'r1')).toBe(true);
 
-      // Advance clock past threshold -> recovered
       currentTimeMs += 60_000;
       expect(matches.recoverStaleProcessing(60_000)).toBe(1);
       expect(matches.claimRosterMatch('m-crash', 'r1')).toBe(true);
@@ -367,7 +394,7 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
 
     it('persists pause flag and tracks pushedCount and lastPollAt stats', () => {
       const db = createMemoryDb();
-      const matches = new MatchStore(db);
+      const matches = new MatchStore(db, CH_A);
 
       expect(matches.isAutoPushPaused()).toBe(false);
       matches.setAutoPushPaused(true);
@@ -390,67 +417,32 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
         lastPollAt: '2026-12-12T06:00:00.000Z',
       });
     });
+
+    it('delegates lastNotifiedVersion to global bot_meta shared across channels', () => {
+      const db = createMemoryDb();
+      const matchesA = new MatchStore(db, CH_A);
+      const matchesB = new MatchStore(db, CH_B);
+
+      expect(matchesA.getLastNotifiedVersion()).toBeNull();
+      matchesA.setLastNotifiedVersion('1.2.3');
+      expect(matchesB.getLastNotifiedVersion()).toBe('1.2.3');
+    });
   });
 
   describe('DailyStatsStore & getGamingDateKey', () => {
-    function makeRecord(
-      overrides: Partial<DailyMatchPlayerRecord> & Pick<DailyMatchPlayerRecord, 'matchId' | 'accountId'>,
-    ): DailyMatchPlayerRecord {
-      return {
-        gamingDate: '2026-12-15',
-        pubgName: 'Alice',
-        displayName: '阿丽',
-        rosterId: 'roster-1',
-        rank: 2,
-        totalTeams: 25,
-        won: false,
-        mapZh: '艾伦格',
-        modeLabel: '经典四排 FPP',
-        startedAtMs: Date.parse('2026-12-15T12:00:00.000Z'),
-        finishedAtMs: Date.parse('2026-12-15T12:22:00.000Z'),
-        durationSec: 1320,
-        kills: 3,
-        assists: 1,
-        deaths: 1,
-        dbnos: 2,
-        damageDealt: 412.5,
-        revives: 1,
-        survivalTimeSec: 1200,
-        headshotKills: 1,
-        longestKill: 145.3,
-        heals: 4,
-        boosts: 5,
-        healAmount: 185.6,
-        throwablePickups: 6,
-        throwablesUsed: 4,
-        throwableDamage: 92.4,
-        throwableKills: 1,
-        friendlyFireDamage: 0,
-        diedOutsideSafeZone: false,
-        selfKilled: false,
-        telemetryDegraded: false,
-        ...overrides,
-      };
-    }
-
     it('rolls gaming date back to previous calendar day before 06:00 AM local time', () => {
-      // 2026-12-15 21:30 Asia/Shanghai => 2026-12-15
       expect(getGamingDateKey(Date.parse('2026-12-15T13:30:00.000Z'), 'Asia/Shanghai')).toBe(
         '2026-12-15',
       );
-      // 2026-12-16 01:45 Asia/Shanghai => still 2026-12-15 gaming day
       expect(getGamingDateKey(Date.parse('2026-12-15T17:45:00.000Z'), 'Asia/Shanghai')).toBe(
         '2026-12-15',
       );
-      // 2026-12-16 05:59:59 Asia/Shanghai => still 2026-12-15 gaming day
       expect(getGamingDateKey(Date.parse('2026-12-15T21:59:59.000Z'), 'Asia/Shanghai')).toBe(
         '2026-12-15',
       );
-      // 2026-12-16 06:00:00 Asia/Shanghai => rolls over to 2026-12-16
       expect(getGamingDateKey(Date.parse('2026-12-15T22:00:00.000Z'), 'Asia/Shanghai')).toBe(
         '2026-12-16',
       );
-      // Month boundary rollback: 2026-03-01 02:00 Asia/Shanghai => 2026-02-28
       expect(getGamingDateKey(Date.parse('2026-02-28T18:00:00.000Z'), 'Asia/Shanghai')).toBe(
         '2026-02-28',
       );
@@ -458,13 +450,13 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
 
     it('upserts player match records idempotently and lists them ordered by finishedAtMs', () => {
       const db = createMemoryDb();
-      const daily = new DailyStatsStore(db);
+      const daily = new DailyStatsStore(db, CH_A);
 
       const m2Finish = Date.parse('2026-12-15T13:10:00.000Z');
       const m1Finish = Date.parse('2026-12-15T12:20:00.000Z');
 
       daily.recordMatchPlayerStats([
-        makeRecord({
+        makeDailyRecord({
           matchId: 'm-2',
           accountId: 'acc-bob',
           pubgName: 'Bob',
@@ -483,16 +475,15 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
           selfKilled: false,
           telemetryDegraded: false,
         }),
-        makeRecord({
+        makeDailyRecord({
           matchId: 'm-1',
           accountId: 'acc-alice',
           finishedAtMs: m1Finish,
         }),
       ]);
 
-      // Upsert same (match_id, account_id) updates fields without creating duplicates
       daily.recordMatchPlayerStats([
-        makeRecord({
+        makeDailyRecord({
           matchId: 'm-1',
           accountId: 'acc-alice',
           finishedAtMs: m1Finish,
@@ -502,9 +493,8 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
         }),
       ]);
 
-      // Record from another gaming day should not leak into 2026-12-15
       daily.recordMatchPlayerStats([
-        makeRecord({
+        makeDailyRecord({
           matchId: 'm-other-day',
           accountId: 'acc-alice',
           gamingDate: '2026-12-14',
@@ -528,31 +518,27 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
 
     it('tracks unsummarized matches accurately across afternoon and evening sessions', () => {
       const db = createMemoryDb();
-      const daily = new DailyStatsStore(db);
+      const daily = new DailyStatsStore(db, CH_A);
 
       expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(false);
       expect(daily.getLastSummarizedFinishedAtMs('2026-12-15')).toBeNull();
 
-      // Afternoon session finishes
       const afternoonEnd = Date.parse('2026-12-15T07:30:00.000Z');
       daily.recordMatchPlayerStats([
-        makeRecord({ matchId: 'm-aft', accountId: 'acc-alice', finishedAtMs: afternoonEnd }),
+        makeDailyRecord({ matchId: 'm-aft', accountId: 'acc-alice', finishedAtMs: afternoonEnd }),
       ]);
       expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(true);
 
-      // Summary sent for afternoon session
       daily.markDailySummarySent('2026-12-15', afternoonEnd);
       expect(daily.getLastSummarizedFinishedAtMs('2026-12-15')).toBe(afternoonEnd);
       expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(false);
 
-      // Evening session adds a newer match on the same gaming day
       const eveningEnd = Date.parse('2026-12-15T14:15:00.000Z');
       daily.recordMatchPlayerStats([
-        makeRecord({ matchId: 'm-eve', accountId: 'acc-alice', finishedAtMs: eveningEnd }),
+        makeDailyRecord({ matchId: 'm-eve', accountId: 'acc-alice', finishedAtMs: eveningEnd }),
       ]);
       expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(true);
 
-      // Summary sent again with updated full-day watermark
       daily.markDailySummarySent('2026-12-15', eveningEnd);
       expect(daily.hasUnsummarizedMatches('2026-12-15')).toBe(false);
     });
@@ -561,7 +547,7 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
   describe('LlmSettingsStore', () => {
     it('returns null overrides and env defaults on a fresh database', () => {
       const db = createMemoryDb();
-      const settings = new LlmSettingsStore(db);
+      const settings = new LlmSettingsStore(db, CH_A);
 
       expect(settings.getScopeOverride()).toBeNull();
       expect(settings.getStyleOverride()).toBeNull();
@@ -573,7 +559,7 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       });
     });
 
-    it('persists hot-switched scope and style overrides in bot_meta across restarts without adding tables', () => {
+    it('persists hot-switched scope and style overrides in channel_meta across restarts without adding tables', () => {
       const dir = mkdtempSync(join(tmpdir(), 'kook-pubg-llm-settings-'));
       tempDirs.push(dir);
       const dbPath = join(dir, 'bot.sqlite');
@@ -585,7 +571,7 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
           .all() as Array<{ name: string }>
       ).map((row) => row.name);
 
-      const settings1 = new LlmSettingsStore(db1);
+      const settings1 = new LlmSettingsStore(db1, CH_A);
       settings1.setScopeOverride('daily');
       expect(settings1.getEffectiveSettings({ scope: 'both', style: 'balanced' })).toEqual({
         scope: 'daily',
@@ -603,19 +589,18 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       expect(tablesAfter).toEqual(tablesBefore);
 
       const scopeRow = db1
-        .prepare("SELECT value FROM bot_meta WHERE key = 'llm_scope_override'")
-        .get() as { value: string } | undefined;
+        .prepare("SELECT value FROM channel_meta WHERE channel_id = ? AND key = 'llm_scope_override'")
+        .get(CH_A) as { value: string } | undefined;
       const styleRow = db1
-        .prepare("SELECT value FROM bot_meta WHERE key = 'llm_style_override'")
-        .get() as { value: string } | undefined;
+        .prepare("SELECT value FROM channel_meta WHERE channel_id = ? AND key = 'llm_style_override'")
+        .get(CH_A) as { value: string } | undefined;
       expect(scopeRow?.value).toBe('daily');
       expect(styleRow?.value).toBe('roast');
       db1.close();
 
-      // Reopen DB to verify persistence across restarts
       const db2 = openDatabase(dbPath);
       openDbs.push(db2);
-      const settings2 = new LlmSettingsStore(db2);
+      const settings2 = new LlmSettingsStore(db2, CH_A);
       expect(settings2.getScopeOverride()).toBe('daily');
       expect(settings2.getStyleOverride()).toBe('roast');
       expect(settings2.getEffectiveSettings({ scope: 'match', style: 'tactical' })).toEqual({
@@ -625,7 +610,6 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
         styleSource: 'override',
       });
 
-      // Overwrite existing overrides
       settings2.setScopeOverride('match');
       settings2.setStyleOverride('tactical');
       expect(settings2.getEffectiveSettings({ scope: 'both', style: 'balanced' })).toEqual({
@@ -636,15 +620,17 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       });
     });
 
-    it('safely ignores corrupted or unrecognized values stored in bot_meta', () => {
+    it('safely ignores corrupted or unrecognized values stored in channel_meta', () => {
       const db = createMemoryDb();
-      const settings = new LlmSettingsStore(db);
+      const settings = new LlmSettingsStore(db, CH_A);
 
-      db.prepare('INSERT INTO bot_meta (key, value) VALUES (?, ?)').run(
+      db.prepare('INSERT INTO channel_meta (channel_id, key, value) VALUES (?, ?, ?)').run(
+        CH_A,
         'llm_scope_override',
         'weekly',
       );
-      db.prepare('INSERT INTO bot_meta (key, value) VALUES (?, ?)').run(
+      db.prepare('INSERT INTO channel_meta (channel_id, key, value) VALUES (?, ?, ?)').run(
+        CH_A,
         'llm_style_override',
         'corrupted-value',
       );
@@ -659,13 +645,14 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       });
     });
 
-    it('clears only LLM override keys and preserves unrelated bot_meta entries', () => {
+    it('clears only LLM override keys for this channel and preserves unrelated channel_meta entries', () => {
       const db = createMemoryDb();
-      const matches = new MatchStore(db);
-      const settings = new LlmSettingsStore(db);
+      const matches = new MatchStore(db, CH_A);
+      const settings = new LlmSettingsStore(db, CH_A);
 
       matches.setAutoPushPaused(true);
-      db.prepare('INSERT INTO bot_meta (key, value) VALUES (?, ?)').run(
+      db.prepare('INSERT INTO channel_meta (channel_id, key, value) VALUES (?, ?, ?)').run(
+        CH_A,
         'initial_seed_completed',
         '1',
       );
@@ -684,14 +671,14 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       });
       expect(matches.isAutoPushPaused()).toBe(true);
       const seedMeta = db
-        .prepare("SELECT value FROM bot_meta WHERE key = 'initial_seed_completed'")
-        .get() as { value: string } | undefined;
+        .prepare("SELECT value FROM channel_meta WHERE channel_id = ? AND key = 'initial_seed_completed'")
+        .get(CH_A) as { value: string } | undefined;
       expect(seedMeta?.value).toBe('1');
     });
 
-    it('rejects invalid runtime values passed to setters without corrupting bot_meta', () => {
+    it('rejects invalid runtime values passed to setters without corrupting channel_meta', () => {
       const db = createMemoryDb();
-      const settings = new LlmSettingsStore(db);
+      const settings = new LlmSettingsStore(db, CH_A);
 
       expect(() => settings.setScopeOverride('invalid' as 'both')).toThrow(/Invalid LLM scope/);
       expect(() => settings.setStyleOverride('invalid' as 'balanced')).toThrow(
@@ -699,6 +686,95 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       );
       expect(settings.getScopeOverride()).toBeNull();
       expect(settings.getStyleOverride()).toBeNull();
+    });
+  });
+
+  describe('Cross-channel isolation (RF-3)', () => {
+    it('isolates players, KOOK 1:1 bindings, Mode A sync, Mode B seed flags, matches, daily stats, and LLM overrides', () => {
+      const db = createMemoryDb();
+      const rosterA = new RosterStore(db, CH_A);
+      const rosterB = new RosterStore(db, CH_B);
+      const matchA = new MatchStore(db, CH_A);
+      const matchB = new MatchStore(db, CH_B);
+      const dailyA = new DailyStatsStore(db, CH_A);
+      const dailyB = new DailyStatsStore(db, CH_B);
+      const llmA = new LlmSettingsStore(db, CH_A);
+      const llmB = new LlmSettingsStore(db, CH_B);
+
+      // Same accountId & same KOOK user can coexist and bind independently in chA & chB
+      rosterA.upsertPlayer({ accountId: 'acc-alice', pubgName: 'Alice', displayName: 'A阿丽' });
+      rosterB.upsertPlayer({ accountId: 'acc-alice', pubgName: 'Alice', displayName: 'B丽姐' });
+      rosterB.upsertPlayer({ accountId: 'acc-bob', pubgName: 'Bob' });
+
+      expect(rosterA.bindKookUser('acc-alice', 'kook-shared').ok).toBe(true);
+      expect(rosterB.bindKookUser('acc-alice', 'kook-shared').ok).toBe(true);
+      expect(rosterA.findByKookUserId('kook-shared')?.displayName).toBe('A阿丽');
+      expect(rosterB.findByKookUserId('kook-shared')?.displayName).toBe('B丽姐');
+
+      // Mode A sync in chA must NOT deactivate players in chB
+      const syncA = rosterA.syncDeclarativeModeA([
+        { accountId: 'acc-charlie', pubgName: 'Charlie' },
+      ]);
+      expect(syncA.deactivatedCount).toBe(1);
+      expect(rosterA.listActive().map((p) => p.accountId)).toEqual(['acc-charlie']);
+      expect(rosterB.listActive().map((p) => p.accountId)).toEqual(['acc-alice', 'acc-bob']);
+
+      // Mode B seed flag is independent per channel
+      expect(rosterA.seedOnceModeB([]).seeded).toBe(true);
+      expect(rosterA.isInitialSeedCompleted()).toBe(true);
+      expect(rosterB.isInitialSeedCompleted()).toBe(false);
+
+      // Unbinding in chA must not affect chB
+      expect(rosterB.findByKookUserId('kook-shared')?.accountId).toBe('acc-alice');
+      expect(rosterA.unbindKookUser('kook-shared')).toBe(true);
+      expect(rosterB.findByKookUserId('kook-shared')?.accountId).toBe('acc-alice');
+
+      // Same matchId independently baselined / pushed / paused / recovered
+      expect(matchA.baselineMatches(['shared-match'])).toBe(1);
+      expect(matchA.isMatchFullyDone('shared-match')).toBe(true);
+      expect(matchB.isMatchFullyDone('shared-match')).toBe(false);
+      expect(matchB.claimRosterMatch('shared-match', 'roster-1')).toBe(true);
+      matchB.markPushed('shared-match', 'roster-1');
+      expect(matchB.getStats().pushedCount).toBe(1);
+      expect(matchA.getStats().pushedCount).toBe(0);
+
+      matchA.setAutoPushPaused(true);
+      expect(matchA.isAutoPushPaused()).toBe(true);
+      expect(matchB.isAutoPushPaused()).toBe(false);
+
+      // Daily stats & watermarks isolated
+      dailyA.recordMatchPlayerStats([
+        makeDailyRecord({ matchId: 'shared-match', accountId: 'acc-alice', displayName: 'A阿丽', kills: 2 }),
+      ]);
+      dailyB.recordMatchPlayerStats([
+        makeDailyRecord({ matchId: 'shared-match', accountId: 'acc-alice', displayName: 'B丽姐', kills: 9 }),
+      ]);
+      expect(dailyA.listByGamingDate('2026-12-15')[0]).toMatchObject({ displayName: 'A阿丽', kills: 2 });
+      expect(dailyB.listByGamingDate('2026-12-15')[0]).toMatchObject({ displayName: 'B丽姐', kills: 9 });
+      dailyA.markDailySummarySent('2026-12-15', Date.parse('2026-12-15T12:22:00.000Z'));
+      expect(dailyA.hasUnsummarizedMatches('2026-12-15')).toBe(false);
+      expect(dailyB.hasUnsummarizedMatches('2026-12-15')).toBe(true);
+
+      // LLM overrides isolated
+      llmA.setScopeOverride('daily');
+      llmA.setStyleOverride('roast');
+      llmB.setScopeOverride('match');
+      expect(llmA.getEffectiveSettings({ scope: 'both', style: 'balanced' })).toMatchObject({
+        scope: 'daily',
+        style: 'roast',
+      });
+      expect(llmB.getEffectiveSettings({ scope: 'both', style: 'balanced' })).toMatchObject({
+        scope: 'match',
+        style: 'balanced',
+      });
+      llmA.clearOverrides();
+      expect(llmB.getScopeOverride()).toBe('match');
+
+      // Empty channelId must fail fast across all 4 stores
+      expect(() => new RosterStore(db, '  ')).toThrow(/channelId/);
+      expect(() => new MatchStore(db, '')).toThrow(/channelId/);
+      expect(() => new DailyStatsStore(db, '')).toThrow(/channelId/);
+      expect(() => new LlmSettingsStore(db, '  ')).toThrow(/channelId/);
     });
   });
 });

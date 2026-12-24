@@ -1,5 +1,7 @@
-import type { LlmConfig } from '../config/env.js';
-import type { LlmProviderRuntimeOptions } from './llm-advice-provider.js';
+import type {
+  LlmConfigWithPrivacy,
+  LlmProviderRuntimeOptions,
+} from './llm-advice-provider.js';
 import { LlmDailySummaryReviewProvider } from './llm-daily-summary-provider.js';
 import type {
   AdviceLogger,
@@ -11,7 +13,7 @@ import type {
   DailySummaryReviewResult,
 } from './daily-summary-types.js';
 
-export { LlmDailySummaryReviewProvider, type LlmProviderRuntimeOptions };
+export { LlmDailySummaryReviewProvider, type LlmConfigWithPrivacy, type LlmProviderRuntimeOptions };
 
 export const DAILY_REVIEW_THRESHOLDS = {
   FIREPOWER_MIN_TOTAL_DAMAGE: 400,
@@ -302,7 +304,7 @@ export class ReservedLlmDailySummaryProvider implements DailySummaryReviewProvid
 export function createDailySummaryReviewProvider(
   mode: AdviceMode,
   logger: AdviceLogger,
-  llmConfig?: LlmConfig,
+  llmConfig?: LlmConfigWithPrivacy,
   options?: LlmProviderRuntimeOptions,
 ): DailySummaryReviewProvider {
   switch (mode) {

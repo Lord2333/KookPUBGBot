@@ -3,6 +3,8 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_RETRIES = 3;
 const BASE_BACKOFF_MS = 500;
 const MAX_RETRY_AFTER_MS = 60_000;
+const DEFAULT_MAX_CONCURRENT_REQUESTS = 4;
+const UNIX_TIMESTAMP_THRESHOLD_SEC = 1_000_000_000;
 
 export interface KookRestClientOptions {
   botToken: string;
@@ -10,6 +12,80 @@ export interface KookRestClientOptions {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   sleepMs?: (ms: number) => Promise<void>;
+  maxConcurrentRequests?: number;
+  maxRateLimitWaitMs?: number;
+  nowMs?: () => number;
+}
+
+export interface SendChannelMessageOptions {
+  quoteMsgId?: string;
+  replyMsgId?: string;
+  tempTargetId?: string;
+  type?: 1 | 9 | 10;
+}
+
+export interface SendDirectMessageOptions {
+  type?: 1 | 9 | 10;
+  quoteMsgId?: string;
+  replyMsgId?: string;
+}
+
+export interface KookUserChatSession {
+  chatCode: string;
+  isFriend: boolean;
+  isBlocked: boolean;
+  isTargetBlocked: boolean;
+}
+
+export interface KookGuildRole {
+  roleId: number;
+  name: string;
+  permissions: number;
+}
+
+export interface KookGuildChannelSummary {
+  id: string;
+  name: string;
+  type: number;
+  isCategory: boolean;
+  parentId?: string;
+}
+
+export interface KookGuildView {
+  id: string;
+  name: string;
+  userId: string;
+  defaultChannelId?: string;
+  roles: KookGuildRole[];
+  channels: KookGuildChannelSummary[];
+}
+
+export interface KookPermissionOverwrite {
+  roleId: number;
+  allow: number;
+  deny: number;
+}
+
+export interface KookPermissionUser {
+  userId: string;
+  allow: number;
+  deny: number;
+}
+
+export interface KookChannelView {
+  id: string;
+  guildId: string;
+  name: string;
+  type: number;
+  permissionOverwrites: KookPermissionOverwrite[];
+  permissionUsers: KookPermissionUser[];
+}
+
+export interface KookUserView {
+  id: string;
+  username: string;
+  nickname?: string;
+  roles: number[];
 }
 
 export class KookApiError extends Error {
@@ -46,7 +122,11 @@ function isRetryableHttpStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status <= 599);
 }
 
-function parseRetryAfterMs(headerValue: string | null): number | null {
+function parseRetryAfterMs(
+  headerValue: string | null,
+  nowMs: number,
+  maxWaitMs: number,
+): number | null {
   if (!headerValue) {
     return null;
   }
@@ -57,16 +137,52 @@ function parseRetryAfterMs(headerValue: string | null): number | null {
 
   const seconds = Number(trimmed);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(Math.ceil(seconds * 1000), MAX_RETRY_AFTER_MS);
+    return Math.min(Math.ceil(seconds * 1000), maxWaitMs);
   }
 
   const parsedDate = Date.parse(trimmed);
   if (Number.isFinite(parsedDate)) {
-    const delta = Math.max(0, parsedDate - Date.now());
-    return Math.min(delta, MAX_RETRY_AFTER_MS);
+    const delta = Math.max(0, parsedDate - nowMs);
+    return Math.min(delta, maxWaitMs);
   }
 
   return null;
+}
+
+function parseRateLimitResetMs(
+  headerValue: string | null,
+  nowMs: number,
+  maxWaitMs: number,
+): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const trimmed = headerValue.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  // KOOK documents X-Rate-Limit-Reset as delta seconds, while some gateways emit Unix epoch seconds.
+  const deltaMs =
+    value > UNIX_TIMESTAMP_THRESHOLD_SEC
+      ? Math.max(0, Math.ceil(value * 1000 - nowMs))
+      : Math.ceil(value * 1000);
+  return Math.min(deltaMs, maxWaitMs);
+}
+
+function parseOptionalHeaderNumber(headerValue: string | null): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const trimmed = headerValue.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : null;
 }
 
 function defaultSleepMs(ms: number): Promise<void> {
@@ -82,6 +198,35 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return null;
 }
 
+function asFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  return null;
+}
+
+function asOptionalNonEmptyString(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.length > 0) {
+    return value;
+  }
+  return undefined;
+}
+
+function requireStringField(
+  record: Record<string, unknown> | null,
+  field: string,
+  endpoint: string,
+): string {
+  const value = record?.[field];
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new KookApiError(
+      `KOOK API ${endpoint} succeeded (code=0) but returned missing data.${field}`,
+      { endpoint, code: 0 },
+    );
+  }
+  return value;
+}
+
 function isTimeoutOrAbortError(err: unknown): boolean {
   return err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
 }
@@ -92,6 +237,13 @@ export class KookRestClient {
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly sleepMs: (ms: number) => Promise<void>;
+  private readonly maxConcurrentRequests: number;
+  private readonly maxRateLimitWaitMs: number;
+  private readonly nowMs: () => number;
+
+  private activeRequests = 0;
+  private readonly slotWaiters: Array<() => void> = [];
+  private rateLimitBlockedUntilMs = 0;
 
   constructor(options: KookRestClientOptions) {
     const token = options.botToken.trim();
@@ -104,11 +256,29 @@ export class KookRestClient {
       throw new RangeError(`KookRestClient timeoutMs must be >= 1, got ${timeoutMs}`);
     }
 
+    const maxConcurrentRequests =
+      options.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS;
+    if (!Number.isInteger(maxConcurrentRequests) || maxConcurrentRequests < 1) {
+      throw new RangeError(
+        `KookRestClient maxConcurrentRequests must be a positive integer, got ${maxConcurrentRequests}`,
+      );
+    }
+
+    const maxRateLimitWaitMs = options.maxRateLimitWaitMs ?? MAX_RETRY_AFTER_MS;
+    if (!Number.isFinite(maxRateLimitWaitMs) || maxRateLimitWaitMs < 0) {
+      throw new RangeError(
+        `KookRestClient maxRateLimitWaitMs must be >= 0, got ${maxRateLimitWaitMs}`,
+      );
+    }
+
     this.botToken = token;
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
     this.timeoutMs = timeoutMs;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.sleepMs = options.sleepMs ?? defaultSleepMs;
+    this.maxConcurrentRequests = maxConcurrentRequests;
+    this.maxRateLimitWaitMs = maxRateLimitWaitMs;
+    this.nowMs = options.nowMs ?? (() => Date.now());
   }
 
   async uploadAsset(png: Buffer, filename: string): Promise<string> {
@@ -127,57 +297,239 @@ export class KookRestClient {
       };
     });
 
-    const url = asRecord(data)?.url;
-    if (typeof url !== 'string' || url.length === 0) {
-      throw new KookApiError(
-        `KOOK API ${endpoint} succeeded (code=0) but returned missing data.url`,
-        { endpoint, code: 0 },
-      );
-    }
-    return url;
+    return requireStringField(asRecord(data), 'url', endpoint);
   }
 
   async sendChannelImage(channelId: string, imageUrl: string): Promise<{ msgId: string }> {
     const endpoint = '/api/v3/message/create';
-    const payload = JSON.stringify({
+    const data = await this.postJson(endpoint, {
       type: 2,
       target_id: channelId,
       content: imageUrl,
     });
-
-    const data = await this.requestJson(endpoint, () => ({
-      method: 'POST',
-      headers: {
-        Authorization: `Bot ${this.botToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: payload,
-    }));
-
-    const msgId = asRecord(data)?.msg_id;
-    if (typeof msgId !== 'string' || msgId.length === 0) {
-      throw new KookApiError(
-        `KOOK API ${endpoint} succeeded (code=0) but returned missing data.msg_id`,
-        { endpoint, code: 0 },
-      );
-    }
-    return { msgId };
+    return { msgId: requireStringField(asRecord(data), 'msg_id', endpoint) };
   }
 
   async sendChannelMessage(
     channelId: string,
     content: string,
-    quoteMsgId?: string,
+    options?: string | SendChannelMessageOptions,
   ): Promise<{ msgId: string }> {
     const endpoint = '/api/v3/message/create';
-    const payload = JSON.stringify({
-      type: 9,
+    const resolvedOptions: SendChannelMessageOptions =
+      typeof options === 'string' ? { quoteMsgId: options } : (options ?? {});
+
+    const body: Record<string, unknown> = {
+      type: resolvedOptions.type ?? 9,
       target_id: channelId,
       content,
-      ...(quoteMsgId ? { quote: quoteMsgId } : {}),
-    });
+    };
+    if (resolvedOptions.quoteMsgId) {
+      body.quote = resolvedOptions.quoteMsgId;
+    }
+    if (resolvedOptions.replyMsgId) {
+      body.reply_msg_id = resolvedOptions.replyMsgId;
+    }
+    if (resolvedOptions.tempTargetId) {
+      body.temp_target_id = resolvedOptions.tempTargetId;
+    }
 
-    const data = await this.requestJson(endpoint, () => ({
+    const data = await this.postJson(endpoint, body);
+    return { msgId: requireStringField(asRecord(data), 'msg_id', endpoint) };
+  }
+
+  async deleteChannelMessage(msgId: string): Promise<void> {
+    const endpoint = '/api/v3/message/delete';
+    await this.postJson(endpoint, { msg_id: msgId });
+  }
+
+  async createUserChat(targetUserId: string): Promise<KookUserChatSession> {
+    const endpoint = '/api/v3/user-chat/create';
+    const data = await this.postJson(endpoint, { target_id: targetUserId });
+    const record = asRecord(data);
+    return {
+      chatCode: requireStringField(record, 'code', endpoint),
+      isFriend: Boolean(record?.is_friend),
+      isBlocked: Boolean(record?.is_blocked),
+      isTargetBlocked: Boolean(record?.is_target_blocked),
+    };
+  }
+
+  async sendDirectMessage(
+    chatCode: string,
+    content: string,
+    options?: SendDirectMessageOptions,
+  ): Promise<{ msgId: string }> {
+    const trimmedChatCode = chatCode.trim();
+    if (trimmedChatCode.length === 0) {
+      throw new Error('KookRestClient sendDirectMessage requires a non-empty chatCode');
+    }
+
+    const endpoint = '/api/v3/direct-message/create';
+    // Always pass chat_code (avoids kaiheila/api-docs#195) and default type to 9 (KOOK omits -> 1).
+    const body: Record<string, unknown> = {
+      type: options?.type ?? 9,
+      chat_code: trimmedChatCode,
+      content,
+    };
+    if (options?.quoteMsgId) {
+      body.quote = options.quoteMsgId;
+    }
+    if (options?.replyMsgId) {
+      body.reply_msg_id = options.replyMsgId;
+    }
+
+    const data = await this.postJson(endpoint, body);
+    return { msgId: requireStringField(asRecord(data), 'msg_id', endpoint) };
+  }
+
+  async getGuildView(guildId: string): Promise<KookGuildView> {
+    const endpoint = `/api/v3/guild/view?guild_id=${encodeURIComponent(guildId)}`;
+    const record = asRecord(await this.getJson(endpoint));
+
+    const roles: KookGuildRole[] = [];
+    if (Array.isArray(record?.roles)) {
+      for (const rawRole of record.roles) {
+        const role = asRecord(rawRole);
+        const roleId = asFiniteNumber(role?.role_id);
+        if (!role || roleId === null) {
+          continue;
+        }
+        roles.push({
+          roleId,
+          name: typeof role.name === 'string' ? role.name : '',
+          permissions: asFiniteNumber(role.permissions) ?? 0,
+        });
+      }
+    }
+
+    const channels: KookGuildChannelSummary[] = [];
+    if (Array.isArray(record?.channels)) {
+      for (const rawChannel of record.channels) {
+        const ch = asRecord(rawChannel);
+        const id = asOptionalNonEmptyString(ch?.id);
+        if (!ch || !id) {
+          continue;
+        }
+        const parentId = asOptionalNonEmptyString(ch.parent_id);
+        channels.push({
+          id,
+          name: typeof ch.name === 'string' ? ch.name : '',
+          type: asFiniteNumber(ch.type) ?? 0,
+          isCategory: Boolean(ch.is_category),
+          ...(parentId !== undefined ? { parentId } : {}),
+        });
+      }
+    }
+
+    const defaultChannelId = asOptionalNonEmptyString(record?.default_channel_id);
+    return {
+      id: requireStringField(record, 'id', endpoint),
+      name: typeof record?.name === 'string' ? record.name : '',
+      userId: requireStringField(record, 'user_id', endpoint),
+      ...(defaultChannelId !== undefined ? { defaultChannelId } : {}),
+      roles,
+      channels,
+    };
+  }
+
+  async getChannelView(channelId: string): Promise<KookChannelView> {
+    const endpoint = `/api/v3/channel/view?target_id=${encodeURIComponent(channelId)}`;
+    const record = asRecord(await this.getJson(endpoint));
+
+    const permissionOverwrites: KookPermissionOverwrite[] = [];
+    if (Array.isArray(record?.permission_overwrites)) {
+      for (const rawOverwrite of record.permission_overwrites) {
+        const ow = asRecord(rawOverwrite);
+        const roleId = asFiniteNumber(ow?.role_id);
+        if (!ow || roleId === null) {
+          continue;
+        }
+        permissionOverwrites.push({
+          roleId,
+          allow: asFiniteNumber(ow.allow) ?? 0,
+          deny: asFiniteNumber(ow.deny) ?? 0,
+        });
+      }
+    }
+
+    const permissionUsers: KookPermissionUser[] = [];
+    if (Array.isArray(record?.permission_users)) {
+      for (const rawEntry of record.permission_users) {
+        const entry = asRecord(rawEntry);
+        if (!entry) {
+          continue;
+        }
+        // Real KOOK API nests user info as `{ user: { id }, allow, deny }`; tolerate flat `user_id`.
+        const nestedUser = asRecord(entry.user);
+        const rawUserId =
+          typeof nestedUser?.id === 'string' && nestedUser.id.trim().length > 0
+            ? nestedUser.id.trim()
+            : typeof entry.user_id === 'string' && entry.user_id.trim().length > 0
+              ? entry.user_id.trim()
+              : null;
+        if (!rawUserId) {
+          continue;
+        }
+        permissionUsers.push({
+          userId: rawUserId,
+          allow: asFiniteNumber(entry.allow) ?? 0,
+          deny: asFiniteNumber(entry.deny) ?? 0,
+        });
+      }
+    }
+
+    return {
+      id: requireStringField(record, 'id', endpoint),
+      guildId: requireStringField(record, 'guild_id', endpoint),
+      name: typeof record?.name === 'string' ? record.name : '',
+      type: asFiniteNumber(record?.type) ?? 0,
+      permissionOverwrites,
+      permissionUsers,
+    };
+  }
+
+  async getUserView(userId: string, guildId: string): Promise<KookUserView> {
+    const endpoint = `/api/v3/user/view?user_id=${encodeURIComponent(userId)}&guild_id=${encodeURIComponent(guildId)}`;
+    const record = asRecord(await this.getJson(endpoint));
+
+    const roles: number[] = [];
+    if (Array.isArray(record?.roles)) {
+      for (const rawRoleId of record.roles) {
+        const roleId = asFiniteNumber(rawRoleId);
+        if (roleId !== null) {
+          roles.push(roleId);
+        }
+      }
+    }
+
+    const nickname = asOptionalNonEmptyString(record?.nickname);
+    return {
+      id: requireStringField(record, 'id', endpoint),
+      username: typeof record?.username === 'string' ? record.username : '',
+      ...(nickname !== undefined ? { nickname } : {}),
+      roles,
+    };
+  }
+
+  async getGatewayUrl(): Promise<string> {
+    const endpoint = '/api/v3/gateway/index?compress=0';
+    const data = await this.getJson(endpoint);
+    return requireStringField(asRecord(data), 'url', endpoint);
+  }
+
+  private getJson(endpoint: string): Promise<unknown> {
+    return this.requestJson(endpoint, () => ({
+      method: 'GET',
+      headers: {
+        Authorization: `Bot ${this.botToken}`,
+      },
+    }));
+  }
+
+  private postJson(endpoint: string, body: Record<string, unknown>): Promise<unknown> {
+    const payload = JSON.stringify(body);
+    return this.requestJson(endpoint, () => ({
       method: 'POST',
       headers: {
         Authorization: `Bot ${this.botToken}`,
@@ -185,34 +537,81 @@ export class KookRestClient {
       },
       body: payload,
     }));
-
-    const msgId = asRecord(data)?.msg_id;
-    if (typeof msgId !== 'string' || msgId.length === 0) {
-      throw new KookApiError(
-        `KOOK API ${endpoint} succeeded (code=0) but returned missing data.msg_id`,
-        { endpoint, code: 0 },
-      );
-    }
-    return { msgId };
   }
 
-  async getGatewayUrl(): Promise<string> {
-    const endpoint = '/api/v3/gateway/index?compress=0';
-    const data = await this.requestJson(endpoint, () => ({
-      method: 'GET',
-      headers: {
-        Authorization: `Bot ${this.botToken}`,
-      },
-    }));
+  private async acquireSlot(): Promise<void> {
+    if (this.activeRequests < this.maxConcurrentRequests) {
+      this.activeRequests += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.slotWaiters.push(resolve);
+    });
+  }
 
-    const url = asRecord(data)?.url;
-    if (typeof url !== 'string' || url.length === 0) {
-      throw new KookApiError(
-        `KOOK API ${endpoint} succeeded (code=0) but returned missing data.url`,
-        { endpoint, code: 0 },
+  private releaseSlot(): void {
+    const next = this.slotWaiters.shift();
+    if (next) {
+      // Hand the active slot straight to the next waiter to preserve concurrency cap atomically.
+      next();
+      return;
+    }
+    this.activeRequests = Math.max(0, this.activeRequests - 1);
+  }
+
+  private getRemainingRateLimitWaitMs(): number {
+    if (this.rateLimitBlockedUntilMs <= 0) {
+      return 0;
+    }
+    const remaining = this.rateLimitBlockedUntilMs - this.nowMs();
+    if (remaining <= 0) {
+      this.rateLimitBlockedUntilMs = 0;
+      return 0;
+    }
+    return Math.min(remaining, this.maxRateLimitWaitMs);
+  }
+
+  private async waitForRateLimit(): Promise<void> {
+    while (true) {
+      const target = this.rateLimitBlockedUntilMs;
+      const waitMs = this.getRemainingRateLimitWaitMs();
+      if (waitMs <= 0) {
+        return;
+      }
+      await this.sleepMs(waitMs);
+      if (this.rateLimitBlockedUntilMs <= target) {
+        this.rateLimitBlockedUntilMs = 0;
+      }
+    }
+  }
+
+  private async sleepWithRateLimitBlock(delayMs: number): Promise<void> {
+    const target = this.nowMs() + delayMs;
+    if (target > this.rateLimitBlockedUntilMs) {
+      this.rateLimitBlockedUntilMs = target;
+    }
+    await this.sleepMs(delayMs);
+    if (this.rateLimitBlockedUntilMs <= target) {
+      this.rateLimitBlockedUntilMs = 0;
+    }
+  }
+
+  private recordRateLimitHeaders(headers: Headers): void {
+    const remaining = parseOptionalHeaderNumber(headers.get('x-rate-limit-remaining'));
+    if (remaining === null || remaining > 0) {
+      return;
+    }
+    const resetWaitMs = parseRateLimitResetMs(
+      headers.get('x-rate-limit-reset'),
+      this.nowMs(),
+      this.maxRateLimitWaitMs,
+    );
+    if (resetWaitMs !== null && resetWaitMs > 0) {
+      this.rateLimitBlockedUntilMs = Math.max(
+        this.rateLimitBlockedUntilMs,
+        this.nowMs() + resetWaitMs,
       );
     }
-    return url;
   }
 
   private async requestJson(endpoint: string, buildInit: () => RequestInit): Promise<unknown> {
@@ -220,6 +619,16 @@ export class KookRestClient {
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       let response: Response;
+      while (true) {
+        await this.waitForRateLimit();
+        await this.acquireSlot();
+        if (this.getRemainingRateLimitWaitMs() > 0) {
+          this.releaseSlot();
+          continue;
+        }
+        break;
+      }
+
       try {
         const fetchFn = this.fetchImpl;
         const init: RequestInit = {
@@ -228,6 +637,7 @@ export class KookRestClient {
         };
         response = await fetchFn(url, init);
       } catch (err) {
+        this.releaseSlot();
         if (attempt < MAX_RETRIES) {
           await this.sleepMs(BASE_BACKOFF_MS * 2 ** attempt);
           continue;
@@ -235,19 +645,51 @@ export class KookRestClient {
         throw err;
       }
 
+      if (response.status !== 429) {
+        this.recordRateLimitHeaders(response.headers);
+      }
+
       if (!response.ok) {
-        if (isRetryableHttpStatus(response.status) && attempt < MAX_RETRIES) {
-          const retryAfterMs =
-            response.status === 429
-              ? parseRetryAfterMs(response.headers.get('retry-after'))
-              : null;
-          const delayMs = retryAfterMs ?? BASE_BACKOFF_MS * 2 ** attempt;
+        if (response.status === 429) {
+          const now = this.nowMs();
+          const headerDelayMs =
+            parseRetryAfterMs(
+              response.headers.get('retry-after'),
+              now,
+              this.maxRateLimitWaitMs,
+            ) ??
+            parseRateLimitResetMs(
+              response.headers.get('x-rate-limit-reset'),
+              now,
+              this.maxRateLimitWaitMs,
+            );
+          if (attempt < MAX_RETRIES) {
+            const delayMs =
+              headerDelayMs ?? Math.min(BASE_BACKOFF_MS * 2 ** attempt, this.maxRateLimitWaitMs);
+            await response.body?.cancel().catch(() => {});
+            this.releaseSlot();
+            await this.sleepWithRateLimitBlock(delayMs);
+            continue;
+          }
+          if (headerDelayMs !== null && headerDelayMs > 0) {
+            this.rateLimitBlockedUntilMs = Math.max(
+              this.rateLimitBlockedUntilMs,
+              now + headerDelayMs,
+            );
+          }
+        } else if (isRetryableHttpStatus(response.status) && attempt < MAX_RETRIES) {
           await response.body?.cancel().catch(() => {});
-          await this.sleepMs(delayMs);
+          this.releaseSlot();
+          await this.sleepMs(BASE_BACKOFF_MS * 2 ** attempt);
           continue;
         }
 
-        const bodyText = await response.text().catch(() => '');
+        let bodyText = '';
+        try {
+          bodyText = await response.text().catch(() => '');
+        } finally {
+          this.releaseSlot();
+        }
         const detail = bodyText.trim().slice(0, 200);
         throw new KookApiError(
           `KOOK API ${endpoint} failed with HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
@@ -256,21 +698,30 @@ export class KookRestClient {
       }
 
       let rawBody: unknown;
+      let shouldRetryJsonTimeout = false;
       try {
         rawBody = await response.json();
       } catch (err) {
         if (isTimeoutOrAbortError(err)) {
           if (attempt < MAX_RETRIES) {
-            await this.sleepMs(BASE_BACKOFF_MS * 2 ** attempt);
-            continue;
+            shouldRetryJsonTimeout = true;
+          } else {
+            throw err;
           }
-          throw err;
+        } else {
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new KookApiError(
+            `KOOK API ${endpoint} returned invalid JSON (${reason})`,
+            { endpoint, status: response.status },
+          );
         }
-        const reason = err instanceof Error ? err.message : String(err);
-        throw new KookApiError(
-          `KOOK API ${endpoint} returned invalid JSON (${reason})`,
-          { endpoint, status: response.status },
-        );
+      } finally {
+        this.releaseSlot();
+      }
+
+      if (shouldRetryJsonTimeout) {
+        await this.sleepMs(BASE_BACKOFF_MS * 2 ** attempt);
+        continue;
       }
 
       const envelope = asRecord(rawBody) as KookApiEnvelope | null;

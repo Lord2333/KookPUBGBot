@@ -1,3 +1,5 @@
+import type { LlmCircuitBreakerState } from '../advice/llm-circuit-breaker.js';
+import type { ChannelSource } from '../config/channels-config.js';
 import type { AppConfig, LlmScope, LlmStyle } from '../config/env.js';
 import type { DailySummaryService } from '../pipeline/daily-summary.js';
 import type { MatchProcessor } from '../pipeline/match-processor.js';
@@ -18,14 +20,41 @@ import type { LlmSettingsStore } from '../storage/llm-settings-store.js';
 import type { MatchStore } from '../storage/match-store.js';
 import type { RosterStore, TrackedPlayer } from '../storage/roster-store.js';
 import { formatDisplayVersion } from '../version/version.js';
-import { KookApiError, type KookRestClient } from './rest-client.js';
+import type {
+  ChannelHealthSnapshot,
+  ChannelHealthStatus,
+  ChannelManagerLike,
+  ChannelRuntimeLike,
+  GlobalHealthChannelSummary,
+  GlobalHealthSummary,
+  OnboardingWizard,
+} from './onboarding-wizard.js';
+import {
+  KookApiError,
+  type KookRestClient,
+  type SendChannelMessageOptions,
+} from './rest-client.js';
 import type { KookEventPayload, LoggerLike } from './ws-client.js';
+
+export type {
+  ChannelHealthSnapshot,
+  ChannelHealthStatus,
+  ChannelManagerLike,
+  ChannelRuntimeLike,
+  GlobalHealthChannelSummary,
+  GlobalHealthSummary,
+};
 
 export type KookCommandHandlerConfig = Pick<
   AppConfig,
   'kookChannelId' | 'pubgPlatform' | 'adminKookIds' | 'interactionMode' | 'adviceMode'
 > & {
   timezone?: string;
+  source?: ChannelSource;
+  superAdminKookIds?: readonly string[];
+  pubgKeyFingerprint?: string;
+  getLlmCircuitState?: () => LlmCircuitBreakerState | undefined;
+  resetHealthError?: () => void;
   llm?: {
     model: string;
     scope: LlmScope;
@@ -54,7 +83,9 @@ export interface KookCommandHandlerOptions {
   pubgClient: Pick<PubgClient, 'fetchPlayersByNames' | 'fetchPlayersByIds'> & {
     checkApiStatus?: (timeoutMs?: number) => Promise<PubgApiHealthResult>;
   };
-  kookClient: Pick<KookRestClient, 'sendChannelMessage'>;
+  kookClient: Pick<KookRestClient, 'sendChannelMessage'> & {
+    deleteChannelMessage?: (msgId: string) => Promise<void>;
+  };
   matchProcessor: Pick<MatchProcessor, 'processMatch'>;
   dailySummaryService?: Pick<DailySummaryService, 'pushDailySummary'>;
   poller: Pick<MatchPoller, 'bootstrapPlayerMatches'> & {
@@ -66,6 +97,55 @@ export interface KookCommandHandlerOptions {
   startedAtMs?: () => number | null;
   nowMs?: () => number;
   appVersion?: string;
+  isUserAwaitingKey?: (userId: string) => boolean;
+}
+
+export interface MultiChannelCommandRouterOptions {
+  channelManager: ChannelManagerLike;
+  restClient: Pick<KookRestClient, 'sendChannelMessage' | 'deleteChannelMessage'>;
+  onboardingWizard?: Pick<
+    OnboardingWizard,
+    | 'handleGuildJoined'
+    | 'handleSetupCommand'
+    | 'handleDirectMessage'
+    | 'handleButtonClick'
+    | 'handleAdminCommand'
+    | 'isUserAwaitingKey'
+  >;
+  superAdminKookIds?: readonly string[];
+  logger?: LoggerLike;
+  startedAtMs?: () => number | null;
+  nowMs?: () => number;
+  appVersion?: string;
+}
+
+export type KeyLeakDetectionReason = 'pubg_key_subcommand' | 'pubg_secret_token' | 'wizard_bare_secret';
+
+export const PUBLIC_KEY_LEAK_WARNING =
+  '⚠️ **安全警告**：请勿在公共频道发送 API Key！请立即前往对应平台**吊销并轮换**刚刚暴露的密钥，配置请在与我的**私聊窗口**内完成。';
+
+const KEY_LIKE_SUBCOMMAND_RE = /^(?:set-key|setkey|apikey|key)$/i;
+const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/;
+const SK_TOKEN_RE = /\bsk-[A-Za-z0-9_-]{16,}/;
+
+export function detectPublicKeyLeak(
+  content: string,
+  isUserAwaitingKey: boolean,
+): KeyLeakDetectionReason | null {
+  const hasSecretToken = JWT_TOKEN_RE.test(content) || SK_TOKEN_RE.test(content);
+  const parsed = parseCommand(content);
+  if (parsed) {
+    if (KEY_LIKE_SUBCOMMAND_RE.test(parsed.subcommand)) {
+      return 'pubg_key_subcommand';
+    }
+    if (hasSecretToken) {
+      return 'pubg_secret_token';
+    }
+  }
+  if (isUserAwaitingKey && hasSecretToken) {
+    return 'wizard_bare_secret';
+  }
+  return null;
 }
 
 interface ParsedCommand {
@@ -331,6 +411,7 @@ export class KookCommandHandler {
   private readonly startedAtMs: () => number | null;
   private readonly fallbackStartedAtMs: number;
   private readonly appVersion?: string;
+  private readonly isUserAwaitingKey?: (userId: string) => boolean;
 
   constructor(options: KookCommandHandlerOptions) {
     this.rosterStore = options.rosterStore;
@@ -347,9 +428,22 @@ export class KookCommandHandler {
     this.fallbackStartedAtMs = this.nowMs();
     this.startedAtMs = options.startedAtMs ?? (() => this.fallbackStartedAtMs);
     this.appVersion = options.appVersion;
+    this.isUserAwaitingKey = options.isUserAwaitingKey;
   }
 
   async handleEvent(event: KookEventPayload): Promise<void> {
+    if (this.isEligibleGroupMessage(event)) {
+      const authorId = event.author_id.trim();
+      const leakReason = detectPublicKeyLeak(
+        event.content,
+        this.isUserAwaitingKey?.(authorId) ?? false,
+      );
+      if (leakReason !== null) {
+        await handlePublicKeyLeak(this.kookClient, event, authorId, leakReason, this.logger);
+        return;
+      }
+    }
+
     if (!this.shouldHandleEvent(event)) {
       return;
     }
@@ -373,11 +467,11 @@ export class KookCommandHandler {
         },
         'Failed to handle KOOK !pubg command',
       );
-      await this.replySafely(event, formatUserFacingError(err), 'error_reply');
+      await this.replySafely(event, formatUserFacingError(err), 'error_reply', 'reply');
     }
   }
 
-  private shouldHandleEvent(event: KookEventPayload): boolean {
+  private isEligibleGroupMessage(event: KookEventPayload): boolean {
     if (event.channel_type !== 'GROUP') {
       return false;
     }
@@ -385,9 +479,6 @@ export class KookCommandHandler {
       return false;
     }
     if (event.type !== 1 && event.type !== 9) {
-      return false;
-    }
-    if (event.target_id !== this.config.kookChannelId) {
       return false;
     }
     if (typeof event.author_id !== 'string' || event.author_id.trim().length === 0) {
@@ -399,7 +490,23 @@ export class KookCommandHandler {
     return true;
   }
 
+  private shouldHandleEvent(event: KookEventPayload): boolean {
+    if (!this.isEligibleGroupMessage(event)) {
+      return false;
+    }
+    if (
+      this.config.kookChannelId !== undefined &&
+      event.target_id !== this.config.kookChannelId
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   private isAdminAllowed(authorId: string): boolean {
+    if (this.config.superAdminKookIds?.includes(authorId)) {
+      return true;
+    }
     if (this.config.adminKookIds.length === 0) {
       return true;
     }
@@ -457,6 +564,7 @@ export class KookCommandHandler {
           event,
           `未知指令「${escapeKMarkdown(parsed.subcommand)}」，请使用 \`!pubg help\` 查看可用指令。`,
           'unknown_command',
+          'temp',
         );
     }
   }
@@ -464,7 +572,7 @@ export class KookCommandHandler {
   private async handleAdd(event: KookEventPayload, argsRaw: string): Promise<void> {
     const parsedArgs = parseNameAndAlias(argsRaw);
     if (!parsedArgs) {
-      await this.replySafely(event, '用法：`!pubg add <PUBG_ID> [备注名]`', 'add_usage');
+      await this.replySafely(event, '用法：`!pubg add <PUBG_ID> [备注名]`', 'add_usage', 'temp');
       return;
     }
 
@@ -513,7 +621,7 @@ export class KookCommandHandler {
   ): Promise<void> {
     const parsedArgs = parseNameAndAlias(argsRaw);
     if (!parsedArgs) {
-      await this.replySafely(event, '用法：`!pubg bind <PUBG_ID> [备注名]`', 'bind_usage');
+      await this.replySafely(event, '用法：`!pubg bind <PUBG_ID> [备注名]`', 'bind_usage', 'temp');
       return;
     }
 
@@ -680,13 +788,18 @@ export class KookCommandHandler {
     argsRaw: string,
   ): Promise<void> {
     if (!this.isAdminAllowed(authorId)) {
-      await this.replySafely(event, '权限不足：`!pubg remove` 仅限管理员使用。', 'remove_denied');
+      await this.replySafely(
+        event,
+        '权限不足：`!pubg remove` 仅限管理员使用。',
+        'remove_denied',
+        'temp',
+      );
       return;
     }
 
     const pubgName = parseFirstToken(argsRaw);
     if (!pubgName) {
-      await this.replySafely(event, '用法：`!pubg remove <PUBG_ID>`', 'remove_usage');
+      await this.replySafely(event, '用法：`!pubg remove <PUBG_ID>`', 'remove_usage', 'temp');
       return;
     }
 
@@ -870,7 +983,12 @@ export class KookCommandHandler {
 
   private async handlePause(event: KookEventPayload, authorId: string): Promise<void> {
     if (!this.isAdminAllowed(authorId)) {
-      await this.replySafely(event, '权限不足：`!pubg pause` 仅限管理员使用。', 'pause_denied');
+      await this.replySafely(
+        event,
+        '权限不足：`!pubg pause` 仅限管理员使用。',
+        'pause_denied',
+        'temp',
+      );
       return;
     }
 
@@ -885,12 +1003,18 @@ export class KookCommandHandler {
 
   private async handleResume(event: KookEventPayload, authorId: string): Promise<void> {
     if (!this.isAdminAllowed(authorId)) {
-      await this.replySafely(event, '权限不足：`!pubg resume` 仅限管理员使用。', 'resume_denied');
+      await this.replySafely(
+        event,
+        '权限不足：`!pubg resume` 仅限管理员使用。',
+        'resume_denied',
+        'temp',
+      );
       return;
     }
 
     const wasPaused = this.matchStore.isAutoPushPaused();
     this.matchStore.setAutoPushPaused(false);
+    this.config.resetHealthError?.();
 
     const text = wasPaused ? '已恢复自动战绩推送。' : '自动推送已在运行中，无需重复恢复。';
     await this.replySafely(event, text, 'resume_ok');
@@ -937,6 +1061,13 @@ export class KookCommandHandler {
 
     const versionBadge = this.appVersion ? ` \`${formatDisplayVersion(this.appVersion)}\`` : '';
 
+    const sourceLine = this.config.source
+      ? `- **配置来源**：\`${this.config.source}\``
+      : null;
+    const keyFpLine = this.config.pubgKeyFingerprint
+      ? `- **PUBG Key 指纹**：\`fp:${escapeKMarkdown(this.config.pubgKeyFingerprint)}\``
+      : null;
+
     let adviceLine = `- **复盘建议模式**：\`${this.config.adviceMode}\``;
     if (this.config.adviceMode === 'llm' && this.config.llm) {
       const effective = this.llmSettingsStore
@@ -950,14 +1081,18 @@ export class KookCommandHandler {
             scopeSource: 'env' as const,
             styleSource: 'env' as const,
           };
-      adviceLine = `- **复盘建议模式**：\`${this.config.adviceMode}\`（模型 \`${escapeKMarkdown(this.config.llm.model)}\` · 范围：${LLM_SCOPE_LABELS[effective.scope]} \`${effective.scope}\` · 风格：${LLM_STYLE_LABELS[effective.style]} \`${effective.style}\`）`;
+      const circuitState = this.config.getLlmCircuitState?.();
+      const circuitNote = circuitState ? ` · 熔断器：\`${circuitState}\`` : '';
+      adviceLine = `- **复盘建议模式**：\`${this.config.adviceMode}\`（模型 \`${escapeKMarkdown(this.config.llm.model)}\` · 范围：${LLM_SCOPE_LABELS[effective.scope]} \`${effective.scope}\` · 风格：${LLM_STYLE_LABELS[effective.style]} \`${effective.style}\`${circuitNote}）`;
     }
 
     const lines = [
       `**📊 PUBG 战绩机器人运行状态**${versionBadge}`,
       '---',
+      ...(sourceLine ? [sourceLine] : []),
       `- **本次运行时长**：\`${uptimeText}\``,
       pubgApiLine,
+      ...(keyFpLine ? [keyFpLine] : []),
       `- **交互模式**：\`${this.config.interactionMode}\``,
       `- **自动推送**：${paused ? '⏸️ 已暂停' : '🟢 运行中'}`,
       ...(scheduleLine ? [scheduleLine] : []),
@@ -967,7 +1102,7 @@ export class KookCommandHandler {
       `- **上次轮询**：\`${lastPollText}\``,
     ];
 
-    await this.replySafely(event, lines.join('\n'), 'status_ok');
+    await this.replySafely(event, lines.join('\n'), 'status_ok', 'temp');
   }
 
   private async handleAi(
@@ -996,6 +1131,7 @@ export class KookCommandHandler {
             '也可以简写为：`!pubg ai 每日`、`!pubg ai 每局`、`!pubg ai 全部`。',
           ].join('\n'),
           'ai_scope_usage',
+          'temp',
         );
         return;
       }
@@ -1005,6 +1141,7 @@ export class KookCommandHandler {
           event,
           `未识别的点评范围「${escapeKMarkdown(tokens[1]!)}」，可选值：\`both\`（全部 / 每局+每日）、\`match\`（每局）、\`daily\`（每日）。`,
           'ai_scope_invalid',
+          'temp',
         );
         return;
       }
@@ -1024,6 +1161,7 @@ export class KookCommandHandler {
             '也可以简写为：`!pubg ai 专业`、`!pubg ai 平衡`、`!pubg ai 互损`。',
           ].join('\n'),
           'ai_style_usage',
+          'temp',
         );
         return;
       }
@@ -1033,6 +1171,7 @@ export class KookCommandHandler {
           event,
           `未识别的点评风格「${escapeKMarkdown(tokens[1]!)}」，可选值：\`tactical\`（专业战术）、\`balanced\`（平衡风格）、\`roast\`（开黑互损）。`,
           'ai_style_invalid',
+          'temp',
         );
         return;
       }
@@ -1045,7 +1184,7 @@ export class KookCommandHandler {
         return;
       }
       if (tokens.length !== 1) {
-        await this.replySafely(event, '用法：`!pubg ai reset`', 'ai_reset_usage');
+        await this.replySafely(event, '用法：`!pubg ai reset`', 'ai_reset_usage', 'temp');
         return;
       }
       this.llmSettingsStore!.clearOverrides();
@@ -1056,7 +1195,7 @@ export class KookCommandHandler {
       await this.replySafely(
         event,
         [
-          '已清除 AI 热切换覆盖，恢复为 `.env` 默认配置（立即生效）：',
+          '已清除 AI 热切换覆盖，恢复为默认配置（立即生效）：',
           `- **点评范围**：${LLM_SCOPE_LABELS[effective.scope]}（\`${effective.scope}\` · ${formatLlmSourceLabel(effective.scopeSource)}）`,
           `- **点评风格**：${LLM_STYLE_LABELS[effective.style]}（\`${effective.style}\` · ${formatLlmSourceLabel(effective.styleSource)}）`,
         ].join('\n'),
@@ -1092,6 +1231,7 @@ export class KookCommandHandler {
         ...buildAiUsageLines(),
       ].join('\n'),
       'ai_unknown',
+      'temp',
     );
   }
 
@@ -1101,15 +1241,25 @@ export class KookCommandHandler {
         event,
         '权限不足：修改 `!pubg ai` 设置仅限管理员使用。',
         'ai_denied',
+        'temp',
       );
       return false;
     }
 
     if (this.config.adviceMode !== 'llm' || !this.config.llm || !this.llmSettingsStore) {
-      const hint =
-        this.config.adviceMode !== 'llm' || !this.config.llm
-          ? `当前为 \`ADVICE_MODE=${this.config.adviceMode}\`，请先在 \`.env\` 中启用 \`ADVICE_MODE=llm\` 并配置 \`LLM_BASE_URL\`、\`LLM_API_KEY\`、\`LLM_MODEL\` 后再重启使用热切换。`
-          : '当前未挂载 AI 热切换存储，无法动态修改设置。';
+      let hint: string;
+      if (this.config.adviceMode !== 'llm' || !this.config.llm) {
+        if (this.config.source === 'dynamic') {
+          const channelArg = this.config.kookChannelId ? ` ${this.config.kookChannelId}` : '';
+          hint = `当前为 \`ADVICE_MODE=${this.config.adviceMode}\`，请向我发送私信 \`!pubg config${channelArg}\` 在线配置 AI 中转站后再使用热切换。`;
+        } else if (this.config.source === 'file') {
+          hint = `当前为 \`ADVICE_MODE=${this.config.adviceMode}\`，请在宿主机 \`channels.json\` 中为本频道启用 \`adviceMode: "llm"\` 并重载配置后使用热切换。`;
+        } else {
+          hint = `当前为 \`ADVICE_MODE=${this.config.adviceMode}\`，请先在 \`.env\` 中启用 \`ADVICE_MODE=llm\` 并配置 \`LLM_BASE_URL\`、\`LLM_API_KEY\`、\`LLM_MODEL\` 后再重启使用热切换。`;
+        }
+      } else {
+        hint = '当前未挂载 AI 热切换存储，无法动态修改设置。';
+      }
       await this.replySafely(event, hint, 'ai_disabled');
       return false;
     }
@@ -1119,6 +1269,17 @@ export class KookCommandHandler {
 
   private async replyAiStatus(event: KookEventPayload): Promise<void> {
     if (this.config.adviceMode !== 'llm' || !this.config.llm || !this.llmSettingsStore) {
+      let enableLine: string;
+      if (this.config.source === 'dynamic') {
+        const channelArg = this.config.kookChannelId ? ` ${this.config.kookChannelId}` : '';
+        enableLine = `- **启用方式**：请向我发送私信 \`!pubg config${channelArg}\`，在线配置自定义 OpenAI 兼容中转站并立即生效。`;
+      } else if (this.config.source === 'file') {
+        enableLine =
+          '- **启用方式**：请在宿主机 `channels.json` 中为本频道配置 `adviceMode: "llm"` 与 `llm` 块并执行重载。';
+      } else {
+        enableLine =
+          '- **启用方式**：在 `.env` 中配置 `ADVICE_MODE=llm`、`LLM_BASE_URL`、`LLM_API_KEY` 与 `LLM_MODEL` 后重启即可生效。';
+      }
       const lines = [
         '**🤖 AI 复盘点评设置**',
         '---',
@@ -1126,7 +1287,7 @@ export class KookCommandHandler {
         ...(this.config.adviceMode === 'llm' && this.config.llm
           ? [`- **模型**：\`${escapeKMarkdown(this.config.llm.model)}\``]
           : []),
-        '- **启用方式**：在 `.env` 中配置 `ADVICE_MODE=llm`、`LLM_BASE_URL`、`LLM_API_KEY` 与 `LLM_MODEL` 后重启即可生效。',
+        enableLine,
         '- **默认参数**：可选配置 `LLM_SCOPE`（`both`/`match`/`daily`）与 `LLM_STYLE`（`tactical`/`balanced`/`roast`），启用后支持频道热切换。',
       ];
       await this.replySafely(event, lines.join('\n'), 'ai_status_disabled');
@@ -1137,10 +1298,11 @@ export class KookCommandHandler {
       scope: this.config.llm.scope,
       style: this.config.llm.style,
     });
+    const circuitState = this.config.getLlmCircuitState?.();
     const lines = [
       '**🤖 AI 复盘点评设置**',
       '---',
-      `- **当前模式**：\`${this.config.adviceMode}\`（已启用）`,
+      `- **当前模式**：\`${this.config.adviceMode}\`（已启用${circuitState ? ` · 熔断器：\`${circuitState}\`` : ''}）`,
       `- **模型**：\`${escapeKMarkdown(this.config.llm.model)}\``,
       `- **点评范围**：${LLM_SCOPE_LABELS[effective.scope]}（\`${effective.scope}\` · ${formatLlmSourceLabel(effective.scopeSource)}）`,
       `- **点评风格**：${LLM_STYLE_LABELS[effective.style]}（\`${effective.style}\` · ${formatLlmSourceLabel(effective.styleSource)}）`,
@@ -1272,7 +1434,7 @@ export class KookCommandHandler {
       lines.push('注：`remove` / `pause` / `resume` / `ai`（修改操作）仅限管理员执行。');
     }
 
-    await this.replySafely(event, lines.join('\n'), 'help_ok');
+    await this.replySafely(event, lines.join('\n'), 'help_ok', 'temp');
   }
 
   private async fetchPlayerSummaryByName(
@@ -1280,7 +1442,9 @@ export class KookCommandHandler {
     pubgName: string,
   ): Promise<PubgPlayerSummary | null> {
     try {
-      const summaries = await this.pubgClient.fetchPlayersByNames(platform, [pubgName]);
+      const summaries = await this.pubgClient.fetchPlayersByNames(platform, [pubgName], {
+        priority: 'interactive',
+      });
       return findSummaryByName(summaries, pubgName);
     } catch (err) {
       if (err instanceof PubgNotFoundError) {
@@ -1295,7 +1459,9 @@ export class KookCommandHandler {
     accountId: string,
   ): Promise<PubgPlayerSummary | null> {
     try {
-      const summaries = await this.pubgClient.fetchPlayersByIds(platform, [accountId]);
+      const summaries = await this.pubgClient.fetchPlayersByIds(platform, [accountId], {
+        priority: 'interactive',
+      });
       return findSummaryByAccountId(summaries, accountId);
     } catch (err) {
       if (err instanceof PubgNotFoundError) {
@@ -1309,10 +1475,17 @@ export class KookCommandHandler {
     event: KookEventPayload,
     content: string,
     context: string,
+    mode: 'temp' | 'reply' = 'reply',
   ): Promise<boolean> {
-    const quoteMsgId = event.msg_id && event.msg_id.trim().length > 0 ? event.msg_id : undefined;
+    const channelId = this.config.kookChannelId ?? event.target_id;
+    let options: SendChannelMessageOptions | undefined;
+    if (mode === 'temp') {
+      options = { tempTargetId: event.author_id.trim() };
+    } else if (event.msg_id && event.msg_id.trim().length > 0) {
+      options = { replyMsgId: event.msg_id.trim() };
+    }
     try {
-      await this.kookClient.sendChannelMessage(this.config.kookChannelId, content, quoteMsgId);
+      await this.kookClient.sendChannelMessage(channelId, content, options);
       return true;
     } catch (err) {
       this.logger.error(
@@ -1326,5 +1499,192 @@ export class KookCommandHandler {
       );
       return false;
     }
+  }
+}
+
+async function handlePublicKeyLeak(
+  restClient: Pick<KookRestClient, 'sendChannelMessage'> & {
+    deleteChannelMessage?: (msgId: string) => Promise<void>;
+  },
+  event: KookEventPayload,
+  authorId: string,
+  reason: KeyLeakDetectionReason,
+  logger: LoggerLike,
+): Promise<void> {
+  // Never log event.content or any secret material.
+  logger.warn(
+    {
+      channelId: event.target_id,
+      authorId,
+      msgId: event.msg_id,
+      reason,
+    },
+    'Intercepted potential API key leak in public channel',
+  );
+
+  if (event.msg_id && event.msg_id.trim().length > 0 && restClient.deleteChannelMessage) {
+    try {
+      await restClient.deleteChannelMessage(event.msg_id.trim());
+    } catch {
+      // Missing delete permission or already removed must not block the warning.
+    }
+  }
+
+  try {
+    await restClient.sendChannelMessage(event.target_id, PUBLIC_KEY_LEAK_WARNING, {
+      tempTargetId: authorId,
+    });
+  } catch (err) {
+    logger.error(
+      {
+        err,
+        channelId: event.target_id,
+        authorId,
+        msgId: event.msg_id,
+        context: 'key_leak_warning',
+      },
+      'Failed to send public key leak warning',
+    );
+  }
+}
+
+export class MultiChannelCommandRouter {
+  private readonly channelManager: ChannelManagerLike;
+  private readonly restClient: MultiChannelCommandRouterOptions['restClient'];
+  private readonly onboardingWizard?: MultiChannelCommandRouterOptions['onboardingWizard'];
+  private readonly superAdminKookIds: readonly string[];
+  private readonly logger: LoggerLike;
+  private readonly startedAtMs?: () => number | null;
+  private readonly nowMs?: () => number;
+  private readonly appVersion?: string;
+  private readonly handlerCache = new WeakMap<ChannelRuntimeLike, KookCommandHandler>();
+
+  constructor(options: MultiChannelCommandRouterOptions) {
+    this.channelManager = options.channelManager;
+    this.restClient = options.restClient;
+    this.onboardingWizard = options.onboardingWizard;
+    this.superAdminKookIds = options.superAdminKookIds ?? [];
+    this.logger = options.logger ?? NOOP_LOGGER;
+    this.startedAtMs = options.startedAtMs;
+    this.nowMs = options.nowMs;
+    this.appVersion = options.appVersion;
+  }
+
+  async handleEvent(event: KookEventPayload): Promise<void> {
+    if (event.type === 255 && event.extra?.type === 'self_joined_guild') {
+      await this.onboardingWizard?.handleGuildJoined(event);
+      return;
+    }
+
+    if (event.type === 255 && event.extra?.type === 'message_btn_click') {
+      await this.onboardingWizard?.handleButtonClick(event);
+      return;
+    }
+
+    if (event.extra?.author?.bot === true) {
+      return;
+    }
+    if (event.type !== 1 && event.type !== 9) {
+      return;
+    }
+    if (typeof event.author_id !== 'string' || event.author_id.trim().length === 0) {
+      return;
+    }
+    if (typeof event.content !== 'string') {
+      return;
+    }
+
+    const authorId = event.author_id.trim();
+
+    if (event.channel_type === 'PERSON') {
+      const parsed = parseCommand(event.content);
+      if (parsed?.subcommand === 'admin') {
+        await this.onboardingWizard?.handleAdminCommand(event);
+        return;
+      }
+      await this.onboardingWizard?.handleDirectMessage(event);
+      return;
+    }
+
+    if (event.channel_type !== 'GROUP') {
+      return;
+    }
+    if (typeof event.target_id !== 'string' || event.target_id.trim().length === 0) {
+      return;
+    }
+
+    // Key-leak guard executes BEFORE channel registration lookup to protect all guild channels.
+    const isAwaitingKey = this.onboardingWizard?.isUserAwaitingKey(authorId) ?? false;
+    const leakReason = detectPublicKeyLeak(event.content, isAwaitingKey);
+    if (leakReason !== null) {
+      await handlePublicKeyLeak(this.restClient, event, authorId, leakReason, this.logger);
+      return;
+    }
+
+    const parsed = parseCommand(event.content);
+    if (!parsed) {
+      return;
+    }
+
+    if (parsed.subcommand === 'setup') {
+      await this.onboardingWizard?.handleSetupCommand(event);
+      return;
+    }
+
+    const runtime = this.channelManager.getChannel(event.target_id);
+    if (!runtime || runtime.config.interactionMode !== 'interactive') {
+      return;
+    }
+
+    await this.getOrCreateHandler(runtime).handleEvent(event);
+  }
+
+  private getOrCreateHandler(runtime: ChannelRuntimeLike): KookCommandHandler {
+    const cached = this.handlerCache.get(runtime);
+    if (cached) {
+      return cached;
+    }
+
+    const handler = new KookCommandHandler({
+      rosterStore: runtime.rosterStore,
+      matchStore: runtime.matchStore,
+      ...(runtime.llmSettingsStore ? { llmSettingsStore: runtime.llmSettingsStore } : {}),
+      pubgClient: runtime.pubgClient,
+      kookClient: this.restClient,
+      matchProcessor: runtime.matchProcessor,
+      ...(runtime.dailySummaryService
+        ? { dailySummaryService: runtime.dailySummaryService }
+        : {}),
+      poller: runtime.poller,
+      config: {
+        kookChannelId: runtime.channelId,
+        pubgPlatform: runtime.config.pubgPlatform,
+        adminKookIds: runtime.config.adminKookIds,
+        superAdminKookIds: this.superAdminKookIds,
+        interactionMode: runtime.config.interactionMode,
+        adviceMode: runtime.config.adviceMode,
+        source: runtime.config.source,
+        timezone: runtime.config.timezone,
+        pubgKeyFingerprint: runtime.pubgKeyFingerprint,
+        getLlmCircuitState: () => runtime.llmCircuitBreaker?.getState().state,
+        resetHealthError: () => runtime.resetHealthError(),
+        ...(runtime.config.llm
+          ? {
+              llm: {
+                model: runtime.config.llm.model,
+                scope: runtime.config.llm.scope,
+                style: runtime.config.llm.style,
+              },
+            }
+          : {}),
+      },
+      logger: this.logger,
+      ...(this.startedAtMs ? { startedAtMs: this.startedAtMs } : {}),
+      ...(this.nowMs ? { nowMs: this.nowMs } : {}),
+      ...(this.appVersion ? { appVersion: this.appVersion } : {}),
+    });
+
+    this.handlerCache.set(runtime, handler);
+    return handler;
   }
 }

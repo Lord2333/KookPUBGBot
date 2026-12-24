@@ -1,5 +1,6 @@
-import type { PubgClient } from '../pubg/client.js';
+import { PubgApiError, type PubgClient } from '../pubg/client.js';
 import type { PubgPlatform, PubgPlayerSummary } from '../pubg/types.js';
+import { redactSecretTokens } from '../security/secret-box.js';
 import type { MatchStore } from '../storage/match-store.js';
 import type { RosterStore, TrackedPlayer } from '../storage/roster-store.js';
 import type { MatchProcessor, PipelineLogger } from './match-processor.js';
@@ -47,6 +48,10 @@ export interface MatchPollerOptions {
   pollSchedule?: readonly PollScheduleEntry[];
   timezone?: string;
   activeIdleMinutes?: number;
+  initialJitterMs?: number;
+  beforePollSync?: () => Promise<void>;
+  onAuthError?: (err: PubgApiError) => Promise<void> | void;
+  onAuthRecovered?: () => void;
   onSessionIdle?: (referenceMatchMs: number) => Promise<void> | void;
   logger?: PipelineLogger;
   nowMs?: () => number;
@@ -56,6 +61,7 @@ export interface MatchPollerOptions {
 const DEFAULT_TIMEZONE = 'Asia/Shanghai';
 const DEFAULT_ACTIVE_IDLE_MINUTES = 26;
 const MIN_DYNAMIC_DELAY_MS = 1_000;
+const AUTH_COOLDOWN_STEPS_MS = [15 * 60_000, 30 * 60_000, 60 * 60_000] as const;
 
 const NOOP_LOGGER: PipelineLogger = {
   info: () => {},
@@ -68,6 +74,10 @@ function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function isPubgAuthError(err: unknown): err is PubgApiError {
+  return err instanceof PubgApiError && (err.status === 401 || err.status === 403);
+}
+
 export class MatchPoller {
   private readonly rosterStore: MatchPollerOptions['rosterStore'];
   private readonly matchStore: MatchPollerOptions['matchStore'];
@@ -77,6 +87,10 @@ export class MatchPoller {
   private readonly compiledSchedule: readonly CompiledPollScheduleRule[];
   private readonly timezone: string;
   private readonly activeIdleMinutes: number;
+  private readonly initialJitterMs: number;
+  private readonly beforePollSync?: () => Promise<void>;
+  private readonly onAuthError?: (err: PubgApiError) => Promise<void> | void;
+  private readonly onAuthRecovered?: () => void;
   private readonly onSessionIdle?: (referenceMatchMs: number) => Promise<void> | void;
   private readonly logger: PipelineLogger;
   private readonly nowMs: () => number;
@@ -89,6 +103,8 @@ export class MatchPoller {
   private activeBoostExpiresAtMs: number | null = null;
   private sessionPendingSummaryExpiresAtMs: number | null = null;
   private sessionLastMatchAtMs: number | null = null;
+  private authCooldownLevel = 0;
+  private authCooldownUntilMs: number | null = null;
 
   constructor(options: MatchPollerOptions) {
     if (!Number.isFinite(options.pollIntervalSec) || options.pollIntervalSec <= 0) {
@@ -104,6 +120,10 @@ export class MatchPoller {
       );
     }
 
+    const initialJitterMs = options.initialJitterMs ?? 0;
+    this.initialJitterMs =
+      Number.isFinite(initialJitterMs) && initialJitterMs > 0 ? Math.floor(initialJitterMs) : 0;
+
     this.rosterStore = options.rosterStore;
     this.matchStore = options.matchStore;
     this.pubgClient = options.pubgClient;
@@ -112,6 +132,9 @@ export class MatchPoller {
     this.compiledSchedule = compilePollSchedule(options.pollSchedule ?? []);
     this.timezone = options.timezone ?? DEFAULT_TIMEZONE;
     this.activeIdleMinutes = activeIdleMinutes;
+    this.beforePollSync = options.beforePollSync;
+    this.onAuthError = options.onAuthError;
+    this.onAuthRecovered = options.onAuthRecovered;
     this.onSessionIdle = options.onSessionIdle;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.nowMs = options.nowMs ?? (() => Date.now());
@@ -232,13 +255,32 @@ export class MatchPoller {
     }
   }
 
-  start(): void {
+  resetAuthCooldown(): void {
+    this.authCooldownLevel = 0;
+    this.authCooldownUntilMs = null;
+  }
+
+  start(initialJitterMs?: number): void {
     if (this.running) {
       return;
     }
 
     this.running = true;
     this.stopRequested = false;
+
+    const effectiveJitter =
+      initialJitterMs !== undefined && Number.isFinite(initialJitterMs) && initialJitterMs > 0
+        ? Math.floor(initialJitterMs)
+        : this.initialJitterMs;
+
+    if (this.runImmediatelyOnStart && effectiveJitter > 0) {
+      const delayMs = Math.floor(Math.random() * effectiveJitter);
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        void this.runScheduledPoll();
+      }, delayMs);
+      return;
+    }
 
     // Always arm the next timer immediately so the event loop stays alive even while
     // an immediate startup poll is in flight; runScheduledPoll() will reschedule cleanly on finish.
@@ -324,10 +366,40 @@ export class MatchPoller {
     try {
       await this.pollOnce();
     } catch (err) {
-      this.logger.error({ err: formatError(err) }, 'Scheduled poll cycle failed');
+      this.logger.error(
+        { err: redactSecretTokens(formatError(err)) },
+        'Scheduled poll cycle failed',
+      );
     } finally {
       if (this.running && !this.stopRequested) {
         this.scheduleNextPoll();
+      }
+    }
+  }
+
+  private async recordAuthError(err: PubgApiError): Promise<void> {
+    const stepIndex = Math.min(this.authCooldownLevel, AUTH_COOLDOWN_STEPS_MS.length - 1);
+    const cooldownMs = AUTH_COOLDOWN_STEPS_MS[stepIndex]!;
+    this.authCooldownLevel += 1;
+    this.authCooldownUntilMs = this.nowMs() + cooldownMs;
+
+    this.logger.error(
+      {
+        status: err.status,
+        cooldownMs,
+        err: redactSecretTokens(formatError(err)),
+      },
+      'PUBG API authentication error; entering per-channel exponential cooldown',
+    );
+
+    if (this.onAuthError) {
+      try {
+        await this.onAuthError(err);
+      } catch (cbErr) {
+        this.logger.warn(
+          { err: redactSecretTokens(formatError(cbErr)) },
+          'onAuthError callback failed',
+        );
       }
     }
   }
@@ -336,6 +408,33 @@ export class MatchPoller {
     if (this.matchStore.isAutoPushPaused()) {
       this.logger.debug('Auto-push is paused; skipping poll cycle');
       return { polledPlayers: 0, candidateMatches: 0, pushedReports: 0 };
+    }
+
+    if (this.authCooldownUntilMs !== null && this.nowMs() < this.authCooldownUntilMs) {
+      this.logger.debug(
+        { cooldownRemainingMs: this.authCooldownUntilMs - this.nowMs() },
+        'Channel is in PUBG auth error cooldown; skipping poll cycle',
+      );
+      return { polledPlayers: 0, candidateMatches: 0, pushedReports: 0 };
+    }
+
+    if (this.beforePollSync) {
+      try {
+        await this.beforePollSync();
+      } catch (err) {
+        if (isPubgAuthError(err)) {
+          await this.recordAuthError(err);
+        } else {
+          this.logger.warn(
+            { err: redactSecretTokens(formatError(err)) },
+            'beforePollSync failed; skipping poll cycle',
+          );
+        }
+        return { polledPlayers: 0, candidateMatches: 0, pushedReports: 0 };
+      }
+      if (this.stopRequested) {
+        return { polledPlayers: 0, candidateMatches: 0, pushedReports: 0 };
+      }
     }
 
     const activePlayers = this.rosterStore.listActive();
@@ -376,13 +475,27 @@ export class MatchPoller {
         summaries = await this.pubgClient.fetchPlayersByIds(
           platform,
           players.map((player) => player.accountId),
+          { priority: 'background' },
         );
       } catch (err) {
+        if (isPubgAuthError(err)) {
+          await this.recordAuthError(err);
+          break;
+        }
         this.logger.error(
-          { platform, playerCount: players.length, err: formatError(err) },
+          {
+            platform,
+            playerCount: players.length,
+            err: redactSecretTokens(formatError(err)),
+          },
           'Failed to fetch PUBG player summaries for platform',
         );
         continue;
+      }
+
+      if (this.authCooldownLevel > 0 || this.authCooldownUntilMs !== null) {
+        this.resetAuthCooldown();
+        this.onAuthRecovered?.();
       }
 
       polledPlayers += players.length;
