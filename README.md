@@ -12,7 +12,8 @@
 - **零改动兼容升级与 SQLite v1 → v2 无损自动迁移**：旧版单频道 `.env` 可零改动升级（纯 `push_only` 且未设超管/`channels.json` 时保持零 WebSocket 连接）；启动检测到 v1 库时自动 `VACUUM INTO` 生成 `0600` 权限事务一致冷备并单事务迁入 7 张隔离表。
 - **密钥安全与 SSRF 护栏**：动态频道自定义 Key 通过 Node 22 原生 `crypto` **AES-256-GCM**（`CONFIG_MASTER_KEY` + AAD）静态加密落盘；动态 `LLM_BASE_URL` 强制 DNS 连接级 SSRF 拦截并禁重定向（`redirect: 'error'`）；公屏误粘贴 Key 自动拦截撤回并发送仅本人可见的临时警告；`pino` 全量顶层 + 嵌套字段脱敏。
 - **957 MiB 低配 VPS 稳态护栏**：全局 `TELEMETRY_CONCURRENCY=1`、`MAX_ACTIVE_CHANNELS=8`、Playwright 串行队列（高优插队 + 频道 Round-Robin + 队列上限 `50` + `20s` 硬超时强杀 + 每 `50` 次成功渲染自动回收 Chromium），适配 957 MiB RAM / 20 GB 磁盘 VPS 长期运行。
-- **OpenAI V1 LLM 复盘与「今日战况」停局汇总**：默认零费用规则引擎（`rules`），支持关闭（`off`）或接入 OpenAI 兼容 V1 中转站（`llm`），配备每频道熔断器（连续 3 次失败或 401/403 开路 10 分钟并回退规则引擎）、昵称防提示词注入清洗与扩展禁词过滤。
+- **OpenAI V1 LLM 复盘与「今日战况」/「月度战报」汇总**：默认零费用规则引擎（`rules`），支持关闭（`off`）或接入 OpenAI 兼容 V1 中转站（`llm`），配备每频道熔断器、昵称防注入与扩展禁词过滤；支持停局「今日战况」日汇总与每月 1 日 `10:00` 风格 A（战术指挥室）**月度战报高清长图**（自然月战绩日历、3 战况雷达、非枪械三大项、前 8 名三维度深度分析及 1–3 日停机补发）。
+- **服务端数据保留期限与 1 天战报缓存**：宿主机 `.env` 独占控制 `match_report_cache`（1 天轻量 JSON 缓存加速 `!pubg last` 秒回）、`processed_matches` 去重键（硬下限 `>= 15` 天覆盖 PUBG 14 天窗口）、`daily_match_stats`（按 `06:00` 游戏自然月 + 月报安全锁保留当月与上月），通过 `DataRetentionService` 分批短事务清理（零阻塞全库 `VACUUM`）。
 
 ---
 
@@ -86,6 +87,7 @@ chmod 600 data/channels.json
     "maxMatchAgeMinutes": 60,
     "includeIbr": true,
     "dailySummaryEnabled": true,
+    "monthlySummaryEnabled": true,
     "timezone": "Asia/Shanghai",
     "adviceMode": "rules",
     "pubgApiKey": "env:PUBG_API_KEY",
@@ -181,8 +183,8 @@ docker kill -s HUP kook-pubg-bot
 ### 2. 动态频道管理（私信 `!pubg config [channelId]`）
 
 - 不带参数列出当前账号可管理的动态频道（`file`/`legacy_env` 托管频道受保护不可在私信覆写）；
-- **常规配置**（协同管理员可操作）：更新 PUBG Key、轮询策略、LLM 配置、暂停/恢复推送（同时清除 `auth_error` / `kook_error`）；
-- **高危治理**（仅限频道创建者 `ownerKookId`、服主或超管）：管理协同管理员（不可移除 `ownerKookId` 或清空列表）、停用频道（保留 4 表历史数据）、二次确认删除频道（单事务级联清理 `channel_players` / `processed_matches` / `daily_match_stats` / `channel_meta`）。
+- **常规配置**（协同管理员可操作）：更新 PUBG Key、轮询策略、LLM 配置、开关月度战报、暂停/恢复推送（同时清除 `auth_error` / `kook_error`）；
+- **高危治理**（仅限频道创建者 `ownerKookId`、服主或超管）：管理协同管理员（不可移除 `ownerKookId` 或清空列表）、停用频道（保留业务历史数据）、二次确认删除频道（单事务级联清理 `channel_players` / `processed_matches` / `daily_match_stats` / `match_report_cache` / `channel_meta`）。
 
 ### 3. 超级管理员运维指令（私信 `!pubg admin ...`）
 
@@ -196,7 +198,7 @@ docker kill -s HUP kook-pubg-bot
 | `!pubg admin channels` | 查看全局活跃频道数 / 上限、来源、健康态、脱敏 Key 指纹与监控人数 |
 | `!pubg admin reload` | 原子校验并热重载 `data/channels.json`（等效 `SIGHUP`） |
 
-### 4. 群频道日常指令（13 条 + `!pubg setup`）
+### 4. 群频道日常指令（14 条 + `!pubg setup`）
 
 仅在已注册且 `interactionMode === 'interactive'` 的文字频道响应（未注册或 `push_only` 频道静默忽略；`help`/`status`/拒绝/用法提示自动走 `temp_target_id` 免配额临时消息）：
 
@@ -208,11 +210,12 @@ docker kill -s HUP kook-pubg-bot
 | `!pubg unbind` | 解除发送者本人的 KOOK 绑定 | 全员 |
 | `!pubg remove <PUBG_ID>` | 移出监控名单（停用） | 全员 / 管理员* |
 | `!pubg list` | 查看当前频道监控名单与自动推送状态 | 全员 |
-| `!pubg last [PUBG_ID]` | 手动拉取并推送最新一局战绩图（高优插队） | 全员 |
+| `!pubg last [PUBG_ID]` | 手动拉取并推送最新一局战绩图（高优插队；1 天内命中非降级报告缓存秒回） | 全员 |
 | `!pubg today` | 手动生成并推送当日「今日战况」汇总长图 | 全员 |
+| `!pubg month [YYYY-MM]` | 手动生成并推送月度战术战报长图（不填默认上月，支持当月实时进度） | 全员 |
 | `!pubg start` | 立即切换至高频检测模式（默认 2 分钟/次） | 全员 |
 | `!pubg pause` / `!pubg resume` | 暂停或恢复自动推送（`resume` 同步清除健康异常状态） | 全员 / 管理员* |
-| `!pubg status` | 查看状态面板（来源、脱敏 Key 指纹、PUBG 延迟、LLM 熔断态等） | 全员 |
+| `!pubg status` | 查看状态面板（来源、脱敏 Key 指纹、PUBG 延迟、月度战报状态、LLM 熔断态等） | 全员 |
 | `!pubg ai`（别名 `!pubg llm`） | 查看或热切换 `scope`/`style`/`reset`（动态频道引导至私信 `!pubg config`） | 查看全员 / 修改全员或管理员* |
 | `!pubg help` | 显示指令帮助说明 | 全员 |
 
@@ -245,6 +248,17 @@ docker kill -s HUP kook-pubg-bot
 ---
 
 ## 环境变量参考
+
+### 服务端数据保留期与月度战报变量（SCHEMA v3 增量）
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `MATCH_CACHE_RETENTION_DAYS` | `1` | **仅限宿主机 `.env`**：单局报告轻量 JSON 缓存表 `match_report_cache` 与终态 `last_error` 保留天数（`1..30`），同时作为内存 `PubgReadCache` TTL 上限钳位 |
+| `PROCESSED_MATCH_RETENTION_DAYS` | `15` | **仅限宿主机 `.env`**：`processed_matches` 去重主键保留天数（硬下限 `15..365`，覆盖 PUBG 14 天历史窗口防重拉循环） |
+| `DAILY_STATS_RETENTION_MONTHS` | `1` | **仅限宿主机 `.env`**：`daily_match_stats` 保留完整历史游戏自然月数（`1..36`；默认 `1` 保留当月 + 上 1 完整月，配月报安全锁防误删） |
+| `DATA_CLEANUP_HOUR` | `4` | **仅限宿主机 `.env`**：每日定时清理执行小时（`0..23`，按全局 `TZ`；月界判定始终按 `06:00` 游戏日） |
+| `MONTHLY_SUMMARY_ENABLED` | `true` | 每月自动月度战报默认开关（可在 `data/channels.json` 或私信 `!pubg config` 按频道覆盖） |
+| `MONTHLY_SUMMARY_HOUR` | `10` | **仅限宿主机 `.env`**：每月 1 日自动月报推送小时（`0..23`，按各频道时区，避开 `06:00` 游戏日切点） |
 
 ### 新增多频道与安全变量（v1.0.3）
 
@@ -302,13 +316,15 @@ docker kill -s HUP kook-pubg-bot
 npm install
 npx playwright install chromium
 
-npm run preview:card               # 离线单局吃鸡预览 (./preview-card.png)
-npm run preview:card -- --daily    # 离线今日战况预览 (./preview-daily-summary.png)
-npm run preview:card -- --all      # 离线全部主题预览
+npm run preview:card                 # 离线单局吃鸡预览 (./preview-card.png)
+npm run preview:card -- --daily      # 离线今日战况预览 (./preview-daily-summary.png)
+npm run preview:card -- --monthly    # 离线月度战报预览 (风格 A, ./preview-monthly-summary.png)
+npm run preview:card -- --all        # 离线全部主题预览（含月度战报）
 
 # 可选：加载 .env 中 LLM_* 实测 AI 点评排版
 node --env-file=.env --import tsx scripts/preview-card.ts --llm
 node --env-file=.env --import tsx scripts/preview-card.ts --daily --llm
+node --env-file=.env --import tsx scripts/preview-card.ts --monthly --llm
 
 npm run build
 npm test

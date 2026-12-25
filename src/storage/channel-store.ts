@@ -32,6 +32,7 @@ export interface DynamicChannelRecord {
   includeArcade: boolean;
   includeCustom: boolean;
   dailySummaryEnabled: boolean;
+  monthlySummaryEnabled: boolean;
   timezone: string;
   adviceMode: AdviceMode;
   useDefaultLlm: boolean;
@@ -70,6 +71,7 @@ export interface InsertDynamicChannelInput {
   includeArcade?: boolean;
   includeCustom?: boolean;
   dailySummaryEnabled?: boolean;
+  monthlySummaryEnabled?: boolean;
   timezone?: string;
   adviceMode?: AdviceMode;
   useDefaultLlm?: boolean;
@@ -105,6 +107,7 @@ export interface UpdateDynamicChannelPatch {
   includeArcade?: boolean;
   includeCustom?: boolean;
   dailySummaryEnabled?: boolean;
+  monthlySummaryEnabled?: boolean;
   timezone?: string;
   adviceMode?: AdviceMode;
   useDefaultLlm?: boolean;
@@ -149,6 +152,7 @@ interface RawChannelRow {
   include_arcade: number;
   include_custom: number;
   daily_summary_enabled: number;
+  monthly_summary_enabled: number;
   timezone: string;
   advice_mode: AdviceMode;
   use_default_llm: number;
@@ -171,7 +175,7 @@ const SELECT_CHANNEL_COLUMNS = `
   channel_id, guild_id, channel_name, source, enabled, interaction_mode,
   pubg_platform, use_default_pubg_key, pubg_api_key_enc, pubg_rate_limit_rpm, pubg_http_proxy,
   poll_interval_sec, poll_schedule_json, poll_active_idle_minutes, max_match_age_minutes,
-  include_ibr, include_arcade, include_custom, daily_summary_enabled, timezone,
+  include_ibr, include_arcade, include_custom, daily_summary_enabled, monthly_summary_enabled, timezone,
   advice_mode, use_default_llm, llm_base_url, llm_api_key_enc, llm_model,
   llm_scope, llm_style, llm_extra_prompt, llm_timeout_ms, llm_max_retries,
   admin_kook_ids_json, owner_kook_id, invite_code_used, created_at, updated_at
@@ -366,7 +370,7 @@ export class ChannelStore {
              channel_id, guild_id, channel_name, source, enabled, interaction_mode,
              pubg_platform, use_default_pubg_key, pubg_api_key_enc, pubg_rate_limit_rpm, pubg_http_proxy,
              poll_interval_sec, poll_schedule_json, poll_active_idle_minutes, max_match_age_minutes,
-             include_ibr, include_arcade, include_custom, daily_summary_enabled, timezone,
+             include_ibr, include_arcade, include_custom, daily_summary_enabled, monthly_summary_enabled, timezone,
              advice_mode, use_default_llm, llm_base_url, llm_api_key_enc, llm_model,
              llm_scope, llm_style, llm_extra_prompt, llm_timeout_ms, llm_max_retries,
              admin_kook_ids_json, owner_kook_id, invite_code_used, created_at, updated_at
@@ -374,7 +378,7 @@ export class ChannelStore {
              ?, ?, ?, 'dynamic', ?, ?,
              ?, ?, ?, ?, ?,
              ?, ?, ?, ?,
-             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?, ?,
              ?, ?, ?, ?, ?,
              ?, ?, ?, ?, ?,
              ?, ?, ?, ?, ?
@@ -399,6 +403,7 @@ export class ChannelStore {
           (input.includeArcade ?? false) ? 1 : 0,
           (input.includeCustom ?? false) ? 1 : 0,
           (input.dailySummaryEnabled ?? true) ? 1 : 0,
+          (input.monthlySummaryEnabled ?? true) ? 1 : 0,
           input.timezone ?? 'Asia/Shanghai',
           input.adviceMode ?? 'rules',
           useDefaultLlm ? 1 : 0,
@@ -498,6 +503,7 @@ export class ChannelStore {
                include_arcade = ?,
                include_custom = ?,
                daily_summary_enabled = ?,
+               monthly_summary_enabled = ?,
                timezone = ?,
                advice_mode = ?,
                use_default_llm = ?,
@@ -543,6 +549,11 @@ export class ChannelStore {
               ? 1
               : 0
             : existing.daily_summary_enabled,
+          patch.monthlySummaryEnabled !== undefined
+            ? patch.monthlySummaryEnabled
+              ? 1
+              : 0
+            : existing.monthly_summary_enabled,
           patch.timezone ?? existing.timezone,
           patch.adviceMode ?? existing.advice_mode,
           nextUseDefaultLlm ? 1 : 0,
@@ -598,6 +609,7 @@ export class ChannelStore {
         this.db.prepare('DELETE FROM processed_matches WHERE channel_id = ?').run(channelId);
         this.db.prepare('DELETE FROM daily_match_stats WHERE channel_id = ?').run(channelId);
         this.db.prepare('DELETE FROM channel_meta WHERE channel_id = ?').run(channelId);
+        this.db.prepare('DELETE FROM match_report_cache WHERE channel_id = ?').run(channelId);
       }
       return Number(result.changes) > 0;
     });
@@ -725,6 +737,7 @@ export class ChannelStore {
       includeArcade: row.include_arcade === 1,
       includeCustom: row.include_custom === 1,
       dailySummaryEnabled: row.daily_summary_enabled === 1,
+      monthlySummaryEnabled: row.monthly_summary_enabled === 1,
       timezone: row.timezone,
       adviceMode: row.advice_mode,
       useDefaultLlm: row.use_default_llm === 1,

@@ -18,6 +18,7 @@ import type { MatchReportViewModel } from '../../src/render/card-html.js';
 import type { PlaywrightCardRenderer, RenderJobOptions } from '../../src/render/card-renderer.js';
 import { DailyStatsStore } from '../../src/storage/daily-stats-store.js';
 import { openDatabase } from '../../src/storage/db.js';
+import { MatchReportCacheStore } from '../../src/storage/match-report-cache-store.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
 import { shouldProcessMatch } from '../../src/pipeline/match-filter.js';
@@ -2068,6 +2069,404 @@ describe('MatchProcessor & MatchPoller', () => {
       randomSpy.mockRestore();
     }
   });
+
+  it('hits 1-day match report cache on force+focusAccountId with zero PUBG/Telemetry/LLM calls, blocks degraded writes, and heals corrupt JSON (RF-4)', async () => {
+    let now = BASE_NOW_MS;
+    const { db, rosterStore, matchStore, dailyStatsStore } = createStores(() => now);
+    rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+    const cacheStore = new MatchReportCacheStore(db, 'channel-999', () => now);
+    const logger = createSilentLogger();
+
+    const fetchMatch = vi.fn<(platform: PubgPlatform, matchId: string) => Promise<PubgMatchDetail>>();
+    const openTelemetryStream = vi.fn<(url: string) => Promise<ReadableStream<Uint8Array>>>(
+      async () => makeGzipTelemetryStream([]),
+    );
+    const render = vi.fn<(vm: MatchReportViewModel, options?: RenderJobOptions) => Promise<Buffer>>(
+      async () => Buffer.from('png'),
+    );
+    const uploadAsset = vi.fn(async () => 'https://img.kookapp.cn/assets/cached.png');
+    const sendChannelImage = vi.fn(async () => ({ msgId: 'msg-cached' }));
+    const generateAdvice = vi.fn(async () => []);
+    const onKookPushSuccess = vi.fn();
+    const onKookPushError = vi.fn();
+
+    const processor = new MatchProcessor({
+      rosterStore,
+      matchStore,
+      dailyStatsStore,
+      matchReportCacheStore: cacheStore,
+      matchCacheRetentionDays: 2,
+      pubgClient: { fetchMatch, openTelemetryStream },
+      adviceProvider: { name: 'spy-advice', generate: generateAdvice },
+      cardRenderer: { render },
+      kookClient: { uploadAsset, sendChannelImage },
+      onKookPushSuccess,
+      onKookPushError,
+      config: {
+        kookChannelId: 'channel-999',
+        includeArcade: false,
+        includeCustom: false,
+        maxMatchAgeMinutes: 60,
+        timezone: 'Asia/Shanghai',
+      },
+      logger,
+      nowMs: () => now,
+    });
+
+    // 1) Normal non-degraded push writes cache with configured ttlDays=2
+    fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-cache-ok',
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-ok',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+    const first = await processor.processMatch('match-cache-ok', 'steam');
+    expect(first).toEqual({ matchId: 'match-cache-ok', pushedRosters: 1, failedRosters: 0 });
+    expect(fetchMatch).toHaveBeenCalledTimes(1);
+    expect(openTelemetryStream).toHaveBeenCalledTimes(1);
+    expect(generateAdvice).toHaveBeenCalledTimes(1);
+    expect(onKookPushSuccess).toHaveBeenCalledTimes(1);
+
+    const cacheRow = db
+      .prepare("SELECT created_at, expires_at FROM match_report_cache WHERE match_id = 'match-cache-ok'")
+      .get() as { created_at: string; expires_at: string } | undefined;
+    expect(cacheRow).toBeDefined();
+    expect(Date.parse(cacheRow!.expires_at) - Date.parse(cacheRow!.created_at)).toBe(2 * 86_400_000);
+
+    // 2) force + focusAccountId hits cache: 0 PUBG / Telemetry / LLM calls, high priority render, triggers onKookPushSuccess
+    fetchMatch.mockClear();
+    openTelemetryStream.mockClear();
+    generateAdvice.mockClear();
+    render.mockClear();
+    onKookPushSuccess.mockClear();
+
+    const cachedHit = await processor.processMatch('match-cache-ok', 'steam', {
+      force: true,
+      focusAccountId: 'account.alice',
+    });
+    expect(cachedHit).toEqual({ matchId: 'match-cache-ok', pushedRosters: 1, failedRosters: 0 });
+    expect(fetchMatch).not.toHaveBeenCalled();
+    expect(openTelemetryStream).not.toHaveBeenCalled();
+    expect(generateAdvice).not.toHaveBeenCalled();
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(render.mock.calls[0]![1]).toEqual({ priority: 'high', channelId: 'channel-999' });
+    expect(onKookPushSuccess).toHaveBeenCalledTimes(1);
+
+    // 3) Cache hit KOOK send failure triggers onKookPushError and returns failedRosters: 1
+    sendChannelImage.mockRejectedValueOnce(new Error('kook 502'));
+    const failedHit = await processor.processMatch('match-cache-ok', 'steam', {
+      force: true,
+      focusAccountId: 'account.alice',
+    });
+    expect(failedHit).toEqual({ matchId: 'match-cache-ok', pushedRosters: 0, failedRosters: 1 });
+    expect(fetchMatch).not.toHaveBeenCalled();
+    expect(onKookPushError).toHaveBeenCalledTimes(1);
+
+    // 4) telemetryDegraded === true MUST NOT write to match_report_cache
+    fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-cache-degraded',
+        telemetryUrl: null,
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-deg',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+    const degradedRes = await processor.processMatch('match-cache-degraded', 'steam');
+    expect(degradedRes).toEqual({ matchId: 'match-cache-degraded', pushedRosters: 1, failedRosters: 0 });
+    const degRow = db
+      .prepare("SELECT 1 FROM match_report_cache WHERE match_id = 'match-cache-degraded'")
+      .get();
+    expect(degRow).toBeUndefined();
+
+    // 5) Corrupt JSON row is silently deleted and falls back seamlessly to live fetch
+    fetchMatch.mockClear();
+    db.prepare(
+      "UPDATE match_report_cache SET view_model_json = '{corrupt' WHERE match_id = 'match-cache-ok'",
+    ).run();
+    fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-cache-ok',
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-ok',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+    const healed = await processor.processMatch('match-cache-ok', 'steam', {
+      force: true,
+      focusAccountId: 'account.alice',
+    });
+    expect(healed).toEqual({ matchId: 'match-cache-ok', pushedRosters: 1, failedRosters: 0 });
+    expect(fetchMatch).toHaveBeenCalledTimes(1);
+    expect(cacheStore.findValidByMatchAndAccount('match-cache-ok', 'account.alice')).not.toBeNull();
+
+    // 6) Cache write failure logs warn and does not fail push
+    const failingCacheStore = {
+      findValidByMatchAndAccount: vi.fn(() => null),
+      put: vi.fn(() => {
+        throw new Error('disk full');
+      }),
+    };
+    const warnLogger = createSilentLogger();
+    const resilientProcessor = new MatchProcessor({
+      rosterStore,
+      matchStore,
+      dailyStatsStore,
+      matchReportCacheStore: failingCacheStore,
+      pubgClient: { fetchMatch, openTelemetryStream },
+      adviceProvider: new RuleBasedAdviceProvider(),
+      cardRenderer: { render },
+      kookClient: { uploadAsset, sendChannelImage },
+      config: {
+        kookChannelId: 'channel-999',
+        includeArcade: false,
+        includeCustom: false,
+        maxMatchAgeMinutes: 60,
+        timezone: 'Asia/Shanghai',
+      },
+      logger: warnLogger,
+      nowMs: () => now,
+    });
+    fetchMatch.mockResolvedValueOnce(
+      makeMatchDetail({
+        matchId: 'match-cache-write-fail',
+        rosters: [
+          makeRoster({
+            rosterId: 'roster-wf',
+            participants: [makeParticipant({ accountId: 'account.alice', name: 'Alice' })],
+          }),
+        ],
+      }),
+    );
+    const wfRes = await resilientProcessor.processMatch('match-cache-write-fail', 'steam');
+    expect(wfRes).toEqual({ matchId: 'match-cache-write-fail', pushedRosters: 1, failedRosters: 0 });
+    expect(failingCacheStore.put).toHaveBeenCalledTimes(1);
+    expect(warnLogger.warn).toHaveBeenCalled();
+  });
+
+  it('persists all 21 new daily_match_stats columns and clones nonGunBreakdown to backfill isWinMatch (RF-5)', async () => {
+    const h = createHarness();
+    h.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+    const createdAt = '2026-12-12T11:20:00.000Z';
+
+    const match = makeMatchDetail({
+      matchId: 'match-21-cols',
+      createdAt,
+      durationSec: 1800,
+      rosters: [
+        makeRoster({
+          rosterId: 'roster-win',
+          rank: 1,
+          won: true,
+          participants: [
+            makeParticipant({
+              accountId: 'account.alice',
+              name: 'Alice',
+              kills: 4,
+              damageDealt: 500,
+              weaponsAcquired: 7,
+              walkDistance: 1450.5,
+              rideDistance: 2800.2,
+              swimDistance: 35.4,
+              roadKills: 1,
+              vehicleDestroys: 2,
+              deathType: 'byplayer',
+            }),
+            makeParticipant({
+              accountId: 'account.bob',
+              name: 'Bob',
+              kills: 1,
+              damageDealt: 100,
+              deathType: 'alive',
+            }),
+          ],
+        }),
+      ],
+    });
+
+    const telemetryEvents: Array<Record<string, unknown>> = [
+      { _T: 'LogMatchStart', _D: createdAt },
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-12T11:22:00.000Z',
+        character: { accountId: 'account.alice', name: 'Alice' },
+        item: { itemId: 'Item_Heal_FirstAid_C', stackCount: 2, subCategory: 'Heal' },
+      },
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-12T11:22:05.000Z',
+        character: { accountId: 'account.alice', name: 'Alice' },
+        item: { itemId: 'Item_Boost_EnergyDrink_C', stackCount: 3, subCategory: 'Boost' },
+      },
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-12T11:22:10.000Z',
+        character: { accountId: 'account.alice', name: 'Alice' },
+        item: { itemId: 'Item_Weapon_SmokeBomb_C', stackCount: 2, subCategory: 'Throwable' },
+      },
+      {
+        _T: 'LogItemPickupFromCarepackage',
+        _D: '2026-12-12T11:25:00.000Z',
+        character: { accountId: 'account.alice', name: 'Alice' },
+        item: { itemId: 'Item_Head_G_01_Lv3_C', stackCount: 1 },
+      },
+      {
+        _T: 'LogPlayerAttack',
+        _D: '2026-12-12T11:48:00.000Z',
+        attacker: { accountId: 'account.alice', name: 'Alice' },
+        weapon: { itemId: 'Item_Weapon_Grenade_C' },
+      },
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-12T11:30:00.000Z',
+        attacker: { accountId: 'account.alice', name: 'Alice' },
+        victim: { accountId: 'account.e1', name: 'E1' },
+        damage: 45,
+        damageCauserName: 'WeapPan_C',
+        damageTypeCategory: 'Damage_Melee',
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-12T11:30:01.000Z',
+        killer: { accountId: 'account.alice', name: 'Alice' },
+        victim: { accountId: 'account.e1', name: 'E1' },
+        killerDamageInfo: {
+          damageCauserName: 'WeapPan_C',
+          damageTypeCategory: 'Damage_Melee',
+          distance: 150,
+        },
+      },
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-12T11:32:00.000Z',
+        attacker: { accountId: 'account.alice', name: 'Alice' },
+        victim: { accountId: 'account.e2', name: 'E2' },
+        damage: 105,
+        damageCauserName: 'WeapCrossbow_1_C',
+        damageTypeCategory: 'Damage_Gun',
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-12T11:32:01.000Z',
+        killer: { accountId: 'account.alice', name: 'Alice' },
+        victim: { accountId: 'account.e2', name: 'E2' },
+        killerDamageInfo: {
+          damageCauserName: 'WeapCrossbow_1_C',
+          damageTypeCategory: 'Damage_Gun',
+          distance: 4200,
+        },
+      },
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-12T11:35:00.000Z',
+        attacker: { accountId: 'account.alice', name: 'Alice' },
+        victim: { accountId: 'account.e3', name: 'E3' },
+        damage: 100,
+        damageCauserName: 'Uaz_A_01_C',
+        damageTypeCategory: 'Damage_VehicleHit',
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-12T11:35:01.000Z',
+        killer: { accountId: 'account.alice', name: 'Alice' },
+        victim: { accountId: 'account.e3', name: 'E3' },
+        killerDamageInfo: {
+          damageCauserName: 'Uaz_A_01_C',
+          damageTypeCategory: 'Damage_VehicleHit',
+          distance: 200,
+        },
+      },
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-12T11:38:00.000Z',
+        attacker: { accountId: 'account.alice', name: 'Alice' },
+        victim: { accountId: 'account.e4', name: 'E4' },
+        damage: 80,
+        damageCauserName: 'Uaz_A_01_C',
+        damageTypeCategory: 'Damage_Explosion_Vehicle',
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-12T11:38:01.000Z',
+        killer: { accountId: 'account.alice', name: 'Alice' },
+        victim: { accountId: 'account.e4', name: 'E4' },
+        killerDamageInfo: {
+          damageCauserName: 'Uaz_A_01_C',
+          damageTypeCategory: 'Damage_Explosion_Vehicle',
+          distance: 2500,
+        },
+      },
+      {
+        _T: 'LogPlayerPosition',
+        _D: '2026-12-12T11:49:00.000Z',
+        character: { accountId: 'account.bob', name: 'Bob', location: { x: 1000, y: 0, z: 0 }, health: 100 },
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-12T11:49:01.000Z',
+        killer: { accountId: 'account.enemy', name: 'Enemy' },
+        victim: { accountId: 'account.alice', name: 'Alice', location: { x: 0, y: 0, z: 0 } },
+        killerDamageInfo: {
+          damageCauserName: 'WeapM416_C',
+          damageTypeCategory: 'Damage_Gun',
+          distance: 3000,
+        },
+      },
+    ];
+
+    h.mocks.fetchMatch.mockResolvedValueOnce(match);
+    h.mocks.openTelemetryStream.mockResolvedValueOnce(makeGzipTelemetryStream(telemetryEvents));
+
+    const res = await h.processor.processMatch('match-21-cols', 'steam');
+    expect(res).toEqual({ matchId: 'match-21-cols', pushedRosters: 1, failedRosters: 0 });
+
+    const stored = h.dailyStatsStore.listByMonth('2026-12');
+    expect(stored).toHaveLength(1);
+    const rec = stored[0]!;
+    expect(rec).toMatchObject({
+      weaponsAcquired: 7,
+      walkDistance: 1450.5,
+      rideDistance: 2800.2,
+      swimDistance: 35.4,
+      roadKills: 1,
+      vehicleDestroys: 2,
+      meleeKills: 1,
+      meleeDamage: 45,
+      crossbowKills: 1,
+      crossbowDamage: 105,
+      vehicleImpactKills: 1,
+      vehicleImpactDamage: 100,
+      vehicleExplosionKills: 1,
+      vehicleExplosionDamage: 80,
+      medPickups: 2,
+      boostPickups: 3,
+      smokePickups: 2,
+      lv3GearPickups: 1,
+      endgameThrowablesUsed: 1,
+      nearestTeammateAtDeathM: 10,
+    });
+    expect(rec.nonGunBreakdownJson).toBeTruthy();
+    const breakdown = JSON.parse(rec.nonGunBreakdownJson!) as {
+      meleeKills?: Record<string, number>;
+      vehicleKills?: { impact?: number; explosion?: number };
+      moments?: Array<{ isWinMatch?: boolean }>;
+    };
+    expect(breakdown.vehicleKills).toEqual({ impact: 1, explosion: 1 });
+    expect(breakdown.moments && breakdown.moments.length).toBeGreaterThan(0);
+    expect(breakdown.moments!.every((m) => m.isWinMatch === true)).toBe(true);
+  });
 });
+
 
 

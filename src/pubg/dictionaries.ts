@@ -511,3 +511,55 @@ export function classifyDamageCauser(
 
   return 'other';
 }
+
+export function classifyVehicleDamageSubtype(
+  damageCauserName: string,
+  damageTypeCategory?: string,
+): 'impact' | 'explosion' {
+  const causer = damageCauserName.trim();
+  const dmgType = damageTypeCategory?.trim() ?? '';
+  if (/explosion/i.test(dmgType) || /explosion/i.test(causer)) {
+    return 'explosion';
+  }
+  return 'impact';
+}
+
+export function isMedItemId(itemId: string, subCategory?: string): boolean {
+  const trimmedSub = subCategory?.trim().toLowerCase() ?? '';
+  if (trimmedSub === 'heal') {
+    return true;
+  }
+  const trimmedId = itemId.trim();
+  if (!trimmedId) {
+    return false;
+  }
+  return /^item_heal_/i.test(trimmedId) || /(firstaid|medkit|bandage)/i.test(trimmedId);
+}
+
+export function isBoostItemId(itemId: string, subCategory?: string): boolean {
+  const trimmedSub = subCategory?.trim().toLowerCase() ?? '';
+  if (trimmedSub === 'boost') {
+    return true;
+  }
+  const trimmedId = itemId.trim();
+  if (!trimmedId) {
+    return false;
+  }
+  return /^item_boost_/i.test(trimmedId) || /(energydrink|painkiller|adrenaline)/i.test(trimmedId);
+}
+
+export function isSmokeItemId(itemId: string, _subCategory?: string): boolean {
+  const trimmedId = itemId.trim();
+  if (!trimmedId) {
+    return false;
+  }
+  return /(smokebomb|m79)/i.test(trimmedId);
+}
+
+export function isLv3GearItemId(itemId: string): boolean {
+  const trimmedId = itemId.trim();
+  if (!trimmedId) {
+    return false;
+  }
+  return /_lv3_/i.test(trimmedId) && /(head|armor|back)/i.test(trimmedId);
+}

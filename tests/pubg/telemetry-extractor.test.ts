@@ -4,7 +4,11 @@ import {
   TELEMETRY_MAX_BYTES,
   readTelemetryArrayFromStream,
 } from '../../src/pubg/json-stream.js';
-import { extractSquadTelemetry } from '../../src/pubg/telemetry-extractor.js';
+import {
+  extractSquadTelemetry,
+  serializeNonGunBreakdown,
+} from '../../src/pubg/telemetry-extractor.js';
+import type { NonGunMatchBreakdown } from '../../src/pubg/types.js';
 
 function sliceBytes(data: Uint8Array, chunkSize: number): Uint8Array[] {
   const chunks: Uint8Array[] = [];
@@ -1115,5 +1119,489 @@ describe('extractSquadTelemetry (fun highlights & rule signals)', () => {
     expect(sig.throwablePickups).toBe(5);
     expect(sig.throwablesUsed).toBe(1);
     expect(sig.endgameThrowablesUsed).toBe(0);
+  });
+
+  it('tracks melee, crossbow, vehicle impact vs explosion damage and kills while excluding self and friendly fire', async () => {
+    const events: Array<Record<string, unknown>> = [
+      { _T: 'LogMatchStart', _D: '2026-12-20T10:00:00.000Z' },
+      // Alice: Pan damage (35.5) + Pan kill on enemy1
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-20T10:02:00.000Z',
+        attacker: { accountId: 'acc.alice', name: 'Alice' },
+        victim: { accountId: 'acc.enemy1', name: 'Enemy1' },
+        damage: 35.5,
+        damageCauserName: 'WeapPan_C',
+        damageTypeCategory: 'Damage_Melee',
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-20T10:02:01.000Z',
+        killer: { accountId: 'acc.alice', name: 'Alice' },
+        victim: { accountId: 'acc.enemy1', name: 'Enemy1' },
+        killerDamageInfo: {
+          damageCauserName: 'WeapPan_C',
+          damageTypeCategory: 'Damage_Melee',
+          distance: 150,
+        },
+      },
+      // Alice: Crossbow damage (72.25) + Crossbow kill on enemy2 (at 64m -> 6400cm)
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-20T10:03:00.000Z',
+        attacker: { accountId: 'acc.alice', name: 'Alice' },
+        victim: { accountId: 'acc.enemy2', name: 'Enemy2' },
+        damage: 72.25,
+        damageCauserName: 'WeapCrossbow_1_C',
+        damageTypeCategory: 'Damage_Gun',
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-20T10:03:01.000Z',
+        killer: { accountId: 'acc.alice', name: 'Alice' },
+        victim: { accountId: 'acc.enemy2', name: 'Enemy2' },
+        killerDamageInfo: {
+          damageCauserName: 'WeapCrossbow_1_C',
+          damageTypeCategory: 'Damage_Gun',
+          distance: 6400,
+        },
+      },
+      // Alice: Repeating crossbow kill (WeapRevo7_C) -> also into nonGunBreakdown.meleeKills
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-20T10:03:30.000Z',
+        killer: { accountId: 'acc.alice', name: 'Alice' },
+        victim: { accountId: 'acc.enemy3', name: 'Enemy3' },
+        killerDamageInfo: {
+          damageCauserName: 'WeapRevo7_C',
+          damageTypeCategory: 'Damage_Gun',
+          distance: 2800,
+        },
+      },
+      // Alice: Frag + Molotov kills
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-20T10:04:00.000Z',
+        attacker: { accountId: 'acc.alice', name: 'Alice' },
+        victim: { accountId: 'acc.enemy4', name: 'Enemy4' },
+        damage: 80.125,
+        damageCauserName: 'ProjGrenade_C',
+        damageTypeCategory: 'Damage_Explosion_Grenade',
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-20T10:04:01.000Z',
+        killer: { accountId: 'acc.alice', name: 'Alice' },
+        victim: { accountId: 'acc.enemy4', name: 'Enemy4' },
+        killerDamageInfo: {
+          damageCauserName: 'ProjGrenade_C',
+          damageTypeCategory: 'Damage_Explosion_Grenade',
+          distance: 1500,
+        },
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-20T10:04:30.000Z',
+        killer: { accountId: 'acc.alice', name: 'Alice' },
+        victim: { accountId: 'acc.enemy5', name: 'Enemy5' },
+        killerDamageInfo: {
+          damageCauserName: 'ProjMolotov_C',
+          damageTypeCategory: 'Damage_Molotov',
+          distance: 900,
+        },
+      },
+      // Bob: Vehicle impact damage + roadkill on enemy6
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-20T10:05:00.000Z',
+        attacker: { accountId: 'acc.bob', name: 'Bob' },
+        victim: { accountId: 'acc.enemy6', name: 'Enemy6' },
+        damage: 65,
+        damageCauserName: 'Dacia_A_01_v2_C',
+        damageTypeCategory: 'Damage_VehicleHit',
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-20T10:05:01.000Z',
+        killer: { accountId: 'acc.bob', name: 'Bob' },
+        victim: { accountId: 'acc.enemy6', name: 'Enemy6' },
+        killerDamageInfo: {
+          damageCauserName: 'Dacia_A_01_v2_C',
+          damageTypeCategory: 'Damage_VehicleHit',
+          distance: 300,
+        },
+      },
+      // Bob: Vehicle explosion damage + kill (causer is Uaz_A_01_C, dmgType carries Explosion!)
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-20T10:06:00.000Z',
+        attacker: { accountId: 'acc.bob', name: 'Bob' },
+        victim: { accountId: 'acc.enemy7', name: 'Enemy7' },
+        damage: 90.5,
+        damageCauserName: 'Uaz_A_01_C',
+        damageTypeCategory: 'Damage_Explosion_Vehicle',
+      },
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-20T10:06:01.000Z',
+        killer: { accountId: 'acc.bob', name: 'Bob' },
+        victim: { accountId: 'acc.enemy7', name: 'Enemy7' },
+        killerDamageInfo: {
+          damageCauserName: 'Uaz_A_01_C',
+          damageTypeCategory: 'Damage_Explosion_Vehicle',
+          distance: 2200,
+        },
+      },
+      // Excluded: Bob friendly-fire vehicle impact on Carol & self vehicle explosion damage
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-20T10:06:30.000Z',
+        attacker: { accountId: 'acc.bob', name: 'Bob' },
+        victim: { accountId: 'acc.carol', name: 'Carol' },
+        damage: 40,
+        damageCauserName: 'Uaz_A_01_C',
+        damageTypeCategory: 'Damage_VehicleHit',
+      },
+      {
+        _T: 'LogPlayerTakeDamage',
+        _D: '2026-12-20T10:06:35.000Z',
+        attacker: { accountId: 'acc.bob', name: 'Bob' },
+        victim: { accountId: 'acc.bob', name: 'Bob' },
+        damage: 50,
+        damageCauserName: 'Uaz_A_01_C',
+        damageTypeCategory: 'Damage_Explosion_Vehicle',
+      },
+      // Excluded: Carol self-kill with pan
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-20T10:07:00.000Z',
+        killer: { accountId: 'acc.carol', name: 'Carol' },
+        victim: { accountId: 'acc.carol', name: 'Carol' },
+        killerDamageInfo: {
+          damageCauserName: 'WeapPan_C',
+          damageTypeCategory: 'Damage_Melee',
+          distance: 0,
+        },
+        isSuicide: true,
+      },
+      // Normal gun kill by Carol -> must NOT create nonGunBreakdown
+      {
+        _T: 'LogPlayerKillV2',
+        _D: '2026-12-20T10:08:00.000Z',
+        killer: { accountId: 'acc.carol', name: 'Carol' },
+        victim: { accountId: 'acc.enemy8', name: 'Enemy8' },
+        killerDamageInfo: {
+          damageCauserName: 'WeapHK416_C',
+          damageTypeCategory: 'Damage_Gun',
+          distance: 3500,
+        },
+      },
+    ];
+
+    const result = await extractSquadTelemetry(toAsyncIterable(events), SQUAD, 1600);
+    const alice = result.playerSignals['acc.alice']!;
+    const bob = result.playerSignals['acc.bob']!;
+    const carol = result.playerSignals['acc.carol']!;
+
+    // Alice non-gun signals
+    expect(alice.meleeKills).toBe(1);
+    expect(alice.meleeDamage).toBeCloseTo(35.5, 2);
+    expect(alice.crossbowKills).toBe(2);
+    expect(alice.crossbowDamage).toBeCloseTo(72.25, 2);
+    expect(alice.throwableKills).toBe(2);
+    expect(alice.throwableDamage).toBe(80.13);
+    expect(alice.nonGunBreakdown).toBeDefined();
+    expect(alice.nonGunBreakdown!.throwableKills).toEqual({
+      破片手雷: 1,
+      燃烧瓶: 1,
+    });
+    expect(alice.nonGunBreakdown!.meleeKills).toEqual({
+      平底锅: 1,
+      十字弩: 1,
+      连发十字弩: 1,
+    });
+    expect(alice.nonGunBreakdown!.vehicleKills).toBeUndefined();
+    expect(alice.nonGunBreakdown!.moments).toHaveLength(2);
+    for (const m of alice.nonGunBreakdown!.moments!) {
+      expect(m.isWinMatch).toBeUndefined();
+    }
+    const aliceMeleeMoment = alice.nonGunBreakdown!.moments!.find((m) => m.category === 'melee');
+    expect(aliceMeleeMoment).toEqual({
+      category: 'melee',
+      weaponLabel: '十字弩',
+      kills: 1,
+      damage: 72.25,
+      distanceM: 64,
+    });
+
+    // Bob vehicle impact + explosion split and sum invariant
+    expect(bob.vehicleImpactKills).toBe(1);
+    expect(bob.vehicleImpactDamage).toBe(65);
+    expect(bob.vehicleExplosionKills).toBe(1);
+    expect(bob.vehicleExplosionDamage).toBe(90.5);
+    expect(bob.vehicleKills).toBe(2);
+    expect(bob.friendlyFireDamageDealt).toBe(40);
+    expect(bob.nonGunBreakdown).toBeDefined();
+    expect(bob.nonGunBreakdown!.vehicleKills).toEqual({ impact: 1, explosion: 1 });
+    expect(bob.nonGunBreakdown!.moments).toHaveLength(1);
+    expect(bob.nonGunBreakdown!.moments![0]!.category).toBe('vehicle');
+    expect(bob.nonGunBreakdown!.moments![0]!.isWinMatch).toBeUndefined();
+
+    // Carol had only gun kill + self kill -> no nonGunBreakdown
+    expect(carol.meleeKills).toBe(0);
+    expect(carol.meleeDamage).toBe(0);
+    expect(carol.crossbowKills).toBe(0);
+    expect(carol.crossbowDamage).toBe(0);
+    expect(carol.vehicleImpactKills).toBe(0);
+    expect(carol.vehicleExplosionKills).toBe(0);
+    expect(carol.nonGunBreakdown).toBeUndefined();
+  });
+
+  it('handles all 4 pickup event types, deduplicates overlapping LogItemPickup/From* pairs, and keeps smokePickups <= throwablePickups with M79', async () => {
+    const squad = new Set(['acc.alice']);
+    const events: Array<Record<string, unknown>> = [
+      { _T: 'LogMatchStart', _D: '2026-12-20T10:00:00.000Z' },
+      // Ground M79 pickup (MUST increment both throwablePickups and smokePickups)
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-20T10:01:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Weapon_M79_C', subCategory: 'None', stackCount: 1 },
+      },
+      // Ground SmokeBomb stack 2
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-20T10:01:10.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Weapon_SmokeBomb_C', subCategory: 'Throwable', stackCount: 2 },
+      },
+      // Carepackage standalone Lv3 Helmet + Lv3 Vest
+      {
+        _T: 'LogItemPickupFromCarepackage',
+        _D: '2026-12-20T10:04:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Head_G_01_Lv3_C', subCategory: 'Head', stackCount: 1 },
+      },
+      {
+        _T: 'LogItemPickupFromCarepackage',
+        _D: '2026-12-20T10:04:01.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Armor_C_01_Lv3_C', subCategory: 'Vest', stackCount: 1 },
+      },
+      // Carepackage Lv3 Helmet duplicate pair with LogItemPickup -> count ONLY once
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-20T10:04:02.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Back_C_01_Lv3_C', subCategory: 'Backpack', stackCount: 1 },
+      },
+      {
+        _T: 'LogItemPickupFromCarepackage',
+        _D: '2026-12-20T10:04:02.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Back_C_01_Lv3_C', subCategory: 'Backpack', stackCount: 1 },
+      },
+      // LootBox standalone meds + smoke (no companion LogItemPickup)
+      {
+        _T: 'LogItemPickupFromLootBox',
+        _D: '2026-12-20T10:05:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Heal_FirstAid_C', subCategory: 'Heal', stackCount: 2 },
+      },
+      {
+        _T: 'LogItemPickupFromLootBox',
+        _D: '2026-12-20T10:05:01.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Weapon_SmokeBomb_C', subCategory: 'Throwable', stackCount: 1 },
+      },
+      // VehicleTrunk standalone boosts + bandages + frag grenade
+      {
+        _T: 'LogItemPickupFromVehicleTrunk',
+        _D: '2026-12-20T10:06:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Boost_EnergyDrink_C', subCategory: 'Boost', stackCount: 3 },
+      },
+      {
+        _T: 'LogItemPickupFromVehicleTrunk',
+        _D: '2026-12-20T10:06:01.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Boost_PainKiller_C', subCategory: 'Boost', stackCount: 2 },
+      },
+      {
+        _T: 'LogItemPickupFromVehicleTrunk',
+        _D: '2026-12-20T10:06:02.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Heal_Bandage_C', subCategory: 'Heal', stackCount: 5 },
+      },
+      {
+        _T: 'LogItemPickupFromVehicleTrunk',
+        _D: '2026-12-20T10:06:03.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Weapon_Grenade_C', subCategory: 'Throwable', stackCount: 2 },
+      },
+      // Duplicate pair reversed order (FromLootBox before LogItemPickup) -> count ONLY once
+      {
+        _T: 'LogItemPickupFromLootBox',
+        _D: '2026-12-20T10:07:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Boost_AdrenalineSyringe_C', subCategory: 'Boost', stackCount: 1 },
+      },
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-20T10:07:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Boost_AdrenalineSyringe_C', subCategory: 'Boost', stackCount: 1 },
+      },
+      // Two separate ground pickups of identical item & stack at same ms -> both count!
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-20T10:08:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Heal_MedKit_C', subCategory: 'Heal', stackCount: 1 },
+      },
+      {
+        _T: 'LogItemPickup',
+        _D: '2026-12-20T10:08:00.000Z',
+        character: { accountId: 'acc.alice', name: 'Alice' },
+        item: { itemId: 'Item_Heal_MedKit_C', subCategory: 'Heal', stackCount: 1 },
+      },
+      // M79 attack counts in throwablesUsed
+      {
+        _T: 'LogPlayerAttack',
+        _D: '2026-12-20T10:09:00.000Z',
+        attacker: { accountId: 'acc.alice', name: 'Alice' },
+        weapon: { itemId: 'Item_Weapon_M79_C' },
+      },
+    ];
+
+    const result = await extractSquadTelemetry(toAsyncIterable(events), squad, 1500);
+    const sig = result.playerSignals['acc.alice']!;
+
+    // Throwables: M79(1) + SmokeBomb(2) + LootBox SmokeBomb(1) + Trunk Grenade(2) = 6
+    expect(sig.throwablePickups).toBe(6);
+    // Smokes: M79(1) + SmokeBomb(2) + LootBox SmokeBomb(1) = 4
+    expect(sig.smokePickups).toBe(4);
+    expect(sig.smokePickups!).toBeLessThanOrEqual(sig.throwablePickups);
+    // Meds: FirstAid(2) + Bandage(5) + MedKit(1+1) = 9
+    expect(sig.medPickups).toBe(9);
+    // Boosts: EnergyDrink(3) + PainKiller(2) + Adrenaline(1 deduped) = 6
+    expect(sig.boostPickups).toBe(6);
+    // Lv3 gear: Head(1) + Armor(1) + Back(1 deduped) = 3
+    expect(sig.lv3GearPickups).toBe(3);
+    expect(sig.throwablesUsed).toBe(1);
+  });
+});
+
+describe('serializeNonGunBreakdown (structured <= 512B pruning)', () => {
+  it('returns null for undefined, null, or empty breakdowns', () => {
+    expect(serializeNonGunBreakdown(undefined)).toBeNull();
+    expect(serializeNonGunBreakdown(null)).toBeNull();
+    expect(serializeNonGunBreakdown({})).toBeNull();
+    expect(
+      serializeNonGunBreakdown({
+        throwableKills: {},
+        meleeKills: {},
+        vehicleKills: {},
+        moments: [],
+      }),
+    ).toBeNull();
+  });
+
+  it('preserves full breakdown JSON when UTF-8 byte length <= 512', () => {
+    const breakdown: NonGunMatchBreakdown = {
+      throwableKills: { 破片手雷: 2 },
+      meleeKills: { 十字弩: 1 },
+      vehicleKills: { impact: 1 },
+      moments: [
+        { category: 'throwable', weaponLabel: '破片手雷', kills: 2, damage: 185.5, isWinMatch: true },
+        { category: 'melee', weaponLabel: '十字弩', kills: 1, damage: 100, distanceM: 75 },
+      ],
+    };
+
+    const json = serializeNonGunBreakdown(breakdown);
+    expect(json).not.toBeNull();
+    expect(Buffer.byteLength(json!, 'utf8')).toBeLessThanOrEqual(512);
+    expect(JSON.parse(json!)).toEqual(breakdown);
+  });
+
+  it('drops moments first when payload exceeds 512 bytes', () => {
+    const breakdown: NonGunMatchBreakdown = {
+      throwableKills: { 破片手雷: 3, 燃烧瓶: 2, C4炸药: 1 },
+      meleeKills: { 平底锅: 1, 十字弩: 2 },
+      vehicleKills: { impact: 1, explosion: 1 },
+      moments: [
+        {
+          category: 'throwable',
+          weaponLabel: '超级无敌破片手雷说明文本'.repeat(6),
+          kills: 3,
+          damage: 250,
+          isWinMatch: true,
+        },
+        {
+          category: 'melee',
+          weaponLabel: '超级无敌十字弩说明文本'.repeat(6),
+          kills: 2,
+          damage: 200,
+          distanceM: 90,
+        },
+      ],
+    };
+
+    const rawBytes = Buffer.byteLength(JSON.stringify(breakdown), 'utf8');
+    expect(rawBytes).toBeGreaterThan(512);
+
+    const json = serializeNonGunBreakdown(breakdown);
+    expect(json).not.toBeNull();
+    expect(Buffer.byteLength(json!, 'utf8')).toBeLessThanOrEqual(512);
+    const parsed = JSON.parse(json!) as NonGunMatchBreakdown;
+    expect(parsed.moments).toBeUndefined();
+    expect(parsed.throwableKills).toEqual(breakdown.throwableKills);
+    expect(parsed.meleeKills).toEqual(breakdown.meleeKills);
+    expect(parsed.vehicleKills).toEqual(breakdown.vehicleKills);
+  });
+
+  it('prunes throwableKills and meleeKills to Top 4 descending and further compacts extreme UTF-8 keys to guarantee <= 512 bytes valid JSON', () => {
+    const manyThrowables: Record<string, number> = {};
+    const manyMelees: Record<string, number> = {};
+    for (let i = 1; i <= 12; i += 1) {
+      manyThrowables[`超长投掷道具名称_${i}_测试字段`] = i;
+      manyMelees[`超长冷兵器名称_${i}_测试字段`] = i;
+    }
+    const breakdown: NonGunMatchBreakdown = {
+      throwableKills: manyThrowables,
+      meleeKills: manyMelees,
+      vehicleKills: { impact: 2, explosion: 1 },
+      moments: [{ category: 'vehicle', weaponLabel: '载具爆炸', kills: 1, damage: 100 }],
+    };
+
+    const json = serializeNonGunBreakdown(breakdown);
+    expect(json).not.toBeNull();
+    expect(Buffer.byteLength(json!, 'utf8')).toBeLessThanOrEqual(512);
+    const parsed = JSON.parse(json!) as NonGunMatchBreakdown;
+    expect(parsed.moments).toBeUndefined();
+    expect(Object.keys(parsed.throwableKills ?? {}).length).toBeLessThanOrEqual(4);
+    expect(Object.keys(parsed.meleeKills ?? {}).length).toBeLessThanOrEqual(4);
+    expect(parsed.throwableKills!['超长投掷道具名称_12_测试字段']).toBe(12);
+    expect(parsed.meleeKills!['超长冷兵器名称_12_测试字段']).toBe(12);
+    expect(parsed.vehicleKills).toEqual({ impact: 2, explosion: 1 });
+
+    // Extreme single oversized multi-byte weapon key must still return valid JSON <= 512 bytes
+    const extreme: NonGunMatchBreakdown = {
+      throwableKills: { ['雷'.repeat(300)]: 5 },
+      vehicleKills: { explosion: 1 },
+    };
+    const extremeJson = serializeNonGunBreakdown(extreme);
+    expect(extremeJson).not.toBeNull();
+    expect(Buffer.byteLength(extremeJson!, 'utf8')).toBeLessThanOrEqual(512);
+    expect(JSON.parse(extremeJson!)).toEqual({ vehicleKills: { explosion: 1 } });
+
+    // Extreme key with nothing else fits -> valid JSON '{}'
+    const extremeOnly: NonGunMatchBreakdown = {
+      throwableKills: { ['雷'.repeat(300)]: 5 },
+    };
+    const extremeOnlyJson = serializeNonGunBreakdown(extremeOnly);
+    expect(extremeOnlyJson).not.toBeNull();
+    expect(Buffer.byteLength(extremeOnlyJson!, 'utf8')).toBeLessThanOrEqual(512);
+    expect(JSON.parse(extremeOnlyJson!)).toEqual({});
   });
 });

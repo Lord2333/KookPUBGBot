@@ -10,6 +10,7 @@
     "includeArcade": false,
     "includeCustom": false,
     "dailySummaryEnabled": true,
+    "monthlySummaryEnabled": true,
     "timezone": "Asia/Shanghai",
     "adviceMode": "rules",
     "pubgApiKey": "env:PUBG_API_KEY",

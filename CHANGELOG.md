@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+> 说明：本次增量改造**保持 `package.json` 版本号为 `1.0.3` 不变**（不触发 `UpdateChecker` 误报），仅数据库内部 `SCHEMA_VERSION` 由 `2` 升至 `3`（单事务幂等增量扩列与建表，无损零丢数且不触发 `VACUUM INTO`）。
+
+### Added
+
+- **服务端数据保存期限配置与定时清理（仅宿主机 `.env` 独占控制）**：
+  - 新增 4 项宿主机独占环境变量（Zod `.strict()` 严禁进入 `data/channels.json`、`channels` 表、私信向导或任何 `!pubg` 指令）：`MATCH_CACHE_RETENTION_DAYS`（`1..30`，默认 `1`）、`PROCESSED_MATCH_RETENTION_DAYS`（硬下限 `15..365`，默认 `15`，覆盖 PUBG 14 天历史窗口防重拉循环）、`DAILY_STATS_RETENTION_MONTHS`（`1..36`，默认 `1`，保留当月与上个完整游戏月）、`DATA_CLEANUP_HOUR`（`0..23`，默认 `4`）；
+  - 新增 `match_report_cache` 轻量 JSON 缓存表与 `MatchReportCacheStore`（全局上限 500 条、仅缓存非遥测降级报告、损坏 JSON 静默删脏行自愈），封装于 `MatchProcessor` 内实现 1 天内 `!pubg last` 秒回（0 次 Match API / Telemetry / LLM 调用），并对内存 `PubgReadCache` TTL 施加 `MATCH_CACHE_RETENTION_DAYS` 上限钳位；
+  - 新增全局单例 `DataRetentionService`（延迟 60s 非阻塞首跑 + 每日 `DATA_CLEANUP_HOUR:00` 调度 + `lastCleanupLocalDate` 防 DST 双跑；统一使用 `rowid IN (... LIMIT 1000)` 分批短事务删除兼容 Node 22 `node:sqlite`，保护 `processing`/`retry_pending` 行；按各频道 `06:00` 游戏月与「月报安全锁」清理 `daily_match_stats` 及孤儿 `daily_summary_last_match_ms:*` 水位线；`monthly_summary_sent:*` 保留 24 个月；新建空库在 `WAL` 前预置 `PRAGMA auto_vacuum = INCREMENTAL` 并平滑执行 `incremental_vacuum(200)`，既有 `NONE` 库绝不执行全库阻塞 `VACUUM`）。
+- **每月初「月度战报」高清长图（风格 A · 战术指挥室）**：
+  - SQLite `SCHEMA_VERSION` 升至 `3`：`daily_match_stats` 幂等扩充 21 列（Match API 6 列、非枪械 Telemetry 8 列、物资与站位 Telemetry 6 列、结构化 ≤ 512B 裁剪的 `non_gun_breakdown_json` 1 列），`channels` 新增 `monthly_summary_enabled`（默认 `1`）；
+  - PUBG 遥测与词典零破坏扩展：新增双参 `classifyVehicleDamageSubtype`（拆解 `impact`/`explosion`）、`M79` 纳入投掷物保证 `smoke_pickups <= throwable_pickups`、合并监听 4 类拾取事件（含空投/舔包/载具后备箱）、`crossbow` 并入冷兵器细项芯片；
+  - 新增 `aggregateMonthlyRecords` 纯聚合器（动态 4/5/6 周 `28/35/42` 格自然月日历含当月未来日 `.is-future`、`matchId:rosterId` 去重、3 战况雷达卡及空态兜底、25% 门槛 MVP、载具撞杀逐局 `Math.max(vehicleImpactKills, roadKills)` 后求和）；
+  - 新增三维度深度分析双引擎（`Noop`/`RuleBased`/`LlmMonthlySummaryReviewProvider`，严格锚定真实指标并兼容 `adviceMode=off`、熔断回退、昵称防注入、禁词局部回退与 8 人详评上限）；
+  - 新增 100% 离线、无 `xmlns` 内联 SVG 模板 `src/render/monthly-card-html.ts` 及 `PlaywrightCardRenderer.renderMonthlySummary`（`960px @ 2x DPR`），`scripts/preview-card.ts` 新增 `--monthly`、`--monthly --llm` 并纳入 `--all`；
+  - 新增 `MonthlySummaryService` 与 `ChannelRuntime` 非阻塞错峰调度（`0..120s` 抖动 + 每 15 分钟检查，每月 1 日 `MONTHLY_SUMMARY_HOUR:00` 推送、1–3 日停机补发、0 局记 `skipped_empty`、按月隔离重试上限 3 次；`stop()` 清除定时器并等待在途月报完成杜绝热重载并发双发）；
+  - 新增 `MONTHLY_SUMMARY_ENABLED`（默认 `true`）、`MONTHLY_SUMMARY_HOUR`（仅宿主机 `.env`，默认 `10`），支持 `data/channels.json` 与私信 `!pubg config` 切换频道级 `monthlySummaryEnabled`；
+  - Mode B 群频道指令扩展至 14 条，新增 `!pubg month [YYYY-MM]`（全员可用，支持上月/保留历史月/当月实时进度，走 `high` 队列且不污染 `monthly_summary_sent`），同步更新 `!pubg help` 与 `!pubg status`（展示月度战报开关与上月推送状态，绝不暴露数据保留期配置）。
+
 ## [1.0.3] - 2026-12-24
 
 ### Added

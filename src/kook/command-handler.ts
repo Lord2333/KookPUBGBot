@@ -3,6 +3,7 @@ import type { ChannelSource } from '../config/channels-config.js';
 import type { AppConfig, LlmScope, LlmStyle } from '../config/env.js';
 import type { DailySummaryService } from '../pipeline/daily-summary.js';
 import type { MatchProcessor } from '../pipeline/match-processor.js';
+import { isValidYearMonth, type MonthlySummaryService } from '../pipeline/monthly-summary.js';
 import { formatIntervalChinese } from '../pipeline/poll-schedule.js';
 import type {
   ActivateFastPollingResult,
@@ -16,6 +17,7 @@ import {
   type PubgClient,
 } from '../pubg/client.js';
 import type { PubgPlatform, PubgPlayerSummary } from '../pubg/types.js';
+import { getGamingDateKey } from '../storage/daily-stats-store.js';
 import type { LlmSettingsStore } from '../storage/llm-settings-store.js';
 import type { MatchStore } from '../storage/match-store.js';
 import type { RosterStore, TrackedPlayer } from '../storage/roster-store.js';
@@ -51,6 +53,7 @@ export type KookCommandHandlerConfig = Pick<
 > & {
   timezone?: string;
   source?: ChannelSource;
+  monthlySummaryEnabled?: boolean;
   superAdminKookIds?: readonly string[];
   pubgKeyFingerprint?: string;
   getLlmCircuitState?: () => LlmCircuitBreakerState | undefined;
@@ -88,6 +91,9 @@ export interface KookCommandHandlerOptions {
   };
   matchProcessor: Pick<MatchProcessor, 'processMatch'>;
   dailySummaryService?: Pick<DailySummaryService, 'pushDailySummary'>;
+  monthlySummaryService?: Pick<MonthlySummaryService, 'pushMonthlySummary'> &
+    Partial<Pick<MonthlySummaryService, 'getLastSentStatus'>>;
+  monthlySummaryEnabled?: boolean;
   poller: Pick<MatchPoller, 'bootstrapPlayerMatches'> & {
     getScheduleStatus?: () => PollScheduleStatus;
     activateFastPolling?: () => ActivateFastPollingResult;
@@ -404,6 +410,8 @@ export class KookCommandHandler {
   private readonly kookClient: KookCommandHandlerOptions['kookClient'];
   private readonly matchProcessor: KookCommandHandlerOptions['matchProcessor'];
   private readonly dailySummaryService?: KookCommandHandlerOptions['dailySummaryService'];
+  private readonly monthlySummaryService?: KookCommandHandlerOptions['monthlySummaryService'];
+  private readonly monthlySummaryEnabled: boolean;
   private readonly poller: KookCommandHandlerOptions['poller'];
   private readonly config: KookCommandHandlerConfig;
   private readonly logger: LoggerLike;
@@ -421,6 +429,11 @@ export class KookCommandHandler {
     this.kookClient = options.kookClient;
     this.matchProcessor = options.matchProcessor;
     this.dailySummaryService = options.dailySummaryService;
+    this.monthlySummaryService = options.monthlySummaryService;
+    this.monthlySummaryEnabled =
+      options.monthlySummaryEnabled ??
+      options.config.monthlySummaryEnabled ??
+      Boolean(options.monthlySummaryService);
     this.poller = options.poller;
     this.config = options.config;
     this.logger = options.logger ?? NOOP_LOGGER;
@@ -539,6 +552,9 @@ export class KookCommandHandler {
         return;
       case 'today':
         await this.handleToday(event);
+        return;
+      case 'month':
+        await this.handleMonth(event, parsed.argsRaw);
         return;
       case 'start':
         await this.handleStart(event);
@@ -1086,6 +1102,25 @@ export class KookCommandHandler {
       adviceLine = `- **复盘建议模式**：\`${this.config.adviceMode}\`（模型 \`${escapeKMarkdown(this.config.llm.model)}\` · 范围：${LLM_SCOPE_LABELS[effective.scope]} \`${effective.scope}\` · 风格：${LLM_STYLE_LABELS[effective.style]} \`${effective.style}\`${circuitNote}）`;
     }
 
+    let monthlyLine: string;
+    if (!this.monthlySummaryEnabled || !this.monthlySummaryService) {
+      monthlyLine = '- **月度战报**：⚪ 已关闭';
+    } else if (typeof this.monthlySummaryService.getLastSentStatus === 'function') {
+      const lastStatus = this.monthlySummaryService.getLastSentStatus();
+      let statusDesc: string;
+      if (lastStatus.sentValue === null) {
+        statusDesc = `\`${lastStatus.lastTargetMonth}\` 待推送`;
+      } else if (lastStatus.sentValue === 'skipped_empty') {
+        statusDesc = `\`${lastStatus.lastTargetMonth}\` 无对局已跳过`;
+      } else {
+        const sentTime = formatTimestamp(lastStatus.sentValue, timezone);
+        statusDesc = `\`${lastStatus.lastTargetMonth}\` 已推送（\`${sentTime}\`）`;
+      }
+      monthlyLine = `- **月度战报**：🟢 已开启（上月：${statusDesc}）`;
+    } else {
+      monthlyLine = '- **月度战报**：🟢 已开启';
+    }
+
     const lines = [
       `**📊 PUBG 战绩机器人运行状态**${versionBadge}`,
       '---',
@@ -1098,6 +1133,7 @@ export class KookCommandHandler {
       ...(scheduleLine ? [scheduleLine] : []),
       `- **监控玩家**：${activeCount} 人`,
       `- **已推送战报**：${stats.pushedCount} 场`,
+      monthlyLine,
       adviceLine,
       `- **上次轮询**：\`${lastPollText}\``,
     ];
@@ -1413,6 +1449,95 @@ export class KookCommandHandler {
     );
   }
 
+  private async handleMonth(event: KookEventPayload, argsRaw: string): Promise<void> {
+    if (!this.monthlySummaryEnabled || !this.monthlySummaryService) {
+      await this.replySafely(
+        event,
+        '本频道未启用月度战报功能。',
+        'month_disabled',
+        'temp',
+      );
+      return;
+    }
+
+    const timezone = this.config.timezone ?? DEFAULT_TIMEZONE;
+    const currentGamingDate = getGamingDateKey(this.nowMs(), timezone);
+    const currentGamingMonth = currentGamingDate.slice(0, 7);
+    const trimmed = argsRaw.trim();
+
+    let targetYearMonth: string;
+    if (trimmed.length === 0) {
+      const [yStr, mStr] = currentGamingMonth.split('-');
+      const total = Number.parseInt(yStr!, 10) * 12 + (Number.parseInt(mStr!, 10) - 1) - 1;
+      const prevYear = Math.floor(total / 12);
+      const prevMonth = (((total % 12) + 12) % 12) + 1;
+      targetYearMonth = `${prevYear}-${String(prevMonth).padStart(2, '0')}`;
+    } else if (!isValidYearMonth(trimmed)) {
+      await this.replySafely(
+        event,
+        `月份格式无效：「${escapeKMarkdown(trimmed)}」，请使用 \`YYYY-MM\` 格式（例如 \`!pubg month 2026-11\`），不填参数默认查询上个自然月。`,
+        'month_invalid',
+        'temp',
+      );
+      return;
+    } else if (trimmed > currentGamingMonth) {
+      await this.replySafely(
+        event,
+        `无法查询未来月份（\`${escapeKMarkdown(trimmed)}\`），当前最新可选月份为 \`${currentGamingMonth}\`（实时进度）。`,
+        'month_future',
+        'temp',
+      );
+      return;
+    } else {
+      targetYearMonth = trimmed;
+    }
+
+    const result = await this.monthlySummaryService.pushMonthlySummary({
+      yearMonth: targetYearMonth,
+      force: true,
+      markAsSent: false,
+      priority: 'high',
+    });
+    if (result.sent) {
+      return;
+    }
+
+    if (result.skippedReason === 'invalid_month') {
+      await this.replySafely(
+        event,
+        `月份格式无效：「${escapeKMarkdown(result.yearMonth)}」，请使用 \`YYYY-MM\` 格式（例如 \`!pubg month 2026-11\`）。`,
+        'month_invalid',
+        'temp',
+      );
+      return;
+    }
+
+    if (result.skippedReason === 'future_month') {
+      await this.replySafely(
+        event,
+        `无法查询未来月份（\`${escapeKMarkdown(result.yearMonth)}\`），当前最新可选月份为 \`${currentGamingMonth}\`（实时进度）。`,
+        'month_future',
+        'temp',
+      );
+      return;
+    }
+
+    if (result.skippedReason === 'no_matches') {
+      const msg = result.isRealtime
+        ? `本月（\`${escapeKMarkdown(result.yearMonth)}\`）截至当前暂无已统计的对局记录，打完一局后再来查看吧！`
+        : `\`${escapeKMarkdown(result.yearMonth)}\` 月暂无已统计的对局记录。`;
+      await this.replySafely(event, msg, 'month_no_matches', 'temp');
+      return;
+    }
+
+    await this.replySafely(
+      event,
+      `暂未能生成 \`${escapeKMarkdown(result.yearMonth)}\` 月度战报（原因：${result.skippedReason ?? '未知'}）。`,
+      'month_skipped',
+      'temp',
+    );
+  }
+
   private async handleHelp(event: KookEventPayload): Promise<void> {
     const lines = [
       'PUBG 战绩机器人指令说明：',
@@ -1423,6 +1548,7 @@ export class KookCommandHandler {
       '- `!pubg list`：查看当前监控名单与推送状态',
       '- `!pubg last [PUBG_ID]`：手动查询并推送最新一局战绩图（不填 ID 使用已绑定账号）',
       '- `!pubg today`：立即生成并推送今日战况汇总图与表现简评',
+      '- `!pubg month [YYYY-MM]`：生成并推送月度战术战报长图（不填默认上月，支持查询当月实时进度）',
       '- `!pubg start`：开打时手动切换至高频检测模式（2 分钟/次，连续无新对局后自动恢复计划频率）',
       '- `!pubg pause`：暂停定时自动推送',
       '- `!pubg resume`：恢复定时自动推送',
@@ -1655,6 +1781,12 @@ export class MultiChannelCommandRouter {
       ...(runtime.dailySummaryService
         ? { dailySummaryService: runtime.dailySummaryService }
         : {}),
+      ...(runtime.monthlySummaryService
+        ? { monthlySummaryService: runtime.monthlySummaryService }
+        : {}),
+      ...(runtime.monthlySummaryEnabled !== undefined
+        ? { monthlySummaryEnabled: runtime.monthlySummaryEnabled }
+        : {}),
       poller: runtime.poller,
       config: {
         kookChannelId: runtime.channelId,
@@ -1665,6 +1797,9 @@ export class MultiChannelCommandRouter {
         adviceMode: runtime.config.adviceMode,
         source: runtime.config.source,
         timezone: runtime.config.timezone,
+        ...(runtime.monthlySummaryEnabled !== undefined
+          ? { monthlySummaryEnabled: runtime.monthlySummaryEnabled }
+          : {}),
         pubgKeyFingerprint: runtime.pubgKeyFingerprint,
         getLlmCircuitState: () => runtime.llmCircuitBreaker?.getState().state,
         resetHealthError: () => runtime.resetHealthError(),

@@ -3,18 +3,23 @@ import { createDailySummaryReviewProvider } from '../advice/daily-summary-provid
 import { createAdviceProvider } from '../advice/factory.js';
 import { LlmCircuitBreaker, type LlmCircuitBreakerState } from '../advice/llm-circuit-breaker.js';
 import { OpenAiCompatLlmClient } from '../advice/llm-client.js';
+import { createMonthlySummaryReviewProvider } from '../advice/monthly-summary-provider.js';
 import type { AdviceLogger } from '../advice/types.js';
 import type { ChannelConfig, ChannelSource } from '../config/channels-config.js';
-import type {
-  AdviceMode,
-  InteractionMode,
-  PubgPlatform,
-  SeedPlayerInput,
+import {
+  DEFAULT_MONTHLY_SUMMARY_ENABLED,
+  DEFAULT_MONTHLY_SUMMARY_HOUR,
+  DEFAULT_RETENTION_CONFIG,
+  type AdviceMode,
+  type InteractionMode,
+  type PubgPlatform,
+  type SeedPlayerInput,
 } from '../config/env.js';
 import type { KookRestClient } from '../kook/rest-client.js';
 import type { LoggerLike } from '../kook/ws-client.js';
 import { DailySummaryService } from '../pipeline/daily-summary.js';
 import { MatchProcessor, type PipelineLogger } from '../pipeline/match-processor.js';
+import { MonthlySummaryService } from '../pipeline/monthly-summary.js';
 import { MatchPoller } from '../pipeline/poller.js';
 import type { TelemetrySemaphore } from '../pipeline/telemetry-semaphore.js';
 import { PubgApiError, PubgNotFoundError, type PubgClient } from '../pubg/client.js';
@@ -26,6 +31,7 @@ import { redactSecretTokens } from '../security/secret-box.js';
 import type { SafeDnsLookupFn } from '../security/ssrf-guard.js';
 import { DailyStatsStore } from '../storage/daily-stats-store.js';
 import { LlmSettingsStore } from '../storage/llm-settings-store.js';
+import { MatchReportCacheStore } from '../storage/match-report-cache-store.js';
 import { MatchStore } from '../storage/match-store.js';
 import {
   RosterStore,
@@ -77,8 +83,15 @@ export interface ChannelRuntimeOptions {
   pubgKeyPool: Pick<PubgKeyPool, 'acquireClient'>;
   matchCache: Pick<PubgReadCache, 'getOrFetchMatch' | 'getOrExtractTelemetry'>;
   telemetrySemaphore: Pick<TelemetrySemaphore, 'run'>;
-  cardRenderer: Pick<PlaywrightCardRenderer, 'render' | 'renderDailySummary'>;
+  cardRenderer: Pick<
+    PlaywrightCardRenderer,
+    'render' | 'renderDailySummary' | 'renderMonthlySummary'
+  >;
   kookClient: Pick<KookRestClient, 'uploadAsset' | 'sendChannelImage' | 'sendChannelMessage'>;
+  matchCacheRetentionDays?: number;
+  monthlySummaryHour?: number;
+  monthlyInitialJitterMs?: number;
+  monthlyCheckIntervalMs?: number;
   logger?: ChannelRuntimeLogger;
   nowMs?: () => number;
   runImmediatelyOnStart?: boolean;
@@ -89,6 +102,8 @@ export interface ChannelRuntimeOptions {
 }
 
 const KOOK_ERROR_THRESHOLD = 3;
+const MONTHLY_INITIAL_JITTER_MAX_MS = 120_000;
+const MONTHLY_CHECK_INTERVAL_MS = 15 * 60_000;
 const AUTH_SYNC_BACKOFF_STEPS_MS = [15 * 60_000, 30 * 60_000, 60 * 60_000] as const;
 const TRANSIENT_SYNC_BACKOFF_STEPS_MS = [30_000, 60_000, 120_000, 300_000] as const;
 
@@ -150,13 +165,18 @@ export class ChannelRuntime {
   readonly rosterStore: RosterStore;
   readonly matchStore: MatchStore;
   readonly dailyStatsStore: DailyStatsStore;
+  readonly matchReportCacheStore: MatchReportCacheStore;
   readonly llmSettingsStore: LlmSettingsStore;
   readonly pubgClient: PubgClient;
   readonly matchProcessor: MatchProcessor;
   readonly dailySummaryService: DailySummaryService;
+  readonly monthlySummaryService: MonthlySummaryService;
   readonly poller: MatchPoller;
   readonly llmCircuitBreaker: LlmCircuitBreaker | null;
 
+  private readonly _monthlySummaryEnabled: boolean;
+  private readonly monthlyInitialJitterMsOverride?: number;
+  private readonly monthlyCheckIntervalMs: number;
   private readonly pooledPubg: PooledPubgClientHandle;
   private readonly llmClient: OpenAiCompatLlmClient | null;
   private readonly kookClient: ChannelRuntimeOptions['kookClient'];
@@ -178,10 +198,25 @@ export class ChannelRuntime {
   private startPromise: Promise<void> | null = null;
   private stopRequested = false;
   private stopPromise: Promise<void> | null = null;
+  private monthlyJitterTimer: ReturnType<typeof setTimeout> | null = null;
+  private monthlyCheckTimer: ReturnType<typeof setInterval> | null = null;
+
+  get monthlySummaryEnabled(): boolean {
+    return this._monthlySummaryEnabled;
+  }
 
   constructor(options: ChannelRuntimeOptions) {
     this.channelId = options.config.channelId;
     this.config = options.config;
+    this._monthlySummaryEnabled =
+      options.config.monthlySummaryEnabled ?? DEFAULT_MONTHLY_SUMMARY_ENABLED;
+    this.monthlyInitialJitterMsOverride = options.monthlyInitialJitterMs;
+    this.monthlyCheckIntervalMs =
+      options.monthlyCheckIntervalMs !== undefined &&
+      Number.isFinite(options.monthlyCheckIntervalMs) &&
+      options.monthlyCheckIntervalMs > 0
+        ? Math.floor(options.monthlyCheckIntervalMs)
+        : MONTHLY_CHECK_INTERVAL_MS;
     this.kookClient = options.kookClient;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.nowMs = options.nowMs ?? (() => Date.now());
@@ -204,6 +239,7 @@ export class ChannelRuntime {
       this.rosterStore = new RosterStore(options.db, this.channelId, nowIso);
       this.matchStore = new MatchStore(options.db, this.channelId, this.nowMs);
       this.dailyStatsStore = new DailyStatsStore(options.db, this.channelId, nowIso);
+      this.matchReportCacheStore = new MatchReportCacheStore(options.db, this.channelId, this.nowMs);
       this.llmSettingsStore = new LlmSettingsStore(options.db, this.channelId);
 
       const llmRuntimeConfig =
@@ -271,11 +307,20 @@ export class ChannelRuntime {
         llmRuntimeConfig,
         llmProviderOptions,
       );
+      const monthlySummaryReviewProvider = createMonthlySummaryReviewProvider(
+        options.config.adviceMode,
+        this.logger,
+        llmRuntimeConfig,
+        llmProviderOptions,
+      );
 
       this.matchProcessor = new MatchProcessor({
         rosterStore: this.rosterStore,
         matchStore: this.matchStore,
         dailyStatsStore: this.dailyStatsStore,
+        matchReportCacheStore: this.matchReportCacheStore,
+        matchCacheRetentionDays:
+          options.matchCacheRetentionDays ?? DEFAULT_RETENTION_CONFIG.matchCacheDays,
         pubgClient: this.pubgClient,
         matchCache: options.matchCache,
         telemetrySemaphore: options.telemetrySemaphore,
@@ -305,6 +350,25 @@ export class ChannelRuntime {
         timezone: options.config.timezone,
         logger: this.logger,
         nowMs: this.nowMs,
+      });
+
+      this.monthlySummaryService = new MonthlySummaryService({
+        dailyStatsStore: this.dailyStatsStore,
+        matchStore: this.matchStore,
+        rosterStore: this.rosterStore,
+        cardRenderer: options.cardRenderer,
+        kookClient: options.kookClient,
+        reviewProvider: monthlySummaryReviewProvider,
+        channelId: this.channelId,
+        channelName: options.config.name ?? this.channelId,
+        timezone: options.config.timezone,
+        adviceMode: options.config.adviceMode,
+        monthlySummaryEnabled: this._monthlySummaryEnabled,
+        monthlySummaryHour: options.monthlySummaryHour ?? DEFAULT_MONTHLY_SUMMARY_HOUR,
+        onKookPushSuccess: () => this.handleKookPushSuccess(),
+        onKookError: (err) => this.handleKookPushError(err),
+        nowMs: this.nowMs,
+        logger: this.logger,
       });
 
       this.poller = new MatchPoller({
@@ -392,6 +456,7 @@ export class ChannelRuntime {
       }
 
       this.poller.start(initialJitterMs);
+      this.scheduleMonthlySummaryChecks();
     })();
 
     this.startPromise = runStart;
@@ -450,11 +515,14 @@ export class ChannelRuntime {
       return this.stopPromise;
     }
     this.stopRequested = true;
+    this.clearMonthlySummaryTimers();
     const runStop = (async (): Promise<void> => {
       if (this.startPromise !== null) {
         await this.startPromise.catch(() => undefined);
       }
+      this.clearMonthlySummaryTimers();
       await this.poller.stop().catch(() => undefined);
+      await this.monthlySummaryService.waitForInFlight().catch(() => undefined);
       if (this.llmClient !== null) {
         await this.llmClient.close().catch(() => undefined);
       }
@@ -462,6 +530,56 @@ export class ChannelRuntime {
     })();
     this.stopPromise = runStop;
     return runStop;
+  }
+
+  private scheduleMonthlySummaryChecks(): void {
+    this.clearMonthlySummaryTimers();
+    if (this.stopRequested || !this._monthlySummaryEnabled) {
+      return;
+    }
+    const jitterMs =
+      this.monthlyInitialJitterMsOverride !== undefined
+        ? Math.max(0, Math.floor(this.monthlyInitialJitterMsOverride))
+        : Math.floor(Math.random() * (MONTHLY_INITIAL_JITTER_MAX_MS + 1));
+
+    this.monthlyJitterTimer = setTimeout(() => {
+      this.monthlyJitterTimer = null;
+      if (this.stopRequested) {
+        return;
+      }
+      void this.monthlySummaryService.checkAndTriggerScheduledPush().catch((err) => {
+        this.logger.warn(
+          { channelId: this.channelId, err: redactSecretTokens(formatError(err)) },
+          'Unexpected error during initial monthly summary check',
+        );
+      });
+      if (!this.stopRequested) {
+        this.monthlyCheckTimer = setInterval(() => {
+          if (this.stopRequested) {
+            return;
+          }
+          void this.monthlySummaryService.checkAndTriggerScheduledPush().catch((err) => {
+            this.logger.warn(
+              { channelId: this.channelId, err: redactSecretTokens(formatError(err)) },
+              'Unexpected error during scheduled monthly summary check',
+            );
+          });
+        }, this.monthlyCheckIntervalMs);
+        this.monthlyCheckTimer.unref?.();
+      }
+    }, jitterMs);
+    this.monthlyJitterTimer.unref?.();
+  }
+
+  private clearMonthlySummaryTimers(): void {
+    if (this.monthlyJitterTimer !== null) {
+      clearTimeout(this.monthlyJitterTimer);
+      this.monthlyJitterTimer = null;
+    }
+    if (this.monthlyCheckTimer !== null) {
+      clearInterval(this.monthlyCheckTimer);
+      this.monthlyCheckTimer = null;
+    }
   }
 
   private scheduleSyncRetry(isAuthError: boolean): void {

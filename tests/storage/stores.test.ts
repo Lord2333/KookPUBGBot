@@ -777,4 +777,188 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       expect(() => new LlmSettingsStore(db, '  ')).toThrow(/channelId/);
     });
   });
+
+  describe('MatchStore & DailyStatsStore v3 retention and monthly helpers', () => {
+    it('clears old terminal errors and batch-purges old terminal matches while protecting processing/retry_pending', () => {
+      const db = createMemoryDb();
+      const insert = db.prepare(
+        `INSERT INTO processed_matches (channel_id, match_id, roster_id, status, retry_count, last_error, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?)`,
+      );
+      insert.run(CH_A, 'm-p', 'r1', 'pushed', 'err-p', '2026-12-01T00:00:00.000Z');
+      insert.run(CH_A, 'm-f', 'r1', 'failed', 'err-f', '2026-12-01T00:00:00.000Z');
+      insert.run(CH_A, 'm-b', '*', 'baselined', null, '2026-12-01T00:00:00.000Z');
+      insert.run(CH_B, 'm-so', '*', 'skipped_old', 'err-so', '2026-12-01T00:00:00.000Z');
+      insert.run(CH_B, 'm-sm', '*', 'skipped_mode', null, '2026-12-01T00:00:00.000Z');
+      insert.run(CH_A, 'm-proc', 'r1', 'processing', 'keep-proc', '2026-12-01T00:00:00.000Z');
+      insert.run(CH_A, 'm-retry', 'r1', 'retry_pending', 'keep-retry', '2026-12-01T00:00:00.000Z');
+      insert.run(CH_A, 'm-new', 'r1', 'failed', 'keep-new', '2026-12-19T00:00:00.000Z');
+
+      expect(MatchStore.clearOldTerminalErrorsGlobal(db, '2026-12-18T00:00:00.000Z')).toBe(3);
+      const errNew = db
+        .prepare("SELECT last_error FROM processed_matches WHERE match_id = 'm-new'")
+        .get() as { last_error: string | null };
+      const errProc = db
+        .prepare("SELECT last_error FROM processed_matches WHERE match_id = 'm-proc'")
+        .get() as { last_error: string | null };
+      const errF = db
+        .prepare("SELECT last_error FROM processed_matches WHERE match_id = 'm-f'")
+        .get() as { last_error: string | null };
+      expect(errNew.last_error).toBe('keep-new');
+      expect(errProc.last_error).toBe('keep-proc');
+      expect(errF.last_error).toBeNull();
+
+      expect(MatchStore.purgeOldTerminalMatchesGlobal(db, '2026-12-05T00:00:00.000Z', 2)).toBe(5);
+      const left = db
+        .prepare('SELECT match_id FROM processed_matches ORDER BY match_id ASC')
+        .all() as Array<{ match_id: string }>;
+      expect(left.map((r) => r.match_id)).toEqual(['m-new', 'm-proc', 'm-retry']);
+    });
+
+    it('round-trips all 21 new optional DailyMatchPlayerRecord columns with defaults and explicit values', () => {
+      const db = createMemoryDb();
+      const daily = new DailyStatsStore(db, CH_A);
+      const breakdownJson = JSON.stringify({
+        throwableKills: { '破片手雷': 2 },
+        meleeKills: { '十字弩': 1 },
+        vehicleKills: { impact: 1, explosion: 1 },
+        moments: [{ category: 'melee', weaponLabel: '十字弩', kills: 1, damage: 100, isWinMatch: true }],
+      });
+
+      daily.recordMatchPlayerStats([
+        makeDailyRecord({
+          matchId: 'm-defaults',
+          accountId: 'acc-1',
+          gamingDate: '2026-11-02',
+          finishedAtMs: Date.parse('2026-11-02T10:00:00.000Z'),
+        }),
+        makeDailyRecord({
+          matchId: 'm-full',
+          accountId: 'acc-2',
+          gamingDate: '2026-11-15',
+          finishedAtMs: Date.parse('2026-11-15T10:00:00.000Z'),
+          weaponsAcquired: 6,
+          walkDistance: 1234.5,
+          rideDistance: 3456.7,
+          swimDistance: 12.3,
+          roadKills: 1,
+          vehicleDestroys: 2,
+          meleeKills: 1,
+          meleeDamage: 65,
+          crossbowKills: 1,
+          crossbowDamage: 105,
+          vehicleImpactKills: 1,
+          vehicleImpactDamage: 120,
+          vehicleExplosionKills: 1,
+          vehicleExplosionDamage: 180,
+          medPickups: 5,
+          boostPickups: 7,
+          smokePickups: 3,
+          lv3GearPickups: 2,
+          endgameThrowablesUsed: 4,
+          nearestTeammateAtDeathM: 88.4,
+          nonGunBreakdownJson: breakdownJson,
+        }),
+      ]);
+
+      const novRows = daily.listByMonth('2026-11');
+      expect(novRows).toHaveLength(2);
+      expect(novRows[0]).toMatchObject({
+        matchId: 'm-defaults',
+        weaponsAcquired: 0,
+        walkDistance: 0,
+        rideDistance: 0,
+        swimDistance: 0,
+        roadKills: 0,
+        vehicleDestroys: 0,
+        meleeKills: 0,
+        meleeDamage: 0,
+        crossbowKills: 0,
+        crossbowDamage: 0,
+        vehicleImpactKills: 0,
+        vehicleImpactDamage: 0,
+        vehicleExplosionKills: 0,
+        vehicleExplosionDamage: 0,
+        medPickups: 0,
+        boostPickups: 0,
+        smokePickups: 0,
+        lv3GearPickups: 0,
+        endgameThrowablesUsed: 0,
+        nearestTeammateAtDeathM: null,
+        nonGunBreakdownJson: null,
+      });
+      expect(novRows[1]).toMatchObject({
+        matchId: 'm-full',
+        weaponsAcquired: 6,
+        walkDistance: 1234.5,
+        rideDistance: 3456.7,
+        swimDistance: 12.3,
+        roadKills: 1,
+        vehicleDestroys: 2,
+        meleeKills: 1,
+        meleeDamage: 65,
+        crossbowKills: 1,
+        crossbowDamage: 105,
+        vehicleImpactKills: 1,
+        vehicleImpactDamage: 120,
+        vehicleExplosionKills: 1,
+        vehicleExplosionDamage: 180,
+        medPickups: 5,
+        boostPickups: 7,
+        smokePickups: 3,
+        lv3GearPickups: 2,
+        endgameThrowablesUsed: 4,
+        nearestTeammateAtDeathM: 88.4,
+        nonGunBreakdownJson: breakdownJson,
+      });
+    });
+
+    it('supports listByMonth, monthly_summary_sent meta, and all global retention helper queries/deletes', () => {
+      const db = createMemoryDb();
+      const dailyA = new DailyStatsStore(db, CH_A);
+      const dailyB = new DailyStatsStore(db, CH_B);
+
+      dailyA.recordMatchPlayerStats([
+        makeDailyRecord({ matchId: 'm-oct-1', accountId: 'acc-1', gamingDate: '2026-10-01', finishedAtMs: 100 }),
+        makeDailyRecord({ matchId: 'm-oct-2', accountId: 'acc-1', gamingDate: '2026-10-15', finishedAtMs: 200 }),
+        makeDailyRecord({ matchId: 'm-oct-3', accountId: 'acc-1', gamingDate: '2026-10-31', finishedAtMs: 300 }),
+        makeDailyRecord({ matchId: 'm-nov-1', accountId: 'acc-1', gamingDate: '2026-11-01', finishedAtMs: 400 }),
+      ]);
+      dailyB.markDailySummarySent('2026-09-10', 1000);
+      dailyB.markDailySummarySent('2026-10-10', 2000);
+
+      expect(dailyA.getMonthlySummarySent('2026-10')).toBeNull();
+      dailyA.markMonthlySummarySent('2026-10', '2026-11-01T02:00:00.000Z');
+      dailyA.markMonthlySummarySent('2024-09', '2024-10-01T02:00:00.000Z');
+      expect(dailyA.getMonthlySummarySent('2026-10')).toBe('2026-11-01T02:00:00.000Z');
+      expect(dailyB.getMonthlySummarySent('2026-10')).toBeNull();
+
+      expect(DailyStatsStore.listDistinctChannelMonthsGlobal(db)).toEqual([
+        { channelId: CH_A, yearMonth: '2026-10' },
+        { channelId: CH_A, yearMonth: '2026-11' },
+      ]);
+      expect(DailyStatsStore.listDistinctDailyMetaChannelMonthsGlobal(db)).toEqual([
+        { channelId: CH_B, yearMonth: '2026-09' },
+        { channelId: CH_B, yearMonth: '2026-10' },
+      ]);
+      expect(DailyStatsStore.listDistinctMonthlySentChannelsGlobal(db)).toEqual([CH_A]);
+      expect(DailyStatsStore.hasMonthlySummarySentGlobal(db, CH_A, '2026-10')).toBe(true);
+      expect(DailyStatsStore.hasMonthlySummarySentGlobal(db, CH_A, '2026-11')).toBe(false);
+
+      expect(DailyStatsStore.deleteChannelMonthBatchGlobal(db, CH_A, '2026-10', 2)).toBe(2);
+      expect(dailyA.listByMonth('2026-10')).toHaveLength(1);
+      expect(DailyStatsStore.deleteChannelMonthBatchGlobal(db, CH_A, '2026-10', 2)).toBe(1);
+      expect(dailyA.listByMonth('2026-10')).toHaveLength(0);
+      expect(dailyA.listByMonth('2026-11')).toHaveLength(1);
+
+      expect(DailyStatsStore.deleteDailySummaryMetaByMonthGlobal(db, CH_B, '2026-09')).toBe(1);
+      expect(dailyB.getLastSummarizedFinishedAtMs('2026-09-10')).toBeNull();
+      expect(dailyB.getLastSummarizedFinishedAtMs('2026-10-10')).toBe(2000);
+
+      expect(DailyStatsStore.deleteExpiredMonthlySentMetaGlobal(db, CH_A, '2024-11')).toBe(1);
+      expect(dailyA.getMonthlySummarySent('2024-09')).toBeNull();
+      expect(dailyA.getMonthlySummarySent('2026-10')).toBe('2026-11-01T02:00:00.000Z');
+    });
+  });
 });
+

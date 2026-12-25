@@ -10,8 +10,12 @@ import type { PubgClient } from '../pubg/client.js';
 import { getGameModeLabel, getMapLabel } from '../pubg/dictionaries.js';
 import { readTelemetryArrayFromStream } from '../pubg/json-stream.js';
 import type { PubgReadCache, TelemetryCacheEntry } from '../pubg/match-cache.js';
-import { extractSquadTelemetry } from '../pubg/telemetry-extractor.js';
+import {
+  extractSquadTelemetry,
+  serializeNonGunBreakdown,
+} from '../pubg/telemetry-extractor.js';
 import type {
+  NonGunMatchBreakdown,
   PubgMatchDetail,
   PubgPlatform,
   PubgRoster,
@@ -24,6 +28,7 @@ import {
   type DailyMatchPlayerRecord,
   type DailyStatsStore,
 } from '../storage/daily-stats-store.js';
+import type { MatchReportCacheStore } from '../storage/match-report-cache-store.js';
 import {
   DEFAULT_MAX_RETRIES,
   SENTINEL_ROSTER_ID,
@@ -62,6 +67,8 @@ export interface MatchProcessorOptions {
     'markMatchSkipped' | 'claimRosterMatch' | 'markPushed' | 'markFailedAttempt'
   >;
   dailyStatsStore?: Pick<DailyStatsStore, 'recordMatchPlayerStats'>;
+  matchReportCacheStore?: Pick<MatchReportCacheStore, 'findValidByMatchAndAccount' | 'put'>;
+  matchCacheRetentionDays?: number;
   pubgClient: Pick<PubgClient, 'fetchMatch' | 'openTelemetryStream'>;
   matchCache?: Pick<PubgReadCache, 'getOrFetchMatch' | 'getOrExtractTelemetry'>;
   telemetrySemaphore?: Pick<TelemetrySemaphore, 'run'>;
@@ -188,10 +195,35 @@ function sanitizeFilenamePart(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
+function buildNonGunBreakdownJson(
+  breakdown: NonGunMatchBreakdown | undefined,
+  isWinMatch: boolean,
+): string | null {
+  if (!breakdown) {
+    return null;
+  }
+  const cloned: NonGunMatchBreakdown = {
+    ...breakdown,
+    ...(breakdown.moments
+      ? {
+          moments: breakdown.moments.map((moment) => ({
+            ...moment,
+            isWinMatch,
+          })),
+        }
+      : {}),
+  };
+  return serializeNonGunBreakdown(cloned);
+}
+
+const DEFAULT_MATCH_CACHE_RETENTION_DAYS = 1;
+
 export class MatchProcessor {
   private readonly rosterStore: MatchProcessorOptions['rosterStore'];
   private readonly matchStore: MatchProcessorOptions['matchStore'];
   private readonly dailyStatsStore?: MatchProcessorOptions['dailyStatsStore'];
+  private readonly matchReportCacheStore?: MatchProcessorOptions['matchReportCacheStore'];
+  private readonly matchCacheRetentionDays: number;
   private readonly pubgClient: MatchProcessorOptions['pubgClient'];
   private readonly matchCache?: MatchProcessorOptions['matchCache'];
   private readonly telemetrySemaphore?: MatchProcessorOptions['telemetrySemaphore'];
@@ -208,6 +240,8 @@ export class MatchProcessor {
     this.rosterStore = options.rosterStore;
     this.matchStore = options.matchStore;
     this.dailyStatsStore = options.dailyStatsStore;
+    this.matchReportCacheStore = options.matchReportCacheStore;
+    this.matchCacheRetentionDays = options.matchCacheRetentionDays ?? DEFAULT_MATCH_CACHE_RETENTION_DAYS;
     this.pubgClient = options.pubgClient;
     this.matchCache = options.matchCache;
     this.telemetrySemaphore = options.telemetrySemaphore;
@@ -229,6 +263,51 @@ export class MatchProcessor {
     const force = options?.force === true;
     const focusAccountId = options?.focusAccountId;
     const maxRetries = this.config.maxRetries ?? DEFAULT_MAX_RETRIES;
+
+    if (force && focusAccountId && this.matchReportCacheStore) {
+      let cachedViewModel: MatchReportViewModel | null = null;
+      try {
+        cachedViewModel = this.matchReportCacheStore.findValidByMatchAndAccount(
+          matchId,
+          focusAccountId,
+        );
+      } catch (cacheErr) {
+        this.logger.warn(
+          { matchId, focusAccountId, err: redactSecretTokens(formatError(cacheErr)) },
+          'Failed to read match report cache; falling back to live fetch',
+        );
+      }
+      if (cachedViewModel) {
+        try {
+          const png = await this.cardRenderer.render(cachedViewModel, {
+            priority: 'high',
+            channelId: this.config.kookChannelId,
+          });
+          const filename = `pubg-match-${sanitizeFilenamePart(matchId)}-cached.png`;
+          await this.uploadAndSendCard(png, filename);
+          this.logger.info(
+            { matchId, focusAccountId, cached: true, force: true },
+            'Pushed PUBG match report from 1-day cache',
+          );
+          return {
+            matchId,
+            pushedRosters: 1,
+            failedRosters: 0,
+          };
+        } catch (err) {
+          const message = redactSecretTokens(formatError(err));
+          this.logger.error(
+            { matchId, focusAccountId, cached: true, force: true, err: message },
+            'Failed to render or push cached PUBG match report',
+          );
+          return {
+            matchId,
+            pushedRosters: 0,
+            failedRosters: 1,
+          };
+        }
+      }
+    }
 
     const match = this.matchCache
       ? await this.matchCache.getOrFetchMatch(platform, matchId, () =>
@@ -385,21 +464,27 @@ export class MatchProcessor {
           channelId: this.config.kookChannelId,
         });
         const filename = `pubg-match-${sanitizeFilenamePart(matchId)}-${sanitizeFilenamePart(roster.rosterId)}.png`;
-        try {
-          const assetUrl = await this.kookClient.uploadAsset(png, filename);
-          await this.kookClient.sendChannelImage(this.config.kookChannelId, assetUrl);
-        } catch (kookErr) {
+        await this.uploadAndSendCard(png, filename);
+
+        if (!telemetry.telemetryDegraded && this.matchReportCacheStore) {
           try {
-            this.onKookPushError?.(kookErr);
-          } catch {
-            // Never let callback errors mask the original KOOK failure
+            this.matchReportCacheStore.put({
+              matchId,
+              rosterId: roster.rosterId,
+              viewModel,
+              finishedAtMs,
+              ttlDays: this.matchCacheRetentionDays,
+            });
+          } catch (cacheErr) {
+            this.logger.warn(
+              {
+                matchId,
+                rosterId: roster.rosterId,
+                err: redactSecretTokens(formatError(cacheErr)),
+              },
+              'Failed to persist match report cache; continuing',
+            );
           }
-          throw kookErr;
-        }
-        try {
-          this.onKookPushSuccess?.();
-        } catch {
-          // Ignore callback errors after successful KOOK delivery
         }
 
         if (!force) {
@@ -623,6 +708,27 @@ export class MatchProcessor {
         diedOutsideSafeZone: signals?.diedOutsideSafeZone ?? false,
         selfKilled: signals?.selfKilled ?? false,
         telemetryDegraded: params.telemetry.telemetryDegraded,
+        weaponsAcquired: participant.weaponsAcquired ?? 0,
+        walkDistance: participant.walkDistance ?? 0,
+        rideDistance: participant.rideDistance ?? 0,
+        swimDistance: participant.swimDistance ?? 0,
+        roadKills: participant.roadKills ?? 0,
+        vehicleDestroys: participant.vehicleDestroys ?? 0,
+        meleeKills: signals?.meleeKills ?? 0,
+        meleeDamage: signals?.meleeDamage ?? 0,
+        crossbowKills: signals?.crossbowKills ?? 0,
+        crossbowDamage: signals?.crossbowDamage ?? 0,
+        vehicleImpactKills: signals?.vehicleImpactKills ?? 0,
+        vehicleImpactDamage: signals?.vehicleImpactDamage ?? 0,
+        vehicleExplosionKills: signals?.vehicleExplosionKills ?? 0,
+        vehicleExplosionDamage: signals?.vehicleExplosionDamage ?? 0,
+        medPickups: signals?.medPickups ?? 0,
+        boostPickups: signals?.boostPickups ?? 0,
+        smokePickups: signals?.smokePickups ?? 0,
+        lv3GearPickups: signals?.lv3GearPickups ?? 0,
+        endgameThrowablesUsed: signals?.endgameThrowablesUsed ?? 0,
+        nearestTeammateAtDeathM: signals?.nearestAliveTeammateAtDeathM ?? null,
+        nonGunBreakdownJson: buildNonGunBreakdownJson(signals?.nonGunBreakdown, params.rank === 1),
       });
     }
 
@@ -641,6 +747,25 @@ export class MatchProcessor {
         },
         'Failed to persist daily match stats; continuing',
       );
+    }
+  }
+
+  private async uploadAndSendCard(png: Buffer, filename: string): Promise<void> {
+    try {
+      const assetUrl = await this.kookClient.uploadAsset(png, filename);
+      await this.kookClient.sendChannelImage(this.config.kookChannelId, assetUrl);
+    } catch (kookErr) {
+      try {
+        this.onKookPushError?.(kookErr);
+      } catch {
+        // Never let callback errors mask the original KOOK failure
+      }
+      throw kookErr;
+    }
+    try {
+      this.onKookPushSuccess?.();
+    } catch {
+      // Ignore callback errors after successful KOOK delivery
     }
   }
 }

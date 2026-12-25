@@ -12,6 +12,7 @@ import {
 import type { AdviceMode, LlmScope, LlmStyle, PollScheduleEntry, PubgPlatform } from '../config/env.js';
 import type { DailySummaryService } from '../pipeline/daily-summary.js';
 import type { MatchProcessor } from '../pipeline/match-processor.js';
+import type { MonthlySummaryService } from '../pipeline/monthly-summary.js';
 import { formatIntervalChinese } from '../pipeline/poll-schedule.js';
 import type {
   ActivateFastPollingResult,
@@ -90,6 +91,9 @@ export interface ChannelRuntimeLike {
   };
   readonly matchProcessor: Pick<MatchProcessor, 'processMatch'>;
   readonly dailySummaryService?: Pick<DailySummaryService, 'pushDailySummary'>;
+  readonly monthlySummaryService?: Pick<MonthlySummaryService, 'pushMonthlySummary'> &
+    Partial<Pick<MonthlySummaryService, 'getLastSentStatus'>>;
+  readonly monthlySummaryEnabled?: boolean;
   readonly poller: Pick<MatchPoller, 'bootstrapPlayerMatches'> & {
     getScheduleStatus?: () => PollScheduleStatus;
     activateFastPolling?: () => ActivateFastPollingResult;
@@ -173,7 +177,9 @@ export interface OnboardingWizardConfig {
     | 'includeCustom'
     | 'dailySummaryEnabled'
     | 'timezone'
-  >;
+  > & {
+    monthlySummaryEnabled?: boolean;
+  };
   minPollIntervalSec: number;
 }
 
@@ -1722,6 +1728,14 @@ export class OnboardingWizard {
         session.step = 's4';
         await this.sendLlmConfigStepCard(session);
         return;
+      case 'monthly_on': {
+        await this.commitUpdate(session, { monthlySummaryEnabled: true });
+        return;
+      }
+      case 'monthly_off': {
+        await this.commitUpdate(session, { monthlySummaryEnabled: false });
+        return;
+      }
       case 'pause': {
         const matchStore = new MatchStore(this.db, record.channelId, this.nowMs);
         matchStore.setAutoPushPaused(true);
@@ -2324,6 +2338,7 @@ export class OnboardingWizard {
           includeArcade: this.config.defaults.includeArcade,
           includeCustom: this.config.defaults.includeCustom,
           dailySummaryEnabled: this.config.defaults.dailySummaryEnabled,
+          monthlySummaryEnabled: this.config.defaults.monthlySummaryEnabled ?? true,
           timezone: this.config.defaults.timezone,
           adviceMode: session.adviceMode,
           useDefaultLlm: session.useDefaultLlm,
@@ -2421,6 +2436,7 @@ export class OnboardingWizard {
       `- PUBG Key：\`${keySummary}\`（限流 \`${inserted.pubgRateLimitRpm} req/min\`）`,
       `- 初始监控玩家：${playerCount} 人（已基线化 ${baselinedCount} 场历史对局）`,
       `- 轮询策略：${formatPollPolicyLabel(inserted.pollIntervalSec, inserted.pollSchedule ?? [])}`,
+      `- 月度战报：${inserted.monthlySummaryEnabled ? '已开启' : '已关闭'}`,
       `- AI 复盘：${formatAdviceModeSummary(inserted)}${llmKeySummary}`,
       `- 后续管理：随时私信我发送 \`!pubg config ${inserted.channelId}\` 修改配置。`,
     ];
@@ -2485,6 +2501,9 @@ export class OnboardingWizard {
         ? [
             `- 轮询策略：${formatPollPolicyLabel(updated.pollIntervalSec, updated.pollSchedule ?? [])}`,
           ]
+        : []),
+      ...(patch.monthlySummaryEnabled !== undefined
+        ? [`- 月度战报：${updated.monthlySummaryEnabled ? '已开启' : '已关闭'}`]
         : []),
       ...(patch.adviceMode !== undefined
         ? [
@@ -2602,6 +2621,7 @@ export class OnboardingWizard {
       `- 运行状态：${record.enabled ? (paused ? '已暂停自动推送' : '运行中') : '已停用'}`,
       `- PUBG Key：${record.useDefaultPubgKey ? '`复用宿主机默认 Key`' : record.pubgApiKey ? `\`${formatMaskedSecretSummary(record.pubgApiKey)}\`` : '`未配置`'}`,
       `- 轮询策略：${formatPollPolicyLabel(record.pollIntervalSec, record.pollSchedule ?? [])}`,
+      `- 月度战报：${record.monthlySummaryEnabled ? '已开启（每月 1 日推送）' : '已关闭'}`,
       `- AI 复盘：${formatAdviceModeSummary(record)}`,
       `- 管理员数：${record.adminKookIds.length} 人（所有者：\`${record.ownerKookId}\`）`,
     ];
@@ -2610,6 +2630,11 @@ export class OnboardingWizard {
       makeButton('更换 PUBG Key', buttonValue(session.sessionId, 'cm', 'pubg'), 'primary'),
       makeButton('修改轮询策略', buttonValue(session.sessionId, 'cm', 'poll'), 'secondary'),
       makeButton('配置 AI', buttonValue(session.sessionId, 'cm', 'llm'), 'info'),
+      makeButton(
+        record.monthlySummaryEnabled ? '关闭月度战报' : '开启月度战报',
+        buttonValue(session.sessionId, 'cm', record.monthlySummaryEnabled ? 'monthly_off' : 'monthly_on'),
+        record.monthlySummaryEnabled ? 'secondary' : 'success',
+      ),
       makeButton(
         paused ? '恢复自动推送' : '暂停自动推送',
         buttonValue(session.sessionId, 'cm', paused ? 'resume' : 'pause'),

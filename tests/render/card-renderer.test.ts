@@ -10,6 +10,11 @@ import {
   buildDailySummaryCardHtml,
   type DailySummaryCardViewModel,
 } from '../../src/render/daily-card-html.js';
+import type {
+  MonthlyCalendarCell,
+  MonthlyPlayerAggregate,
+  MonthlyReportCardViewModel,
+} from '../../src/advice/monthly-summary-types.js';
 import {
   detectAvailableChromiumPath,
   PlaywrightCardRenderer,
@@ -1500,4 +1505,419 @@ describe('buildDailySummaryCardHtml', () => {
     expect(html).not.toContain('<script>');
     expect(html).toContain('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
   });
+});
+
+function makeMonthlyPlayerForRenderer(
+  idx: number,
+  overrides: Partial<MonthlyPlayerAggregate> = {},
+): MonthlyPlayerAggregate {
+  return {
+    accountId: `acc-${idx}`,
+    pubgName: `Player_${idx}`,
+    displayName: `队员${idx}`,
+    matchesPlayed: 80,
+    wins: 16,
+    winRate: 20,
+    totalKills: 180,
+    totalAssists: 60,
+    totalDeaths: 64,
+    kda: 3.75,
+    totalDamage: 24500 - idx * 1200,
+    avgDamage: 306 - idx * 15,
+    damageBarPct: Math.max(10, 100 - idx * 8),
+    totalRevives: 18,
+    compositeScore: 150 - idx * 5,
+    isMvp: idx === 1,
+    avgThrowablePickups: 5.2,
+    avgThrowablesUsed: 3.1,
+    throwableUseRatio: 0.6,
+    avgSmokePickups: 2.1,
+    avgEndgameThrowablesUsed: 1.4,
+    avgMedPickups: 3.4,
+    avgBoostPickups: 4.5,
+    avgHeals: 3.0,
+    avgBoosts: 4.1,
+    avgHealAmount: 195,
+    avgWeaponsAcquired: 4.2,
+    lv3GearPickups: 22,
+    killToDbnoRatio: 0.88,
+    headshotRate: 0.24,
+    longestKill: 268,
+    earlyDeathRate: 0.08,
+    avgNearestTeammateAtDeathM: 65,
+    bluezoneDeathCount: 1,
+    selfKillCount: 0,
+    totalFriendlyFireDamage: 12,
+    avgWalkDistance: 1450,
+    avgRideDistance: 2800,
+    nonGunKills: 8,
+    nonGunDamage: 1420,
+    enhancedStatsMatches: 80,
+    ...overrides,
+  };
+}
+
+function makeMonthlyCardViewModel(
+  overrides: Partial<MonthlyReportCardViewModel> & { playerCount?: number } = {},
+): MonthlyReportCardViewModel {
+  const playerCount = overrides.playerCount ?? 4;
+  const players = Array.from({ length: playerCount }, (_, idx) =>
+    makeMonthlyPlayerForRenderer(idx + 1),
+  );
+  const calendarCells: MonthlyCalendarCell[] = Array.from({ length: 35 }, (_, idx) => {
+    const day = (idx % 30) + 1;
+    const inCurrentMonth = idx < 30;
+    return {
+      date: `2026-11-${String(day).padStart(2, '0')}`,
+      dayOfMonth: day,
+      inCurrentMonth,
+      isFuture: false,
+      matches: inCurrentMonth && idx % 2 === 0 ? 4 : 0,
+      wins: inCurrentMonth && idx % 4 === 0 ? 1 : 0,
+      kills: inCurrentMonth ? 20 : 0,
+      damage: inCurrentMonth ? 3000 : 0,
+      heatLevel: !inCurrentMonth ? 'out' : idx % 4 === 0 ? 'win1' : idx % 2 === 0 ? 'play' : 'rest',
+    };
+  });
+
+  return {
+    summary: {
+      yearMonth: '2026-11',
+      year: 2026,
+      month: 11,
+      periodStartDate: '2026-11-01',
+      periodEndDate: '2026-11-30',
+      isRealtime: false,
+      channelName: '夜猫四排小队',
+      timezone: 'Asia/Shanghai',
+      totalMatches: 88,
+      totalWins: 18,
+      winRate: 20.5,
+      totalKills: 589,
+      totalDamage: 83150,
+      activeDays: 22,
+      restDays: 8,
+      activePlayerCount: playerCount,
+      enhancedStatsCoverage: 1,
+      calendarCells,
+      calendarWeeks: 5,
+      radarCards: [
+        {
+          kind: 'peak',
+          title: '本月巅峰之夜',
+          headline: '11/14 3鸡/7局',
+          subtitle: '胜率 42.9% · 全队 52 杀',
+          accent: 'gold',
+        },
+        {
+          kind: 'streak',
+          title: '最长连鸡节奏',
+          headline: '3 连鸡',
+          subtitle: '11/06–11/08 火力全开',
+          accent: 'cyan',
+        },
+        {
+          kind: 'worst',
+          title: '最惨坐牢夜',
+          headline: '11/21 0鸡/5局',
+          subtitle: '均排 #18 · 颗粒无收',
+          accent: 'red',
+        },
+      ],
+      players,
+      nonGun: {
+        throwable: {
+          category: 'throwable',
+          title: '道具战果',
+          badge: '移动军火库',
+          kills: 23,
+          damage: 4280,
+          chips: [
+            { label: '破片手雷', value: 14 },
+            { label: '燃烧瓶', value: 5 },
+          ],
+          defaultStory: '默认道具统计故事。',
+        },
+        melee: {
+          category: 'melee',
+          title: '冷兵器战果',
+          badge: '中世纪战神',
+          kills: 6,
+          damage: 845,
+          chips: [{ label: '平底锅', value: 3 }],
+          defaultStory: '默认冷兵器统计故事。',
+        },
+        vehicle: {
+          category: 'vehicle',
+          title: '载具战果',
+          badge: '艾伦格秋名山',
+          kills: 9,
+          damage: 1620,
+          chips: [
+            { label: '碾压撞杀', value: 6 },
+            { label: '扫爆载具', value: 3 },
+          ],
+          defaultStory: '默认载具统计故事。',
+        },
+      },
+      ...overrides.summary,
+    },
+    review: overrides.review ?? {
+      playerReviews: players.map((p, idx) => ({
+        accountId: p.accountId,
+        roleTag: idx === 0 ? 'Carry位' : '突击',
+        badge: idx === 0 ? '月度火力王' : '稳定先锋',
+        loot: '主武器成型极快，烟雾弹储备充足。',
+        fight: '中远距离拉枪稳定，补枪效率高。',
+        advice: '继续保持决赛圈封烟节奏。',
+      })),
+      source: 'rules',
+    },
+    adviceMode: overrides.adviceMode ?? 'rules',
+  };
+}
+
+describe('PlaywrightCardRenderer.renderMonthlySummary queue, timeout, and close', () => {
+  const renderersToClose: PlaywrightCardRenderer[] = [];
+
+  afterEach(async () => {
+    while (renderersToClose.length > 0) {
+      await renderersToClose.pop()!.close();
+    }
+  });
+
+  function createDeferred<T>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function extractTag(html: string): string {
+    const match = html.match(/JOB_TAG:([A-Za-z0-9_-]+)/);
+    return match ? match[1]! : 'unknown';
+  }
+
+  function makeTaggedMonthlyVm(tag: string): MonthlyReportCardViewModel {
+    return makeMonthlyCardViewModel({
+      summary: {
+        ...makeMonthlyCardViewModel().summary,
+        channelName: `JOB_TAG:${tag}`,
+      },
+    });
+  }
+
+  function createMockBrowser(opts?: {
+    id?: string;
+    onSetContent?: (html: string, tag: string) => Promise<void> | void;
+    onClose?: () => Promise<void>;
+    killSpy?: ReturnType<typeof vi.fn>;
+  }) {
+    const id = opts?.id ?? 'mock';
+    let connected = true;
+    const closeSpy = vi.fn(async () => {
+      connected = false;
+      await opts?.onClose?.();
+    });
+    const killSpy = opts?.killSpy ?? vi.fn();
+    const browser: BrowserLike = {
+      async newContext(): Promise<BrowserContextLike> {
+        return {
+          async newPage(): Promise<PageLike> {
+            let tag = 'unknown';
+            return {
+              async route() {
+                return undefined;
+              },
+              async setContent(html) {
+                tag = extractTag(html);
+                await opts?.onSetContent?.(html, tag);
+              },
+              async setViewportSize() {
+                return undefined;
+              },
+              async $(selector): Promise<ElementHandleLike | null> {
+                if (selector !== '#card-root') {
+                  return null;
+                }
+                return {
+                  async boundingBox() {
+                    return { x: 0, y: 0, width: 960, height: 1400 };
+                  },
+                  async screenshot() {
+                    return Buffer.concat([PNG_SIGNATURE, Buffer.from(`${id}:${tag}`)]);
+                  },
+                };
+              },
+              async screenshot() {
+                return PNG_SIGNATURE;
+              },
+              async close() {
+                return undefined;
+              },
+            };
+          },
+          async close() {
+            return undefined;
+          },
+        };
+      },
+      isConnected: () => connected,
+      process: () => ({ kill: killSpy }),
+      close: closeSpy,
+    };
+    return { browser, closeSpy, killSpy };
+  }
+
+  it('preempts normal jobs with high-priority renderMonthlySummary and rejects queued jobs on close()', async () => {
+    const executionOrder: string[] = [];
+    const blocker = createDeferred<void>();
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      launchBrowser: async () =>
+        createMockBrowser({
+          onSetContent: async (_html, tag) => {
+            executionOrder.push(tag);
+            if (tag === 'BLOCKER') {
+              await blocker.promise;
+            }
+          },
+        }).browser,
+    });
+    renderersToClose.push(renderer);
+
+    const pBlocker = renderer.renderMonthlySummary(makeTaggedMonthlyVm('BLOCKER'), {
+      priority: 'normal',
+      channelId: 'ch1',
+    });
+    await delay(5);
+
+    const pN1 = renderer.renderMonthlySummary(makeTaggedMonthlyVm('MN1'), {
+      priority: 'normal',
+      channelId: 'ch1',
+    });
+    const pN2 = renderer.renderMonthlySummary(makeTaggedMonthlyVm('MN2'), {
+      priority: 'normal',
+      channelId: 'ch2',
+    });
+    const pH1 = renderer.renderMonthlySummary(makeTaggedMonthlyVm('MH1'), {
+      priority: 'high',
+      channelId: 'ch3',
+    });
+
+    blocker.resolve();
+    await Promise.all([pBlocker, pN1, pN2, pH1]);
+    expect(executionOrder).toEqual(['BLOCKER', 'MH1', 'MN1', 'MN2']);
+
+    // Verify close() rejects queued monthly jobs and subsequent calls
+    const closeGate = createDeferred<void>();
+    const closingRenderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      launchBrowser: async () =>
+        createMockBrowser({
+          onSetContent: async (_html, tag) => {
+            if (tag === 'INFLIGHT') {
+              await closeGate.promise;
+            }
+          },
+        }).browser,
+    });
+
+    const pActive = closingRenderer.renderMonthlySummary(makeTaggedMonthlyVm('INFLIGHT'));
+    await delay(5);
+    const pQueued = closingRenderer.renderMonthlySummary(makeTaggedMonthlyVm('QUEUED'));
+    const closePromise = closingRenderer.close();
+
+    await expect(pQueued).rejects.toBeInstanceOf(RendererClosedError);
+    await expect(
+      closingRenderer.renderMonthlySummary(makeTaggedMonthlyVm('AFTER')),
+    ).rejects.toBeInstanceOf(RendererClosedError);
+
+    closeGate.resolve();
+    await pActive;
+    await closePromise;
+  });
+
+  it('times out hung renderMonthlySummary, kills only that browser, and recovers for next job', async () => {
+    const hang = createDeferred<void>();
+    const killSpy = vi.fn();
+    let launches = 0;
+
+    const renderer = new PlaywrightCardRenderer({
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 40,
+      closeTimeoutMs: 40,
+      launchBrowser: async () => {
+        launches += 1;
+        if (launches === 1) {
+          return createMockBrowser({
+            id: 'hung',
+            killSpy,
+            onSetContent: () => hang.promise,
+            onClose: () => createDeferred<void>().promise,
+          }).browser;
+        }
+        return createMockBrowser({ id: 'fresh' }).browser;
+      },
+    });
+    renderersToClose.push(renderer);
+
+    await expect(
+      renderer.renderMonthlySummary(makeTaggedMonthlyVm('HANG')),
+    ).rejects.toBeInstanceOf(RenderTimeoutError);
+    expect(killSpy).toHaveBeenCalledWith('SIGKILL');
+
+    const recovered = await renderer.renderMonthlySummary(makeTaggedMonthlyVm('OK'));
+    expect(recovered.toString()).toContain('fresh:OK');
+    expect(launches).toBe(2);
+
+    hang.resolve();
+  });
+});
+
+describeRealChromium('PlaywrightCardRenderer.renderMonthlySummary (real Chromium PNG smoke test)', () => {
+  it('renders valid 1920px-wide PNGs for 4-player, 10-player (8-card cap), and realtime 6-digit damage/16-char ID cards', async () => {
+    const renderer = new PlaywrightCardRenderer({ idleTimeoutMs: 10_000 });
+    try {
+      const stdBuf = await renderer.renderMonthlySummary(makeMonthlyCardViewModel({ playerCount: 4 }));
+      expect(stdBuf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+      expect(stdBuf.readUInt32BE(16)).toBe(1920);
+      const stdHeight = stdBuf.readUInt32BE(20);
+      expect(stdHeight).toBeGreaterThan(2200);
+
+      const bigBuf = await renderer.renderMonthlySummary(makeMonthlyCardViewModel({ playerCount: 10 }));
+      expect(bigBuf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+      expect(bigBuf.readUInt32BE(16)).toBe(1920);
+      expect(bigBuf.readUInt32BE(20)).toBeGreaterThan(stdHeight);
+
+      const base = makeMonthlyCardViewModel({ playerCount: 3 });
+      const stressBuf = await renderer.renderMonthlySummary({
+        ...base,
+        summary: {
+          ...base.summary,
+          isRealtime: true,
+          asOfDate: '2026-12-15',
+          periodStartDate: '2026-12-01',
+          periodEndDate: '2026-12-15',
+          channelName: '超级无敌非常长的开黑频道名称溢出测试',
+          totalDamage: 128450,
+          enhancedStatsCoverage: 0.72,
+          players: base.summary.players.map((p, idx) => ({
+            ...p,
+            pubgName: `SixteenCharID_${idx}X`,
+            displayName: `超长中文备注测试_${idx}`,
+            totalDamage: 104520 - idx * 12000,
+          })),
+        },
+      });
+      expect(stressBuf.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+      expect(stressBuf.readUInt32BE(16)).toBe(1920);
+    } finally {
+      await renderer.close();
+    }
+  }, 30_000);
 });

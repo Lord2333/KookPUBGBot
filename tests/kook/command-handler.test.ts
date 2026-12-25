@@ -93,6 +93,10 @@ interface TestHarness {
   dailySummaryService: {
     pushDailySummary: ReturnType<typeof vi.fn>;
   };
+  monthlySummaryService: {
+    pushMonthlySummary: ReturnType<typeof vi.fn>;
+    getLastSentStatus: ReturnType<typeof vi.fn>;
+  };
   poller: {
     bootstrapPlayerMatches: ReturnType<typeof vi.fn>;
     getScheduleStatus: ReturnType<typeof vi.fn>;
@@ -119,6 +123,8 @@ describe('KookCommandHandler', () => {
       nowMs?: () => number;
       appVersion?: string;
       omitDailySummaryService?: boolean;
+      omitMonthlySummaryService?: boolean;
+      monthlySummaryEnabled?: boolean;
       omitLlmSettingsStore?: boolean;
     } = {},
   ): TestHarness {
@@ -185,6 +191,20 @@ describe('KookCommandHandler', () => {
       })),
     };
 
+    const monthlySummaryService = {
+      pushMonthlySummary: vi.fn(async (opts?: { yearMonth?: string }) => ({
+        sent: true,
+        yearMonth: opts?.yearMonth ?? '2026-11',
+        matchCount: 20,
+        playerCount: 4,
+        isRealtime: opts?.yearMonth === '2026-12',
+      })),
+      getLastSentStatus: vi.fn(() => ({
+        lastTargetMonth: '2026-11',
+        sentValue: '2026-12-01T02:05:00.000Z',
+      })),
+    };
+
     const defaultScheduleStatus = {
       mode: 'fixed' as const,
       currentIntervalSec: 120,
@@ -228,6 +248,10 @@ describe('KookCommandHandler', () => {
       kookClient,
       matchProcessor,
       ...(runtimeOverrides.omitDailySummaryService ? {} : { dailySummaryService }),
+      ...(runtimeOverrides.omitMonthlySummaryService ? {} : { monthlySummaryService }),
+      ...(runtimeOverrides.monthlySummaryEnabled !== undefined
+        ? { monthlySummaryEnabled: runtimeOverrides.monthlySummaryEnabled }
+        : {}),
       poller,
       config,
       logger,
@@ -245,6 +269,7 @@ describe('KookCommandHandler', () => {
       kookClient,
       matchProcessor,
       dailySummaryService,
+      monthlySummaryService,
       poller,
       logger,
       handler,
@@ -1196,7 +1221,7 @@ describe('KookCommandHandler', () => {
       expect(reply2).toContain('!pubg resume');
     });
 
-    it('returns help listing all 13 subcommands including !pubg today and !pubg ai', async () => {
+    it('returns help listing all 14 subcommands including !pubg today, !pubg month, and !pubg ai', async () => {
       const h = createHarness();
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-h1', content: '!pubg help' }));
 
@@ -1209,6 +1234,7 @@ describe('KookCommandHandler', () => {
         'list',
         'last',
         'today',
+        'month',
         'start',
         'pause',
         'resume',
@@ -1254,6 +1280,158 @@ describe('KookCommandHandler', () => {
         expect.stringContaining('暂未启用'),
         { replyMsgId: 'msg-t3' },
       );
+    });
+
+    it('handles !pubg month disabled state, 06:00 gaming-month default, explicit past/realtime months, invalid/future months, no_matches, and never marks sent', async () => {
+      // 1. Explicitly disabled -> exact tempTargetId reply
+      const disabledH = createHarness({}, { monthlySummaryEnabled: false });
+      await disabledH.handler.handleEvent(
+        makeEvent({ author_id: 'm-user', msg_id: 'msg-m-dis', content: '!pubg month' }),
+      );
+      expect(disabledH.monthlySummaryService.pushMonthlySummary).not.toHaveBeenCalled();
+      expect(disabledH.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        '本频道未启用月度战报功能。',
+        { tempTargetId: 'm-user' },
+      );
+
+      // 2. Service omitted -> exact tempTargetId reply
+      const omittedH = createHarness({}, { omitMonthlySummaryService: true });
+      await omittedH.handler.handleEvent(
+        makeEvent({ author_id: 'm-user', msg_id: 'msg-m-omit', content: '!pubg month 2026-11' }),
+      );
+      expect(omittedH.kookClient.sendChannelMessage).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        '本频道未启用月度战报功能。',
+        { tempTargetId: 'm-user' },
+      );
+
+      // 3. No arg at 2026-12-01 04:00+08:00 (before 06:00 gaming-day rollover -> gaming month 2026-11 -> default prev 2026-10)
+      const preRolloverH = createHarness(
+        { timezone: 'Asia/Shanghai' },
+        { nowMs: () => Date.parse('2026-12-01T04:00:00+08:00') },
+      );
+      await preRolloverH.handler.handleEvent(
+        makeEvent({ author_id: 'm-user', msg_id: 'msg-m-pre', content: '!pubg month' }),
+      );
+      expect(preRolloverH.monthlySummaryService.pushMonthlySummary).toHaveBeenCalledWith({
+        yearMonth: '2026-10',
+        force: true,
+        markAsSent: false,
+        priority: 'high',
+      });
+
+      // 4. No arg at 2026-12-01 06:00+08:00 (gaming month 2026-12 -> default prev 2026-11), plus explicit past & realtime
+      const h = createHarness(
+        { timezone: 'Asia/Shanghai' },
+        { nowMs: () => Date.parse('2026-12-01T06:00:00+08:00') },
+      );
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'm-user', msg_id: 'msg-m-def', content: '!pubg month' }),
+      );
+      expect(h.monthlySummaryService.pushMonthlySummary).toHaveBeenLastCalledWith({
+        yearMonth: '2026-11',
+        force: true,
+        markAsSent: false,
+        priority: 'high',
+      });
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'm-user', msg_id: 'msg-m-past', content: '!pubg month 2026-10' }),
+      );
+      expect(h.monthlySummaryService.pushMonthlySummary).toHaveBeenLastCalledWith({
+        yearMonth: '2026-10',
+        force: true,
+        markAsSent: false,
+        priority: 'high',
+      });
+
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'm-user', msg_id: 'msg-m-cur', content: '!pubg month 2026-12' }),
+      );
+      expect(h.monthlySummaryService.pushMonthlySummary).toHaveBeenLastCalledWith({
+        yearMonth: '2026-12',
+        force: true,
+        markAsSent: false,
+        priority: 'high',
+      });
+      expect(h.kookClient.sendChannelMessage).not.toHaveBeenCalled();
+
+      // 5. Invalid format & future month -> tempTargetId friendly replies, zero service calls
+      for (const badArg of ['2026-13', '2026-00', '2026/11', 'abc', '2026-11 extra']) {
+        await h.handler.handleEvent(
+          makeEvent({ author_id: 'm-user', content: `!pubg month ${badArg}` }),
+        );
+      }
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'm-user', content: '!pubg month 2027-01' }),
+      );
+      expect(h.monthlySummaryService.pushMonthlySummary).toHaveBeenCalledTimes(3);
+      for (const call of h.kookClient.sendChannelMessage.mock.calls) {
+        expect(call[2]).toEqual({ tempTargetId: 'm-user' });
+      }
+      expect(h.kookClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('YYYY-MM');
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('未来月份');
+
+      // 6. no_matches (historical & realtime) -> tempTargetId friendly prompt
+      h.monthlySummaryService.pushMonthlySummary.mockResolvedValueOnce({
+        sent: false,
+        yearMonth: '2026-09',
+        matchCount: 0,
+        playerCount: 0,
+        isRealtime: false,
+        skippedReason: 'no_matches',
+      });
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'm-user', content: '!pubg month 2026-09' }),
+      );
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('2026-09');
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('暂无');
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[2]).toEqual({
+        tempTargetId: 'm-user',
+      });
+
+      h.monthlySummaryService.pushMonthlySummary.mockResolvedValueOnce({
+        sent: false,
+        yearMonth: '2026-12',
+        matchCount: 0,
+        playerCount: 0,
+        isRealtime: true,
+        skippedReason: 'no_matches',
+      });
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'm-user', content: '!pubg month 2026-12' }),
+      );
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('本月');
+      expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('暂无');
+    });
+
+    it('shows monthly report switch & last sent status in !pubg status and never exposes retention config', async () => {
+      const h = createHarness();
+      await h.handler.handleEvent(
+        makeEvent({ author_id: 'viewer-1', msg_id: 'msg-st-m1', content: '!pubg status' }),
+      );
+      const statusText = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      expect(statusText).toContain('月度战报');
+      expect(statusText).toContain('2026-11');
+      expect(statusText).toContain('已推送');
+      for (const forbidden of [
+        'MATCH_CACHE_RETENTION_DAYS',
+        'PROCESSED_MATCH_RETENTION_DAYS',
+        'DAILY_STATS_RETENTION_MONTHS',
+        'DATA_CLEANUP_HOUR',
+        '保留期',
+      ]) {
+        expect(statusText).not.toContain(forbidden);
+      }
+
+      const offH = createHarness({}, { monthlySummaryEnabled: false });
+      await offH.handler.handleEvent(
+        makeEvent({ author_id: 'viewer-1', msg_id: 'msg-st-m2', content: '!pubg status' }),
+      );
+      const offStatusText = offH.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
+      expect(offStatusText).toContain('月度战报');
+      expect(offStatusText).toContain('已关闭');
     });
   });
 
@@ -2060,5 +2238,53 @@ describe('detectPublicKeyLeak & MultiChannelCommandRouter (RF-4)', () => {
     expect(statusText).toContain('`open`');
     expect(statusText).not.toContain('super-secret-raw-pubg-key');
     expect(statusText).not.toContain('sk-super-secret-raw-llm-key');
+  });
+
+  it('forwards monthlySummaryService and monthlySummaryEnabled from ChannelRuntimeLike in MultiChannelCommandRouter', async () => {
+    const db = openDatabase(':memory:');
+    openDbs.push(db);
+    const chEnabled = makeFakeRuntime(db, 'chan-m-on', { source: 'file' });
+    const chDisabled = makeFakeRuntime(db, 'chan-m-off', { source: 'dynamic' });
+
+    const pushMonthlySummary = vi.fn(async (opts?: { yearMonth?: string }) => ({
+      sent: true,
+      yearMonth: opts?.yearMonth ?? '2026-11',
+      matchCount: 5,
+      playerCount: 2,
+      isRealtime: false,
+    }));
+    const getLastSentStatus = vi.fn(() => ({ lastTargetMonth: '2026-11', sentValue: null }));
+
+    const runtimeOn: ChannelRuntimeLike = {
+      ...chEnabled.runtime,
+      monthlySummaryEnabled: true,
+      monthlySummaryService: { pushMonthlySummary, getLastSentStatus },
+    };
+    const runtimeOff: ChannelRuntimeLike = {
+      ...chDisabled.runtime,
+      monthlySummaryEnabled: false,
+      monthlySummaryService: { pushMonthlySummary, getLastSentStatus },
+    };
+
+    const h = makeRouterHarness([runtimeOn, runtimeOff]);
+    await h.router.handleEvent(
+      makeEvent({ target_id: 'chan-m-on', author_id: 'u1', msg_id: 'mm-1', content: '!pubg month 2026-11' }),
+    );
+    expect(pushMonthlySummary).toHaveBeenCalledWith({
+      yearMonth: '2026-11',
+      force: true,
+      markAsSent: false,
+      priority: 'high',
+    });
+
+    await h.router.handleEvent(
+      makeEvent({ target_id: 'chan-m-off', author_id: 'u2', msg_id: 'mm-2', content: '!pubg month' }),
+    );
+    expect(pushMonthlySummary).toHaveBeenCalledTimes(1);
+    expect(h.restClient.sendChannelMessage).toHaveBeenCalledWith(
+      'chan-m-off',
+      '本频道未启用月度战报功能。',
+      { tempTargetId: 'u2' },
+    );
   });
 });

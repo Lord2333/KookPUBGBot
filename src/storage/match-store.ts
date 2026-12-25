@@ -23,17 +23,21 @@ export interface MatchStoreStats {
 
 export const SENTINEL_ROSTER_ID = '*';
 export const DEFAULT_MAX_RETRIES = 3;
+export const DEFAULT_PROCESSED_MATCH_PURGE_BATCH_SIZE = 1000;
 
 const AUTO_PUSH_PAUSED_KEY = 'auto_push_paused';
 const LAST_POLL_AT_KEY = 'last_poll_at';
 
-const TERMINAL_STATUSES: ReadonlySet<string> = new Set<MatchStatus>([
+const TERMINAL_STATUS_LIST = [
   'pushed',
   'failed',
   'baselined',
   'skipped_old',
   'skipped_mode',
-]);
+] as const satisfies readonly MatchStatus[];
+
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set<MatchStatus>(TERMINAL_STATUS_LIST);
+const TERMINAL_STATUS_SQL_LIST = TERMINAL_STATUS_LIST.map((s) => `'${s}'`).join(', ');
 
 interface MatchStatusRow {
   roster_id: string;
@@ -289,4 +293,58 @@ export class MatchStore {
   setLastNotifiedVersion(version: string): void {
     this.globalMeta.setLastNotifiedVersion(version);
   }
+
+  static clearOldTerminalErrorsGlobal(db: DatabaseSync, cutoffIso: string): number {
+    return clearOldTerminalErrorsGlobal(db, cutoffIso);
+  }
+
+  static purgeOldTerminalMatchesGlobal(
+    db: DatabaseSync,
+    cutoffIso: string,
+    batchSize: number = DEFAULT_PROCESSED_MATCH_PURGE_BATCH_SIZE,
+  ): number {
+    return purgeOldTerminalMatchesGlobal(db, cutoffIso, batchSize);
+  }
+}
+
+export function clearOldTerminalErrorsGlobal(db: DatabaseSync, cutoffIso: string): number {
+  const result = db
+    .prepare(
+      `UPDATE processed_matches
+       SET last_error = NULL
+       WHERE last_error IS NOT NULL
+         AND status IN (${TERMINAL_STATUS_SQL_LIST})
+         AND updated_at < ?`,
+    )
+    .run(cutoffIso);
+  return Number(result.changes);
+}
+
+export function purgeOldTerminalMatchesGlobal(
+  db: DatabaseSync,
+  cutoffIso: string,
+  batchSize: number = DEFAULT_PROCESSED_MATCH_PURGE_BATCH_SIZE,
+): number {
+  const effectiveBatchSize = Math.max(1, Math.floor(batchSize));
+  const stmt = db.prepare(
+    `DELETE FROM processed_matches
+     WHERE rowid IN (
+       SELECT rowid
+       FROM processed_matches
+       WHERE status IN (${TERMINAL_STATUS_SQL_LIST})
+         AND updated_at < ?
+       LIMIT ?
+     )`,
+  );
+
+  let totalDeleted = 0;
+  while (true) {
+    const result = stmt.run(cutoffIso, effectiveBatchSize);
+    const changes = Number(result.changes);
+    totalDeleted += changes;
+    if (changes < effectiveBatchSize) {
+      break;
+    }
+  }
+  return totalDeleted;
 }

@@ -24,6 +24,12 @@ export interface PubgParticipant {
   heals?: number;
   boosts?: number;
   deathType?: string;
+  weaponsAcquired?: number;
+  walkDistance?: number;
+  rideDistance?: number;
+  swimDistance?: number;
+  roadKills?: number;
+  vehicleDestroys?: number;
 }
 
 export interface PubgRoster {
@@ -64,6 +70,22 @@ export interface FunHighlight {
   accountId?: string;
 }
 
+export interface NonGunNotableMoment {
+  category: 'throwable' | 'melee' | 'vehicle';
+  weaponLabel: string;
+  kills: number;
+  damage: number;
+  distanceM?: number;
+  isWinMatch?: boolean;
+}
+
+export interface NonGunMatchBreakdown {
+  throwableKills?: Record<string, number>;
+  meleeKills?: Record<string, number>;
+  vehicleKills?: { impact?: number; explosion?: number };
+  moments?: NonGunNotableMoment[];
+}
+
 export interface PlayerTelemetrySignals {
   accountId: string;
   throwableDamage: number;
@@ -73,7 +95,18 @@ export interface PlayerTelemetrySignals {
   healAmount: number;
   vehicleKills: number;
   meleeKills: number;
+  meleeDamage?: number;
   crossbowKills: number;
+  crossbowDamage?: number;
+  vehicleImpactKills?: number;
+  vehicleImpactDamage?: number;
+  vehicleExplosionKills?: number;
+  vehicleExplosionDamage?: number;
+  medPickups?: number;
+  boostPickups?: number;
+  smokePickups?: number;
+  lv3GearPickups?: number;
+  nonGunBreakdown?: NonGunMatchBreakdown;
   friendlyFireDamageDealt: number;
   friendlyFireKnocks: number;
   friendlyFireKills: number;

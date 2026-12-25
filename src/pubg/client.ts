@@ -872,6 +872,12 @@ export class PubgClient {
           heals: asNumber(stats.heals),
           boosts: asNumber(stats.boosts),
           deathType: asString(stats.deathType),
+          weaponsAcquired: asNumber(stats.weaponsAcquired),
+          walkDistance: asNumber(stats.walkDistance),
+          rideDistance: asNumber(stats.rideDistance),
+          swimDistance: asNumber(stats.swimDistance),
+          roadKills: asNumber(stats.roadKills),
+          vehicleDestroys: asNumber(stats.vehicleDestroys),
         });
       } else if (item.type === 'roster') {
         rawRosterById.set(id, item);

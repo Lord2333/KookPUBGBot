@@ -5,7 +5,14 @@ import type {
   ChannelLlmConfig,
   ChannelSource,
 } from '../config/channels-config.js';
-import type { AppConfig, PollScheduleEntry } from '../config/env.js';
+import {
+  checkMaxMatchAgeAgainstRetention,
+  DEFAULT_MONTHLY_SUMMARY_ENABLED,
+  DEFAULT_MONTHLY_SUMMARY_HOUR,
+  DEFAULT_RETENTION_CONFIG,
+  type AppConfig,
+  type PollScheduleEntry,
+} from '../config/env.js';
 import type { KookRestClient } from '../kook/rest-client.js';
 import type { TelemetrySemaphore } from '../pipeline/telemetry-semaphore.js';
 import type { PubgKeyPool } from '../pubg/key-pool.js';
@@ -13,6 +20,7 @@ import type { PubgReadCache } from '../pubg/match-cache.js';
 import type { PlaywrightCardRenderer } from '../render/card-renderer.js';
 import type { SafeDnsLookupFn } from '../security/ssrf-guard.js';
 import type { ChannelStore, DynamicChannelRecord } from '../storage/channel-store.js';
+import type { ChannelRetentionPolicy } from '../storage/data-retention.js';
 import {
   ChannelRuntime,
   type ChannelHealthSnapshot,
@@ -44,11 +52,16 @@ export interface ChannelManagerOptions {
   pubgKeyPool: Pick<PubgKeyPool, 'acquireClient'>;
   matchCache: Pick<PubgReadCache, 'getOrFetchMatch' | 'getOrExtractTelemetry'>;
   telemetrySemaphore: Pick<TelemetrySemaphore, 'run'>;
-  cardRenderer: Pick<PlaywrightCardRenderer, 'render' | 'renderDailySummary'>;
+  cardRenderer: Pick<
+    PlaywrightCardRenderer,
+    'render' | 'renderDailySummary' | 'renderMonthlySummary'
+  >;
   kookClient: Pick<KookRestClient, 'uploadAsset' | 'sendChannelImage' | 'sendChannelMessage'>;
   logger?: ChannelRuntimeLogger;
   nowMs?: () => number;
   maxStartupJitterMs?: number;
+  monthlyInitialJitterMs?: number;
+  monthlyCheckIntervalMs?: number;
   runPollersImmediatelyOnStart?: boolean;
   llmFetchImpl?: typeof fetch;
   llmLookupImpl?: SafeDnsLookupFn;
@@ -119,6 +132,7 @@ function serializeChannelConfigForDiff(config: ChannelConfig): string {
     includeArcade: config.includeArcade,
     includeCustom: config.includeCustom,
     dailySummaryEnabled: config.dailySummaryEnabled,
+    monthlySummaryEnabled: config.monthlySummaryEnabled ?? DEFAULT_MONTHLY_SUMMARY_ENABLED,
     timezone: config.timezone,
     adviceMode: config.adviceMode,
     llm,
@@ -177,6 +191,8 @@ export class ChannelManager {
   private readonly logger: ChannelRuntimeLogger;
   private readonly nowMs: () => number;
   private readonly maxStartupJitterMs: number;
+  private readonly monthlyInitialJitterMs?: number;
+  private readonly monthlyCheckIntervalMs?: number;
   private readonly runPollersImmediatelyOnStart: boolean;
   private readonly llmFetchImpl?: typeof fetch;
   private readonly llmLookupImpl?: SafeDnsLookupFn;
@@ -203,6 +219,8 @@ export class ChannelManager {
     this.nowMs = options.nowMs ?? (() => Date.now());
     const jitter = options.maxStartupJitterMs ?? DEFAULT_MAX_STARTUP_JITTER_MS;
     this.maxStartupJitterMs = Number.isFinite(jitter) && jitter > 0 ? Math.floor(jitter) : 0;
+    this.monthlyInitialJitterMs = options.monthlyInitialJitterMs;
+    this.monthlyCheckIntervalMs = options.monthlyCheckIntervalMs;
     this.runPollersImmediatelyOnStart = options.runPollersImmediatelyOnStart ?? true;
     this.llmFetchImpl = options.llmFetchImpl;
     this.llmLookupImpl = options.llmLookupImpl;
@@ -243,6 +261,40 @@ export class ChannelManager {
     }
     const dynamic = this.channelStore.findByChannelId(channelId);
     return dynamic ? 'dynamic' : null;
+  }
+
+  getChannelRetentionPolicy(channelId: string): ChannelRetentionPolicy | undefined {
+    const active = this.runtimes.get(channelId);
+    if (active) {
+      return {
+        timezone: active.config.timezone,
+        monthlySummaryEnabled: active.monthlySummaryEnabled,
+        enabled: true,
+      };
+    }
+    const fileConfig = this.fileManagedConfigs.get(channelId);
+    if (fileConfig) {
+      return {
+        timezone: fileConfig.timezone,
+        monthlySummaryEnabled:
+          fileConfig.monthlySummaryEnabled ??
+          this.appConfig.monthlySummaryEnabled ??
+          DEFAULT_MONTHLY_SUMMARY_ENABLED,
+        enabled: fileConfig.enabled,
+      };
+    }
+    const dynamic = this.channelStore.findByChannelId(channelId);
+    if (dynamic) {
+      return {
+        timezone: dynamic.timezone,
+        monthlySummaryEnabled:
+          dynamic.monthlySummaryEnabled ??
+          this.appConfig.monthlySummaryEnabled ??
+          DEFAULT_MONTHLY_SUMMARY_ENABLED,
+        enabled: dynamic.enabled,
+      };
+    }
+    return undefined;
   }
 
   async startAll(): Promise<void> {
@@ -595,10 +647,22 @@ export class ChannelManager {
 
   private buildFileManagedMap(configs: readonly ChannelConfig[]): Map<string, ChannelConfig> {
     const map = new Map<string, ChannelConfig>();
+    const processedMatchDays =
+      this.appConfig.retention?.processedMatchDays ?? DEFAULT_RETENTION_CONFIG.processedMatchDays;
     for (const cfg of configs) {
       const existing = map.get(cfg.channelId);
       if (!existing || sourcePriority(cfg.source) < sourcePriority(existing.source)) {
         map.set(cfg.channelId, cloneChannelConfig(cfg));
+      }
+    }
+    for (const cfg of map.values()) {
+      const warning = checkMaxMatchAgeAgainstRetention(
+        cfg.maxMatchAgeMinutes,
+        processedMatchDays,
+        cfg.channelId,
+      );
+      if (warning) {
+        this.logger.warn({ channelId: cfg.channelId }, warning);
       }
     }
     return map;
@@ -629,6 +693,15 @@ export class ChannelManager {
       telemetrySemaphore: this.telemetrySemaphore,
       cardRenderer: this.cardRenderer,
       kookClient: this.kookClient,
+      matchCacheRetentionDays:
+        this.appConfig.retention?.matchCacheDays ?? DEFAULT_RETENTION_CONFIG.matchCacheDays,
+      monthlySummaryHour: this.appConfig.monthlySummaryHour ?? DEFAULT_MONTHLY_SUMMARY_HOUR,
+      ...(this.monthlyInitialJitterMs !== undefined
+        ? { monthlyInitialJitterMs: this.monthlyInitialJitterMs }
+        : {}),
+      ...(this.monthlyCheckIntervalMs !== undefined
+        ? { monthlyCheckIntervalMs: this.monthlyCheckIntervalMs }
+        : {}),
       logger: this.logger,
       nowMs: this.nowMs,
       runImmediatelyOnStart: this.runPollersImmediatelyOnStart,
@@ -640,6 +713,15 @@ export class ChannelManager {
   }
 
   private resolveDynamicChannelConfig(record: DynamicChannelRecord): ChannelConfig | null {
+    const ageWarning = checkMaxMatchAgeAgainstRetention(
+      record.maxMatchAgeMinutes,
+      this.appConfig.retention?.processedMatchDays ?? DEFAULT_RETENTION_CONFIG.processedMatchDays,
+      record.channelId,
+    );
+    if (ageWarning) {
+      this.logger.warn({ channelId: record.channelId }, ageWarning);
+    }
+
     let pubgApiKey: string | undefined;
     if (record.useDefaultPubgKey) {
       if (!this.appConfig.dynamicAllowDefaultPubgKey) {
@@ -760,6 +842,10 @@ export class ChannelManager {
       includeArcade: record.includeArcade,
       includeCustom: record.includeCustom,
       dailySummaryEnabled: record.dailySummaryEnabled,
+      monthlySummaryEnabled:
+        record.monthlySummaryEnabled ??
+        this.appConfig.monthlySummaryEnabled ??
+        DEFAULT_MONTHLY_SUMMARY_ENABLED,
       timezone: record.timezone,
       adviceMode,
       ...(llm !== undefined ? { llm } : {}),

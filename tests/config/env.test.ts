@@ -3,7 +3,11 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadConfig, resolveLegacyPrimaryChannelId } from '../../src/config/env.js';
+import {
+  checkMaxMatchAgeAgainstRetention,
+  loadConfig,
+  resolveLegacyPrimaryChannelId,
+} from '../../src/config/env.js';
 
 const BASE_ENV: NodeJS.ProcessEnv = {
   KOOK_BOT_TOKEN: 'test-kook-token',
@@ -76,6 +80,14 @@ describe('loadConfig', () => {
       renderMaxQueueSize: 50,
       browserMaxRendersBeforeRecycle: 50,
       systemNotifyChannelId: 'channel-123',
+      retention: {
+        matchCacheDays: 1,
+        processedMatchDays: 15,
+        dailyStatsMonths: 1,
+        cleanupHour: 4,
+      },
+      monthlySummaryEnabled: true,
+      monthlySummaryHour: 10,
     });
   });
 
@@ -858,5 +870,99 @@ describe('loadConfig', () => {
       ]),
     ).toBeUndefined();
   });
-});
 
+  it('parses host-only retention and monthly summary env vars with strict bounds (RF-2)', () => {
+    const cwd = makeTempDir();
+
+    const custom = loadConfig(
+      {
+        ...BASE_ENV,
+        MATCH_CACHE_RETENTION_DAYS: '30',
+        PROCESSED_MATCH_RETENTION_DAYS: '15',
+        DAILY_STATS_RETENTION_MONTHS: '36',
+        DATA_CLEANUP_HOUR: '0',
+        MONTHLY_SUMMARY_ENABLED: 'false',
+        MONTHLY_SUMMARY_HOUR: '23',
+      },
+      cwd,
+    );
+    expect(custom.retention).toEqual({
+      matchCacheDays: 30,
+      processedMatchDays: 15,
+      dailyStatsMonths: 36,
+      cleanupHour: 0,
+    });
+    expect(custom.monthlySummaryEnabled).toBe(false);
+    expect(custom.monthlySummaryHour).toBe(23);
+
+    const upper = loadConfig(
+      {
+        ...BASE_ENV,
+        MATCH_CACHE_RETENTION_DAYS: '1',
+        PROCESSED_MATCH_RETENTION_DAYS: '365',
+        DAILY_STATS_RETENTION_MONTHS: '1',
+        DATA_CLEANUP_HOUR: '23',
+        MONTHLY_SUMMARY_ENABLED: '1',
+        MONTHLY_SUMMARY_HOUR: '0',
+      },
+      cwd,
+    );
+    expect(upper.retention).toEqual({
+      matchCacheDays: 1,
+      processedMatchDays: 365,
+      dailyStatsMonths: 1,
+      cleanupHour: 23,
+    });
+    expect(upper.monthlySummaryEnabled).toBe(true);
+    expect(upper.monthlySummaryHour).toBe(0);
+
+    // Hard floor: PROCESSED_MATCH_RETENTION_DAYS < 15 must fail fast
+    expect(() =>
+      loadConfig({ ...BASE_ENV, PROCESSED_MATCH_RETENTION_DAYS: '14' }, cwd),
+    ).toThrow(/PROCESSED_MATCH_RETENTION_DAYS/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, PROCESSED_MATCH_RETENTION_DAYS: '0' }, cwd),
+    ).toThrow(/PROCESSED_MATCH_RETENTION_DAYS/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, PROCESSED_MATCH_RETENTION_DAYS: '366' }, cwd),
+    ).toThrow(/PROCESSED_MATCH_RETENTION_DAYS/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, PROCESSED_MATCH_RETENTION_DAYS: '15.5' }, cwd),
+    ).toThrow(/PROCESSED_MATCH_RETENTION_DAYS/);
+
+    // Other bounds
+    expect(() =>
+      loadConfig({ ...BASE_ENV, MATCH_CACHE_RETENTION_DAYS: '0' }, cwd),
+    ).toThrow(/MATCH_CACHE_RETENTION_DAYS/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, MATCH_CACHE_RETENTION_DAYS: '31' }, cwd),
+    ).toThrow(/MATCH_CACHE_RETENTION_DAYS/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, DAILY_STATS_RETENTION_MONTHS: '0' }, cwd),
+    ).toThrow(/DAILY_STATS_RETENTION_MONTHS/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, DAILY_STATS_RETENTION_MONTHS: '37' }, cwd),
+    ).toThrow(/DAILY_STATS_RETENTION_MONTHS/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, DATA_CLEANUP_HOUR: '24' }, cwd),
+    ).toThrow(/DATA_CLEANUP_HOUR/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, DATA_CLEANUP_HOUR: '-1' }, cwd),
+    ).toThrow(/DATA_CLEANUP_HOUR/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, MONTHLY_SUMMARY_ENABLED: 'maybe' }, cwd),
+    ).toThrow(/MONTHLY_SUMMARY_ENABLED/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, MONTHLY_SUMMARY_HOUR: '24' }, cwd),
+    ).toThrow(/MONTHLY_SUMMARY_HOUR/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, MONTHLY_SUMMARY_HOUR: '-1' }, cwd),
+    ).toThrow(/MONTHLY_SUMMARY_HOUR/);
+  });
+
+  it('provides warning helper when maxMatchAgeMinutes >= processedMatchDays * 1440', () => {
+    expect(checkMaxMatchAgeAgainstRetention(21599, 15, 'ch-1')).toBeNull();
+    expect(checkMaxMatchAgeAgainstRetention(21600, 15, 'ch-1')).toMatch(/maxMatchAgeMinutes \(21600\).*ch-1/);
+    expect(checkMaxMatchAgeAgainstRetention(30000, 15)).toMatch(/maxMatchAgeMinutes \(30000\).*global config/);
+  });
+});

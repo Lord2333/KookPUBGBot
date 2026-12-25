@@ -53,6 +53,23 @@ export interface SeedPlayerInput {
   platform?: PubgPlatform;
 }
 
+export interface RetentionConfig {
+  matchCacheDays: number;
+  processedMatchDays: number;
+  dailyStatsMonths: number;
+  cleanupHour: number;
+}
+
+export const DEFAULT_RETENTION_CONFIG: Readonly<RetentionConfig> = Object.freeze({
+  matchCacheDays: 1,
+  processedMatchDays: 15,
+  dailyStatsMonths: 1,
+  cleanupHour: 4,
+});
+
+export const DEFAULT_MONTHLY_SUMMARY_ENABLED = true;
+export const DEFAULT_MONTHLY_SUMMARY_HOUR = 10;
+
 export interface AppConfig {
   kookBotToken: string;
   kookChannelId?: string;
@@ -100,6 +117,37 @@ export interface AppConfig {
   renderMaxQueueSize: number;
   browserMaxRendersBeforeRecycle: number;
   systemNotifyChannelId?: string;
+  // Host-only retention & monthly summary settings (Phase 1 v3; optional for Wave 1 fixture compatibility, always populated by loadConfig)
+  retention?: RetentionConfig;
+  monthlySummaryEnabled?: boolean;
+  monthlySummaryHour?: number;
+}
+
+export type LoadedAppConfig = AppConfig & {
+  retention: RetentionConfig;
+  monthlySummaryEnabled: boolean;
+  monthlySummaryHour: number;
+};
+
+export function checkMaxMatchAgeAgainstRetention(
+  maxMatchAgeMinutes: number,
+  processedMatchDays: number,
+  channelId?: string,
+): string | null {
+  const retentionMinutes = processedMatchDays * 1440;
+  if (maxMatchAgeMinutes >= retentionMinutes) {
+    const target = channelId ? `channel "${channelId}"` : 'global config';
+    return (
+      `Configuration warning: maxMatchAgeMinutes (${maxMatchAgeMinutes}) for ${target} ` +
+      `is >= PROCESSED_MATCH_RETENTION_DAYS * 1440 (${processedMatchAgeMinutesLabel(processedMatchDays, retentionMinutes)}). ` +
+      `Matches older than ${processedMatchDays} days may be purged before maxMatchAgeMinutes expires.`
+    );
+  }
+  return null;
+}
+
+function processedMatchAgeMinutesLabel(processedMatchDays: number, retentionMinutes: number): string {
+  return `${processedMatchDays} * 1440 = ${retentionMinutes}`;
 }
 
 const pubgPlatformSchema = z.enum(PUBG_PLATFORMS);
@@ -466,6 +514,14 @@ const rawEnvSchema = z.object({
     10000,
   ),
   SYSTEM_NOTIFY_CHANNEL_ID: z.string().optional(),
+  // Host-only server-side data retention settings (strictly .env only, never exposed in channels.json/DM/commands)
+  MATCH_CACHE_RETENTION_DAYS: intRangeEnvSchema('MATCH_CACHE_RETENTION_DAYS', 1, 1, 30),
+  PROCESSED_MATCH_RETENTION_DAYS: intRangeEnvSchema('PROCESSED_MATCH_RETENTION_DAYS', 15, 15, 365),
+  DAILY_STATS_RETENTION_MONTHS: intRangeEnvSchema('DAILY_STATS_RETENTION_MONTHS', 1, 1, 36),
+  DATA_CLEANUP_HOUR: intRangeEnvSchema('DATA_CLEANUP_HOUR', 4, 0, 23),
+  // Monthly summary settings
+  MONTHLY_SUMMARY_ENABLED: booleanEnvSchema('MONTHLY_SUMMARY_ENABLED', true),
+  MONTHLY_SUMMARY_HOUR: intRangeEnvSchema('MONTHLY_SUMMARY_HOUR', 10, 0, 23),
 });
 
 export function resolveLegacyPrimaryChannelId(
@@ -489,7 +545,7 @@ export function resolveLegacyPrimaryChannelId(
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
   cwd: string = process.cwd(),
-): AppConfig {
+): LoadedAppConfig {
   const result = rawEnvSchema.safeParse(env);
   if (!result.success) {
     const formatted = result.error.issues
@@ -668,5 +724,13 @@ export function loadConfig(
     renderMaxQueueSize: data.RENDER_MAX_QUEUE_SIZE,
     browserMaxRendersBeforeRecycle: data.BROWSER_MAX_RENDERS_BEFORE_RECYCLE,
     ...(systemNotifyChannelId !== undefined ? { systemNotifyChannelId } : {}),
+    retention: {
+      matchCacheDays: data.MATCH_CACHE_RETENTION_DAYS,
+      processedMatchDays: data.PROCESSED_MATCH_RETENTION_DAYS,
+      dailyStatsMonths: data.DAILY_STATS_RETENTION_MONTHS,
+      cleanupHour: data.DATA_CLEANUP_HOUR,
+    },
+    monthlySummaryEnabled: data.MONTHLY_SUMMARY_ENABLED,
+    monthlySummaryHour: data.MONTHLY_SUMMARY_HOUR,
   };
 }

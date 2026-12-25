@@ -5,6 +5,8 @@ import { createDailySummaryReviewProvider } from '../src/advice/daily-summary-pr
 import type { DailySummaryReviewContext } from '../src/advice/daily-summary-types.js';
 import { createAdviceProvider } from '../src/advice/factory.js';
 import { OpenAiCompatLlmClient } from '../src/advice/llm-client.js';
+import { createMonthlySummaryReviewProvider } from '../src/advice/monthly-summary-provider.js';
+import type { MonthlyReportCardViewModel } from '../src/advice/monthly-summary-types.js';
 import type { MatchAdviceContext } from '../src/advice/types.js';
 import { LLM_SCOPES, LLM_STYLES, type LlmConfig } from '../src/config/env.js';
 import type { MatchReportViewModel } from '../src/render/card-html.js';
@@ -523,6 +525,395 @@ async function renderVariant(
   );
 }
 
+const MONTHLY_DAY_SAMPLES: Record<
+  number,
+  { matches: number; wins: number; kills: number; damage: number }
+> = {
+  1: { matches: 3, wins: 0, kills: 11, damage: 1840 },
+  2: { matches: 4, wins: 1, kills: 18, damage: 2920 },
+  4: { matches: 5, wins: 2, kills: 26, damage: 4160 },
+  5: { matches: 6, wins: 1, kills: 24, damage: 3890 },
+  7: { matches: 3, wins: 0, kills: 9, damage: 1520 },
+  9: { matches: 4, wins: 1, kills: 19, damage: 3110 },
+  11: { matches: 5, wins: 0, kills: 16, damage: 2640 },
+  12: { matches: 4, wins: 1, kills: 17, damage: 2850 },
+  13: { matches: 6, wins: 3, kills: 34, damage: 5410 },
+  15: { matches: 3, wins: 0, kills: 10, damage: 1690 },
+  18: { matches: 4, wins: 1, kills: 20, damage: 3180 },
+  19: { matches: 5, wins: 2, kills: 28, damage: 4520 },
+  20: { matches: 3, wins: 1, kills: 14, damage: 2340 },
+  22: { matches: 4, wins: 0, kills: 13, damage: 2110 },
+  25: { matches: 5, wins: 2, kills: 25, damage: 4080 },
+  26: { matches: 4, wins: 1, kills: 19, damage: 3040 },
+  28: { matches: 3, wins: 0, kills: 8, damage: 1430 },
+  30: { matches: 3, wins: 1, kills: 15, damage: 2480 },
+};
+
+const MOCK_MONTHLY_SUMMARY: MonthlyReportCardViewModel = {
+  adviceMode: 'rules',
+  summary: {
+    yearMonth: '2026-12',
+    year: 2026,
+    month: 12,
+    periodStartDate: '2026-12-01',
+    periodEndDate: '2026-12-31',
+    isRealtime: false,
+    channelName: '今晚吃鸡小分队',
+    timezone: 'Asia/Shanghai',
+    totalMatches: 74,
+    totalWins: 17,
+    winRate: 23.0,
+    totalKills: 316,
+    totalDamage: 51210,
+    activeDays: 18,
+    restDays: 13,
+    activePlayerCount: 4,
+    enhancedStatsCoverage: 1,
+    calendarWeeks: 5,
+    calendarCells: [
+      {
+        date: '2026-11-30',
+        dayOfMonth: 30,
+        inCurrentMonth: false,
+        isFuture: false,
+        matches: 0,
+        wins: 0,
+        kills: 0,
+        damage: 0,
+        heatLevel: 'out',
+      },
+      ...Array.from({ length: 31 }, (_, idx) => {
+        const day = idx + 1;
+        const sample = MONTHLY_DAY_SAMPLES[day];
+        if (!sample) {
+          return {
+            date: `2026-12-${String(day).padStart(2, '0')}`,
+            dayOfMonth: day,
+            inCurrentMonth: true,
+            isFuture: false,
+            matches: 0,
+            wins: 0,
+            kills: 0,
+            damage: 0,
+            heatLevel: 'rest' as const,
+          };
+        }
+        const heatLevel =
+          sample.wins >= 3
+            ? ('win3' as const)
+            : sample.wins === 2
+              ? ('win2' as const)
+              : sample.wins === 1
+                ? ('win1' as const)
+                : ('play' as const);
+        return {
+          date: `2026-12-${String(day).padStart(2, '0')}`,
+          dayOfMonth: day,
+          inCurrentMonth: true,
+          isFuture: false,
+          matches: sample.matches,
+          wins: sample.wins,
+          kills: sample.kills,
+          damage: sample.damage,
+          heatLevel,
+        };
+      }),
+      ...[1, 2, 3].map((day) => ({
+        date: `2027-01-${String(day).padStart(2, '0')}`,
+        dayOfMonth: day,
+        inCurrentMonth: false,
+        isFuture: false,
+        matches: 0,
+        wins: 0,
+        kills: 0,
+        damage: 0,
+        heatLevel: 'out' as const,
+      })),
+    ],
+    radarCards: [
+      {
+        kind: 'peak',
+        title: '本月巅峰之夜',
+        headline: '12/13 3鸡/6局',
+        subtitle: '胜率 50% · 全队 34 杀',
+        accent: 'gold',
+      },
+      {
+        kind: 'streak',
+        title: '最长连鸡节奏',
+        headline: '4 连鸡',
+        subtitle: '12/19–12/20 火力全开',
+        accent: 'cyan',
+      },
+      {
+        kind: 'worst',
+        title: '最惨坐牢夜',
+        headline: '12/11 0鸡/5局',
+        subtitle: '均排 #13.6 · 颗粒无收',
+        accent: 'red',
+      },
+    ],
+    players: [
+      {
+        accountId: 'account.alpha',
+        pubgName: 'Ares_Sniper98k',
+        displayName: '阿强',
+        matchesPlayed: 68,
+        wins: 16,
+        winRate: 23.5,
+        totalKills: 132,
+        totalAssists: 46,
+        totalDeaths: 51,
+        kda: 3.49,
+        totalDamage: 21840,
+        avgDamage: 321.2,
+        damageBarPct: 100,
+        totalRevives: 18,
+        compositeScore: 138.3,
+        isMvp: true,
+        avgThrowablePickups: 5.4,
+        avgThrowablesUsed: 3.8,
+        throwableUseRatio: 0.7,
+        avgSmokePickups: 2.3,
+        avgEndgameThrowablesUsed: 1.4,
+        avgMedPickups: 3.1,
+        avgBoostPickups: 4.5,
+        avgHeals: 2.8,
+        avgBoosts: 4.1,
+        avgHealAmount: 132,
+        avgWeaponsAcquired: 4.2,
+        lv3GearPickups: 24,
+        killToDbnoRatio: 0.88,
+        headshotRate: 0.34,
+        longestKill: 318,
+        earlyDeathRate: 0.1,
+        avgNearestTeammateAtDeathM: 64,
+        bluezoneDeathCount: 1,
+        selfKillCount: 0,
+        totalFriendlyFireDamage: 12,
+        avgWalkDistance: 2180,
+        avgRideDistance: 1760,
+        nonGunKills: 12,
+        nonGunDamage: 980,
+        enhancedStatsMatches: 68,
+      },
+      {
+        accountId: 'account.bravo',
+        pubgName: 'LaoWang_Medic',
+        displayName: '老王',
+        matchesPlayed: 71,
+        wins: 16,
+        winRate: 22.5,
+        totalKills: 76,
+        totalAssists: 62,
+        totalDeaths: 54,
+        kda: 2.56,
+        totalDamage: 12860,
+        avgDamage: 181.1,
+        damageBarPct: 59,
+        totalRevives: 44,
+        compositeScore: 102.2,
+        isMvp: false,
+        avgThrowablePickups: 4.9,
+        avgThrowablesUsed: 3.4,
+        throwableUseRatio: 0.69,
+        avgSmokePickups: 3.2,
+        avgEndgameThrowablesUsed: 1.6,
+        avgMedPickups: 4.6,
+        avgBoostPickups: 4.9,
+        avgHeals: 4.2,
+        avgBoosts: 4.4,
+        avgHealAmount: 186,
+        avgWeaponsAcquired: 3.6,
+        lv3GearPickups: 19,
+        killToDbnoRatio: 0.74,
+        headshotRate: 0.21,
+        longestKill: 196,
+        earlyDeathRate: 0.08,
+        avgNearestTeammateAtDeathM: 38,
+        bluezoneDeathCount: 0,
+        selfKillCount: 0,
+        totalFriendlyFireDamage: 0,
+        avgWalkDistance: 2040,
+        avgRideDistance: 1980,
+        nonGunKills: 8,
+        nonGunDamage: 625,
+        enhancedStatsMatches: 71,
+      },
+      {
+        accountId: 'account.charlie',
+        pubgName: 'XiaoChen_RushB',
+        displayName: '小陈',
+        matchesPlayed: 56,
+        wins: 12,
+        winRate: 21.4,
+        totalKills: 68,
+        totalAssists: 34,
+        totalDeaths: 49,
+        kda: 2.08,
+        totalDamage: 10120,
+        avgDamage: 180.7,
+        damageBarPct: 46,
+        totalRevives: 14,
+        compositeScore: 85.2,
+        isMvp: false,
+        avgThrowablePickups: 5.1,
+        avgThrowablesUsed: 1.4,
+        throwableUseRatio: 0.27,
+        avgSmokePickups: 1.1,
+        avgEndgameThrowablesUsed: 0.4,
+        avgMedPickups: 2.8,
+        avgBoostPickups: 3.3,
+        avgHeals: 2.4,
+        avgBoosts: 3.0,
+        avgHealAmount: 98,
+        avgWeaponsAcquired: 4.5,
+        lv3GearPickups: 14,
+        killToDbnoRatio: 0.71,
+        headshotRate: 0.24,
+        longestKill: 164,
+        earlyDeathRate: 0.29,
+        avgNearestTeammateAtDeathM: 148,
+        bluezoneDeathCount: 3,
+        selfKillCount: 1,
+        totalFriendlyFireDamage: 46,
+        avgWalkDistance: 2490,
+        avgRideDistance: 1210,
+        nonGunKills: 6,
+        nonGunDamage: 510,
+        enhancedStatsMatches: 56,
+      },
+      {
+        accountId: 'account.delta',
+        pubgName: '91_MrDeng',
+        displayName: '邓先森',
+        matchesPlayed: 42,
+        wins: 9,
+        winRate: 21.4,
+        totalKills: 40,
+        totalAssists: 28,
+        totalDeaths: 34,
+        kda: 2.0,
+        totalDamage: 6390,
+        avgDamage: 152.1,
+        damageBarPct: 29,
+        totalRevives: 11,
+        compositeScore: 79.9,
+        isMvp: false,
+        avgThrowablePickups: 3.8,
+        avgThrowablesUsed: 2.5,
+        throwableUseRatio: 0.66,
+        avgSmokePickups: 1.9,
+        avgEndgameThrowablesUsed: 1.0,
+        avgMedPickups: 2.9,
+        avgBoostPickups: 3.7,
+        avgHeals: 2.7,
+        avgBoosts: 3.5,
+        avgHealAmount: 114,
+        avgWeaponsAcquired: 3.7,
+        lv3GearPickups: 11,
+        killToDbnoRatio: 0.68,
+        headshotRate: 0.18,
+        longestKill: 214,
+        earlyDeathRate: 0.12,
+        avgNearestTeammateAtDeathM: 52,
+        bluezoneDeathCount: 1,
+        selfKillCount: 0,
+        totalFriendlyFireDamage: 0,
+        avgWalkDistance: 1880,
+        avgRideDistance: 2340,
+        nonGunKills: 4,
+        nonGunDamage: 380,
+        enhancedStatsMatches: 42,
+      },
+    ],
+    nonGun: {
+      throwable: {
+        category: 'throwable',
+        title: '道具战果',
+        badge: '爆破狂魔',
+        kills: 19,
+        damage: 1642,
+        chips: [
+          { label: '破片手雷', value: 12 },
+          { label: '燃烧瓶', value: 4 },
+          { label: '铁拳', value: 2 },
+          { label: 'C4 炸药', value: 1 },
+        ],
+        defaultStory: '全队本月投掷物淘汰 19 人，累计造成 1,642 伤害，主力为破片手雷。',
+      },
+      melee: {
+        category: 'melee',
+        title: '冷兵器战果',
+        badge: '整活大师',
+        kills: 4,
+        damage: 418,
+        chips: [
+          { label: '平底锅', value: 2 },
+          { label: '十字弩', value: 1 },
+          { label: '撬棍', value: 1 },
+        ],
+        defaultStory: '本月冷兵器与十字弩淘汰 4 人，累计伤害 418，平底锅立下汗马功劳。',
+      },
+      vehicle: {
+        category: 'vehicle',
+        title: '载具战果',
+        badge: '秋名山车神',
+        kills: 7,
+        damage: 685,
+        chips: [
+          { label: '碾压撞杀', value: 5 },
+          { label: '扫爆载具', value: 2 },
+          { label: '炸毁载具', value: 9 },
+        ],
+        defaultStory: '本月载具淘汰 7 人（撞杀 5 / 爆炸 2），累计伤害 685，炸毁载具 9 辆。',
+      },
+    },
+  },
+  review: {
+    source: 'rules',
+    playerReviews: [
+      {
+        accountId: 'account.alpha',
+        roleTag: '火力核心',
+        badge: '全队支柱',
+        loot: '场均药/能量拾 3.1/4.5、烟雾 2.3 颗、拾取三级甲/头/包 24 次；投掷物拾 5.4 用 3.8（转化率 70%）。',
+        fight: '出战 68 局赢 16 鸡，场均 321 伤、KDA 3.49（爆头 34%），早死率 10%、阵亡距队友均距 64m。',
+        advice: '整体攻防节奏稳定，下月保持与队友的交叉架枪和道具沟通，冲击更高胜率。',
+      },
+      {
+        accountId: 'account.bravo',
+        roleTag: '战地神医',
+        badge: '续航支柱',
+        loot: '场均药/能量拾 4.6/4.9、烟雾 3.2 颗、拾取三级甲/头/包 19 次；投掷物拾 4.9 用 3.4（转化率 69%）。',
+        fight: '出战 71 局赢 16 鸡，场均 181 伤、KDA 2.56（救援 44 次），早死率 8%、阵亡距队友均距 38m。',
+        advice: '团队保障拉满，下月可在中距离交叉补枪上再果断一步，提升队伍终结效率。',
+      },
+      {
+        accountId: 'account.charlie',
+        roleTag: '突击先锋',
+        badge: '仓鼠屯雷',
+        loot: '场均药/能量拾 2.8/3.3、烟雾 1.1 颗、拾取三级甲/头/包 14 次；投掷物拾 5.1 用 1.4（转化率 27%）。',
+        fight: '出战 56 局赢 12 鸡，场均 181 伤、KDA 2.08，早死率 29%、阵亡距队友均距 148m，毒圈倒地 3 次。',
+        advice: '投掷物转化率仅 27%，接战与决赛圈主动封烟压雷；收紧与队友距离至 80m 内互架。',
+      },
+      {
+        accountId: 'account.delta',
+        roleTag: '稳健转移',
+        badge: '公路管家',
+        loot: '场均药/能量拾 2.9/3.7、烟雾 1.9 颗、拾取三级甲/头/包 11 次；投掷物拾 3.8 用 2.5（转化率 66%）。',
+        fight: '出战 42 局赢 9 鸡，场均 152 伤、KDA 2.00（爆头 18%），转点均行 2.3km、阵亡距队友均距 52m。',
+        advice: '转移节奏稳健，下月可多参与正面拉枪换血，配合主力扩大中期击倒优势。',
+      },
+    ],
+    funStories: {
+      throwable: '全队本月投掷物淘汰 19 人，累计造成 1,642 伤害，主力为破片手雷。',
+      melee: '本月冷兵器与十字弩淘汰 4 人，累计伤害 418，平底锅立下汗马功劳。',
+      vehicle: '本月载具淘汰 7 人（撞杀 5 / 爆炸 2），累计伤害 685，炸毁载具 9 辆。',
+    },
+  },
+};
+
 async function renderDailyVariant(
   renderer: PlaywrightCardRenderer,
   vm: DailySummaryCardViewModel,
@@ -539,6 +930,25 @@ async function renderDailyVariant(
 
   console.log(
     `Generated daily summary preview: ${outputPath} (${width}x${height}px, ${sizeKb} KB, ${elapsedMs}ms)`,
+  );
+}
+
+async function renderMonthlyVariant(
+  renderer: PlaywrightCardRenderer,
+  vm: MonthlyReportCardViewModel,
+  outputPath: string,
+): Promise<void> {
+  const startedAt = Date.now();
+  const pngBuffer = await renderer.renderMonthlySummary(vm);
+  await writeFile(outputPath, pngBuffer);
+
+  const width = pngBuffer.readUInt32BE(16);
+  const height = pngBuffer.readUInt32BE(20);
+  const elapsedMs = Date.now() - startedAt;
+  const sizeKb = (pngBuffer.length / 1024).toFixed(1);
+
+  console.log(
+    `Generated monthly summary preview: ${outputPath} (${width}x${height}px, ${sizeKb} KB, ${elapsedMs}ms)`,
   );
 }
 
@@ -722,12 +1132,16 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const useLlm = args.includes('--llm');
   const isDaily = args.includes('--daily');
+  const isMonthly = args.includes('--monthly');
   const isAll = args.includes('--all');
-  const positionalArg = args.find((arg) => arg !== '--llm' && arg !== '--daily' && arg !== '--all');
+  const positionalArg = args.find(
+    (arg) => arg !== '--llm' && arg !== '--daily' && arg !== '--monthly' && arg !== '--all',
+  );
 
   let llmClient: OpenAiCompatLlmClient | null = null;
   let adviceProvider: ReturnType<typeof createAdviceProvider> | null = null;
   let dailyProvider: ReturnType<typeof createDailySummaryReviewProvider> | null = null;
+  let monthlyProvider: ReturnType<typeof createMonthlySummaryReviewProvider> | null = null;
 
   if (useLlm) {
     const llmConfig = loadPreviewLlmConfig(process.env);
@@ -743,6 +1157,9 @@ async function main(): Promise<void> {
     });
     adviceProvider = createAdviceProvider('llm', previewLogger, previewLlmConfig, { llmClient });
     dailyProvider = createDailySummaryReviewProvider('llm', previewLogger, previewLlmConfig, {
+      llmClient,
+    });
+    monthlyProvider = createMonthlySummaryReviewProvider('llm', previewLogger, previewLlmConfig, {
       llmClient,
     });
     console.log(
@@ -779,11 +1196,31 @@ async function main(): Promise<void> {
     };
   };
 
+  const resolveMonthlyVm = async (
+    vm: MonthlyReportCardViewModel,
+  ): Promise<MonthlyReportCardViewModel> => {
+    if (!monthlyProvider) {
+      return vm;
+    }
+    const review = await monthlyProvider.generate(vm.summary);
+    return {
+      ...vm,
+      review,
+    };
+  };
+
   try {
     if (isDaily) {
       const outputPath = resolve(process.cwd(), positionalArg ?? 'preview-daily-summary.png');
       const vm = await resolveDailyVm(MOCK_DAILY_SUMMARY);
       await renderDailyVariant(renderer, vm, outputPath);
+      return;
+    }
+
+    if (isMonthly) {
+      const outputPath = resolve(process.cwd(), positionalArg ?? 'preview-monthly-summary.png');
+      const vm = await resolveMonthlyVm(MOCK_MONTHLY_SUMMARY);
+      await renderMonthlyVariant(renderer, vm, outputPath);
       return;
     }
 
@@ -807,6 +1244,11 @@ async function main(): Promise<void> {
         renderer,
         await resolveDailyVm(MOCK_DAILY_SUMMARY),
         resolve(process.cwd(), 'preview-daily-summary.png'),
+      );
+      await renderMonthlyVariant(
+        renderer,
+        await resolveMonthlyVm(MOCK_MONTHLY_SUMMARY),
+        resolve(process.cwd(), 'preview-monthly-summary.png'),
       );
       return;
     }

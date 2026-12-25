@@ -8,7 +8,44 @@ import { GlobalMetaStore } from '../../src/storage/global-meta-store.js';
 import {
   MIGRATED_FROM_V1_AT_KEY,
   MIGRATED_LEGACY_CHANNEL_ID_KEY,
+  V2_SCHEMA_SQL,
+  runMigrations,
 } from '../../src/storage/migrations.js';
+
+const EXPECTED_V3_TABLES = [
+  'bot_meta',
+  'channel_meta',
+  'channel_players',
+  'channels',
+  'daily_match_stats',
+  'invite_codes',
+  'match_report_cache',
+  'processed_matches',
+];
+
+const EXPECTED_V3_NEW_DAILY_COLS: Array<{ name: string; type: string; notnull: number; dflt_value: string | null }> = [
+  { name: 'weapons_acquired', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'walk_distance', type: 'REAL', notnull: 1, dflt_value: '0' },
+  { name: 'ride_distance', type: 'REAL', notnull: 1, dflt_value: '0' },
+  { name: 'swim_distance', type: 'REAL', notnull: 1, dflt_value: '0' },
+  { name: 'road_kills', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'vehicle_destroys', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'melee_kills', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'melee_damage', type: 'REAL', notnull: 1, dflt_value: '0' },
+  { name: 'crossbow_kills', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'crossbow_damage', type: 'REAL', notnull: 1, dflt_value: '0' },
+  { name: 'vehicle_impact_kills', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'vehicle_impact_damage', type: 'REAL', notnull: 1, dflt_value: '0' },
+  { name: 'vehicle_explosion_kills', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'vehicle_explosion_damage', type: 'REAL', notnull: 1, dflt_value: '0' },
+  { name: 'med_pickups', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'boost_pickups', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'smoke_pickups', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'lv3_gear_pickups', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'endgame_throwables_used', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'nearest_teammate_at_death_m', type: 'REAL', notnull: 0, dflt_value: null },
+  { name: 'non_gun_breakdown_json', type: 'TEXT', notnull: 0, dflt_value: null },
+];
 
 const V1_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS players (
@@ -99,7 +136,16 @@ function listTables(db: DatabaseSync): string[] {
   ).map((r) => r.name);
 }
 
-describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
+function createV2DatabaseFile(dbPath: string, seedFn?: (db: DatabaseSync) => void): void {
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec(V2_SCHEMA_SQL);
+  db.exec('PRAGMA user_version = 2;');
+  seedFn?.(db);
+  db.close();
+}
+
+describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
   const openDbs: DatabaseSync[] = [];
   const tempDirs: string[] = [];
 
@@ -121,7 +167,7 @@ describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
     }
   });
 
-  it('initializes fresh blank DB with all 7 v2 tables and PRAGMA user_version = 2', () => {
+  it('initializes fresh blank DB with all 8 v3 tables, 57 daily_match_stats columns, indexes, and PRAGMA user_version = 3', () => {
     const db = openDatabase(':memory:');
     openDbs.push(db);
 
@@ -129,23 +175,47 @@ describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
       (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version,
     );
     expect(version).toBe(SCHEMA_VERSION);
-    expect(version).toBe(2);
+    expect(version).toBe(3);
 
-    expect(listTables(db)).toEqual([
-      'bot_meta',
-      'channel_meta',
-      'channel_players',
-      'channels',
-      'daily_match_stats',
-      'invite_codes',
-      'processed_matches',
-    ]);
+    expect(listTables(db)).toEqual(EXPECTED_V3_TABLES);
 
     const dailyCols = db.prepare('PRAGMA table_info(daily_match_stats)').all() as Array<{
       name: string;
+      type: string;
+      notnull: number;
+      dflt_value: string | null;
     }>;
-    expect(dailyCols).toHaveLength(36);
+    expect(dailyCols).toHaveLength(57);
     expect(dailyCols[0]?.name).toBe('channel_id');
+    for (const expectedCol of EXPECTED_V3_NEW_DAILY_COLS) {
+      const actual = dailyCols.find((c) => c.name === expectedCol.name);
+      expect(actual, `column ${expectedCol.name} should exist`).toBeDefined();
+      expect(actual?.type).toBe(expectedCol.type);
+      expect(actual?.notnull).toBe(expectedCol.notnull);
+      expect(actual?.dflt_value).toBe(expectedCol.dflt_value);
+    }
+
+    const channelCols = db.prepare('PRAGMA table_info(channels)').all() as Array<{
+      name: string;
+      type: string;
+      notnull: number;
+      dflt_value: string | null;
+    }>;
+    const monthlyCol = channelCols.find((c) => c.name === 'monthly_summary_enabled');
+    expect(monthlyCol).toMatchObject({
+      name: 'monthly_summary_enabled',
+      type: 'INTEGER',
+      notnull: 1,
+      dflt_value: '1',
+    });
+
+    const indexes = (
+      db
+        .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")
+        .all() as Array<{ name: string; tbl_name: string }>
+    ).map((idx) => `${idx.tbl_name}:${idx.name}`);
+    expect(indexes).toContain('match_report_cache:idx_match_report_cache_expires_at');
+    expect(indexes).toContain('processed_matches:idx_processed_matches_updated_at');
 
     const playerIndexes = (
       db
@@ -158,6 +228,29 @@ describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
     ]);
     const uniqueIdx = playerIndexes.find((i) => i.name === 'idx_channel_players_kook_unique');
     expect(uniqueIdx?.sql).toMatch(/WHERE\s+kook_user_id\s+IS\s+NOT\s+NULL/i);
+  });
+
+  it('sets PRAGMA auto_vacuum = INCREMENTAL (2) before WAL on brand-new real disk file DB (RF-1)', () => {
+    const dir = makeTempDir('kook-pubg-autovac-');
+    const dbPath = join(dir, 'fresh-disk.sqlite');
+
+    const db = openDatabase(dbPath);
+    openDbs.push(db);
+
+    const autoVacuum = Number(
+      (db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum: number }).auto_vacuum,
+    );
+    expect(autoVacuum).toBe(2);
+
+    const journalMode = String(
+      (db.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode,
+    ).toLowerCase();
+    expect(journalMode).toBe('wal');
+
+    const version = Number(
+      (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version,
+    );
+    expect(version).toBe(3);
   });
 
   it('creates 0600 VACUUM INTO backup, migrates all 4 tables (35+1 cols) and 6 channel bot_meta keys losslessly, keeps last_notified_version, and is idempotent on reopen', () => {
@@ -275,17 +368,9 @@ describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
     const bakPlayers = backupDb.prepare('SELECT COUNT(*) AS cnt FROM players').get() as { cnt: number };
     expect(bakPlayers.cnt).toBe(2);
 
-    // Migrated DB must have v2 schema with no leftover _v1_* or players tables
-    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(2);
-    expect(listTables(db)).toEqual([
-      'bot_meta',
-      'channel_meta',
-      'channel_players',
-      'channels',
-      'daily_match_stats',
-      'invite_codes',
-      'processed_matches',
-    ]);
+    // Migrated DB must have v3 schema (v1 -> v2 -> v3 chained) with no leftover _v1_* or players tables
+    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
+    expect(listTables(db)).toEqual(EXPECTED_V3_TABLES);
 
     // Verify players migrated with channel_id
     const players = db
@@ -321,11 +406,11 @@ describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
       { channel_id: legacyChannelId, match_id: 'm-2', roster_id: '*', status: 'baselined' },
     ]);
 
-    // Verify all 35 business columns + channel_id preserved identically
+    // Verify all 35 business columns + channel_id + 21 v3 default columns preserved identically
     const dailyRow = db
       .prepare('SELECT * FROM daily_match_stats WHERE channel_id = ? AND match_id = ?')
       .get(legacyChannelId, 'm-1') as Record<string, unknown>;
-    expect(Object.keys(dailyRow)).toHaveLength(36);
+    expect(Object.keys(dailyRow)).toHaveLength(57);
     expect(dailyRow).toMatchObject({
       channel_id: legacyChannelId,
       match_id: 'm-1',
@@ -434,15 +519,15 @@ describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
     expect(listTables(checkDb)).not.toContain('channel_players');
   });
 
-  it('fails fast when user_version > 2 without mutating database', () => {
+  it('fails fast when user_version > 3 without mutating database', () => {
     const dir = makeTempDir();
     const dbPath = join(dir, 'future.sqlite');
     const futureDb = new DatabaseSync(dbPath);
-    futureDb.exec('PRAGMA user_version = 3;');
+    futureDb.exec('PRAGMA user_version = 4;');
     futureDb.exec('CREATE TABLE future_table (id INTEGER PRIMARY KEY);');
     futureDb.close();
 
-    expect(() => openDatabase(dbPath)).toThrow(/Unsupported SQLite schema version 3/);
+    expect(() => openDatabase(dbPath)).toThrow(/Unsupported SQLite schema version 4/);
 
     // Ensure journal_mode was NOT flipped to WAL and table was untouched
     const verify = new DatabaseSync(dbPath, { readOnly: true });
@@ -455,11 +540,11 @@ describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
   it('skips creating backup files for :memory: and file: URI databases', () => {
     const mem = openDatabase(':memory:');
     openDbs.push(mem);
-    expect(Number((mem.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(2);
+    expect(Number((mem.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
 
     const fileUriDb = openDatabase('file:mig_test_mem?mode=memory&cache=shared');
     openDbs.push(fileUriDb);
-    expect(Number((fileUriDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(2);
+    expect(Number((fileUriDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
     expect(listTables(fileUriDb)).toContain('channels');
   });
 
@@ -493,7 +578,7 @@ describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
     expect(listTables(verify)).not.toContain('channel_players');
   });
 
-  it('migrates empty v1 DB without requiring legacyPrimaryChannelId', () => {
+  it('migrates empty v1 DB without requiring legacyPrimaryChannelId and reaches v3', () => {
     const dir = makeTempDir();
     const dbPath = join(dir, 'empty-v1.sqlite');
     createV1DatabaseFile(dbPath, (v1) => {
@@ -510,8 +595,162 @@ describe('SQLite v1 -> v2 schema migrations (RF-1)', () => {
 
     const db = openDatabase(dbPath);
     openDbs.push(db);
-    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(2);
+    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
     expect(new GlobalMetaStore(db).getLastNotifiedVersion()).toBe('1.0.2');
     expect(new GlobalMetaStore(db).get('daily_summary_last_match_ms_other')).toBe('123');
   });
+
+  it('migrates v2 DB to v3 losslessly without creating VACUUM INTO backup, adds 21 cols + monthly_summary_enabled + cache table + indexes, and is idempotent (RF-1)', () => {
+    const dir = makeTempDir('kook-pubg-v2v3-');
+    const dbPath = join(dir, 'v2.sqlite');
+    const nowIso = '2026-12-25T00:00:00.000Z';
+
+    createV2DatabaseFile(dbPath, (v2) => {
+      v2.prepare(
+        `INSERT INTO channels (channel_id, guild_id, owner_kook_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run('ch-1', 'g-1', 'owner-1', nowIso, nowIso);
+
+      v2.prepare(
+        `INSERT INTO processed_matches (channel_id, match_id, roster_id, status, retry_count, last_error, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run('ch-1', 'm-1', 'r-1', 'pushed', 0, null, nowIso);
+
+      v2.prepare(
+        `INSERT INTO daily_match_stats (
+          channel_id, match_id, account_id, gaming_date, pubg_name, display_name, roster_id,
+          rank, total_teams, won, map_zh, mode_label,
+          started_at_ms, finished_at_ms, duration_sec,
+          kills, assists, deaths, dbnos, damage_dealt, revives,
+          survival_time_sec, headshot_kills, longest_kill,
+          heals, boosts, heal_amount,
+          throwable_pickups, throwables_used, throwable_damage, throwable_kills,
+          friendly_fire_damage, died_outside_safe_zone, self_killed,
+          telemetry_degraded, recorded_at
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?
+        )`,
+      ).run(
+        'ch-1', 'm-1', 'acc-1', '2026-12-20', 'Alice', '阿丽', 'r-1',
+        2, 24, 0, '艾伦格', '经典四排 FPP',
+        1000, 2000, 1000,
+        5, 1, 1, 3, 450.5, 2,
+        980, 1, 150.2,
+        2, 3, 120.5,
+        4, 2, 55.0, 1,
+        0, 0, 0,
+        0, nowIso,
+      );
+    });
+
+    const db = openDatabase(dbPath);
+    openDbs.push(db);
+
+    // Must NOT create any VACUUM INTO backup copy for v2 -> v3
+    const backupFiles = readdirSync(dir).filter((f) => f.includes('.bak.'));
+    expect(backupFiles).toEqual([]);
+
+    // Existing v2 disk DB keeps auto_vacuum = 0 (NONE) without running full VACUUM
+    const autoVacuum = Number(
+      (db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum: number }).auto_vacuum,
+    );
+    expect(autoVacuum).toBe(0);
+
+    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
+    expect(listTables(db)).toEqual(EXPECTED_V3_TABLES);
+
+    // Existing channel gets monthly_summary_enabled = 1
+    const chRow = db
+      .prepare('SELECT channel_id, monthly_summary_enabled FROM channels WHERE channel_id = ?')
+      .get('ch-1') as { channel_id: string; monthly_summary_enabled: number };
+    expect(chRow).toEqual({ channel_id: 'ch-1', monthly_summary_enabled: 1 });
+
+    // Existing daily_match_stats row preserved with 21 new default columns
+    const statRow = db
+      .prepare('SELECT * FROM daily_match_stats WHERE channel_id = ? AND match_id = ?')
+      .get('ch-1', 'm-1') as Record<string, unknown>;
+    expect(Object.keys(statRow)).toHaveLength(57);
+    expect(statRow.kills).toBe(5);
+    expect(statRow.damage_dealt).toBe(450.5);
+    expect(statRow.weapons_acquired).toBe(0);
+    expect(statRow.walk_distance).toBe(0);
+    expect(statRow.ride_distance).toBe(0);
+    expect(statRow.swim_distance).toBe(0);
+    expect(statRow.road_kills).toBe(0);
+    expect(statRow.vehicle_destroys).toBe(0);
+    expect(statRow.melee_kills).toBe(0);
+    expect(statRow.melee_damage).toBe(0);
+    expect(statRow.crossbow_kills).toBe(0);
+    expect(statRow.crossbow_damage).toBe(0);
+    expect(statRow.vehicle_impact_kills).toBe(0);
+    expect(statRow.vehicle_impact_damage).toBe(0);
+    expect(statRow.vehicle_explosion_kills).toBe(0);
+    expect(statRow.vehicle_explosion_damage).toBe(0);
+    expect(statRow.med_pickups).toBe(0);
+    expect(statRow.boost_pickups).toBe(0);
+    expect(statRow.smoke_pickups).toBe(0);
+    expect(statRow.lv3_gear_pickups).toBe(0);
+    expect(statRow.endgame_throwables_used).toBe(0);
+    expect(statRow.nearest_teammate_at_death_m).toBeNull();
+    expect(statRow.non_gun_breakdown_json).toBeNull();
+
+    // Indexes present
+    const indexes = (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")
+        .all() as Array<{ name: string }>
+    ).map((r) => r.name);
+    expect(indexes).toContain('idx_match_report_cache_expires_at');
+    expect(indexes).toContain('idx_processed_matches_updated_at');
+
+    // Re-running runMigrations returns noop_v3
+    expect(runMigrations(db, dbPath)).toEqual({ action: 'noop_v3' });
+
+    // Re-running v2 -> v3 when some columns already exist is idempotent
+    db.exec('PRAGMA user_version = 2;');
+    const rerunResult = runMigrations(db, dbPath);
+    expect(rerunResult).toEqual({ action: 'migrated_v2_to_v3' });
+    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
+
+    // Partial-column v2 DB
+    const partialDb = new DatabaseSync(':memory:');
+    openDbs.push(partialDb);
+    partialDb.exec(V2_SCHEMA_SQL);
+    partialDb.exec('ALTER TABLE daily_match_stats ADD COLUMN weapons_acquired INTEGER NOT NULL DEFAULT 0;');
+    partialDb.exec('ALTER TABLE channels ADD COLUMN monthly_summary_enabled INTEGER NOT NULL DEFAULT 1;');
+    partialDb.exec('PRAGMA user_version = 2;');
+    expect(runMigrations(partialDb, ':memory:')).toEqual({ action: 'migrated_v2_to_v3' });
+    expect(partialDb.prepare('PRAGMA table_info(daily_match_stats)').all()).toHaveLength(57);
+  });
+
+  it('returns accurate MigrationResult actions for initialized_v3 and migrated_v1_to_v3', () => {
+    const freshDb = new DatabaseSync(':memory:');
+    openDbs.push(freshDb);
+    expect(runMigrations(freshDb, ':memory:')).toEqual({ action: 'initialized_v3' });
+    expect(runMigrations(freshDb, ':memory:')).toEqual({ action: 'noop_v3' });
+
+    const v1Db = new DatabaseSync(':memory:');
+    openDbs.push(v1Db);
+    v1Db.exec(V1_SCHEMA_SQL);
+    v1Db
+      .prepare(
+        `INSERT INTO players (account_id, pubg_name, platform, display_name, kook_user_id, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('acc-1', 'Alice', 'steam', null, null, 1, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+    const res = runMigrations(v1Db, ':memory:', { legacyPrimaryChannelId: 'ch-legacy' });
+    expect(res.action).toBe('migrated_v1_to_v3');
+    expect(res.migratedCounts?.players).toBe(1);
+    expect(v1Db.prepare('PRAGMA table_info(daily_match_stats)').all()).toHaveLength(57);
+    expect(listTables(v1Db)).toEqual(EXPECTED_V3_TABLES);
+  });
 });
+

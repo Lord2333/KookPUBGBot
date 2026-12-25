@@ -378,4 +378,122 @@ describe('loadFileChannelsConfig', () => {
     expect(loaded.channels[0]?.llm?.apiKey).toBe('sk-ch1-example');
     expect(loaded.channels[0]?.llm?.allowPrivateUrl).toBe(false);
   });
+
+  it('inherits and overrides monthlySummaryEnabled across .env, defaults, and channels[]', () => {
+    const cwd = makeTempDir();
+    mkdirSync(join(cwd, 'data'), { recursive: true });
+    writeFileSync(
+      join(cwd, 'data', 'channels.json'),
+      JSON.stringify({
+        version: 1,
+        defaults: {
+          monthlySummaryEnabled: false,
+        },
+        channels: [
+          { channelId: 'ch-inherit', pubgApiKey: 'env:PUBG_KEY' },
+          { channelId: 'ch-override', pubgApiKey: 'env:PUBG_KEY', monthlySummaryEnabled: true },
+        ],
+      }),
+      'utf8',
+    );
+    const env: NodeJS.ProcessEnv = {
+      KOOK_BOT_TOKEN: 'tok',
+      PUBG_KEY: 'ok-pubg',
+      MONTHLY_SUMMARY_ENABLED: 'true',
+    };
+    const loaded = loadFileChannelsConfig(loadConfig(env, cwd), env, cwd);
+    expect(loaded.defaults.monthlySummaryEnabled).toBe(false);
+    expect(loaded.channels[0]?.monthlySummaryEnabled).toBe(false);
+    expect(loaded.channels[1]?.monthlySummaryEnabled).toBe(true);
+
+    // Without channels.json, legacy channel inherits global MONTHLY_SUMMARY_ENABLED
+    const legacyCwd = makeTempDir();
+    const legacyEnv: NodeJS.ProcessEnv = {
+      KOOK_BOT_TOKEN: 'tok',
+      KOOK_CHANNEL_ID: 'legacy-1',
+      PUBG_API_KEY: 'ok-pubg',
+      MONTHLY_SUMMARY_ENABLED: 'false',
+    };
+    const legacyLoaded = loadFileChannelsConfig(loadConfig(legacyEnv, legacyCwd), legacyEnv, legacyCwd);
+    expect(legacyLoaded.defaults.monthlySummaryEnabled).toBe(false);
+    expect(legacyLoaded.channels[0]?.monthlySummaryEnabled).toBe(false);
+  });
+
+  it('strictly rejects any retention fields and monthlySummaryHour in channels.json (RF-2)', () => {
+    const cwd = makeTempDir();
+    mkdirSync(join(cwd, 'data'), { recursive: true });
+    const filePath = join(cwd, 'data', 'channels.json');
+    const env: NodeJS.ProcessEnv = { KOOK_BOT_TOKEN: 'tok', PUBG_KEY: 'ok-pubg' };
+
+    const forbiddenFields: Array<[string, unknown]> = [
+      ['retention', { matchCacheDays: 2 }],
+      ['matchCacheRetentionDays', 2],
+      ['processedMatchRetentionDays', 30],
+      ['dailyStatsRetentionMonths', 3],
+      ['dataCleanupHour', 5],
+      ['monthlySummaryHour', 9],
+      ['matchCacheDays', 2],
+      ['processedMatchDays', 30],
+      ['dailyStatsMonths', 3],
+      ['cleanupHour', 5],
+    ];
+
+    for (const [key, val] of forbiddenFields) {
+      // Root
+      writeFileSync(
+        filePath,
+        JSON.stringify({
+          version: 1,
+          [key]: val,
+          channels: [{ channelId: 'ch-1', pubgApiKey: 'env:PUBG_KEY' }],
+        }),
+      );
+      expect(() => loadFileChannelsConfig(loadConfig(env, cwd), env, cwd)).toThrow(/unrecognized/i);
+
+      // Defaults
+      writeFileSync(
+        filePath,
+        JSON.stringify({
+          version: 1,
+          defaults: { [key]: val },
+          channels: [{ channelId: 'ch-1', pubgApiKey: 'env:PUBG_KEY' }],
+        }),
+      );
+      expect(() => loadFileChannelsConfig(loadConfig(env, cwd), env, cwd)).toThrow(/unrecognized/i);
+
+      // Channel entry
+      writeFileSync(
+        filePath,
+        JSON.stringify({
+          version: 1,
+          channels: [{ channelId: 'ch-1', pubgApiKey: 'env:PUBG_KEY', [key]: val }],
+        }),
+      );
+      expect(() => loadFileChannelsConfig(loadConfig(env, cwd), env, cwd)).toThrow(/unrecognized/i);
+    }
+  });
+
+  it('emits warning when channel maxMatchAgeMinutes >= processedMatchDays * 1440', () => {
+    const cwd = makeTempDir();
+    mkdirSync(join(cwd, 'data'), { recursive: true });
+    writeFileSync(
+      join(cwd, 'data', 'channels.json'),
+      JSON.stringify({
+        version: 1,
+        channels: [
+          { channelId: 'ch-warn', pubgApiKey: 'env:PUBG_KEY', maxMatchAgeMinutes: 21600 },
+          { channelId: 'ch-ok', pubgApiKey: 'env:PUBG_KEY', maxMatchAgeMinutes: 21599 },
+        ],
+      }),
+    );
+    const env: NodeJS.ProcessEnv = {
+      KOOK_BOT_TOKEN: 'tok',
+      PUBG_KEY: 'ok-pubg',
+      PROCESSED_MATCH_RETENTION_DAYS: '15',
+    };
+    const loaded = loadFileChannelsConfig(loadConfig(env, cwd), env, cwd);
+    expect(loaded.warnings).toHaveLength(1);
+    expect(loaded.warnings[0]).toMatch(/maxMatchAgeMinutes \(21600\).*ch-warn/);
+  });
 });
+

@@ -22,8 +22,15 @@ export function openDatabase(dbPath: string, options: OpenDatabaseOptions = {}):
   const db = new DatabaseSync(dbPath);
   try {
     db.exec('PRAGMA busy_timeout = 5000;');
-    // Check schema version before PRAGMA journal_mode = WAL so future DB files are never mutated.
-    assertSupportedSchemaVersion(db);
+    // Check schema version before mutating pragmas so future DB files are never modified.
+    const userVersion = assertSupportedSchemaVersion(db);
+    // On brand-new empty databases, auto_vacuum MUST be set before WAL / first page write.
+    const pageCountRow = db.prepare('PRAGMA page_count').get() as
+      | { page_count?: number }
+      | undefined;
+    if (Number(pageCountRow?.page_count ?? 0) === 0 && userVersion === 0) {
+      db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+    }
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec('PRAGMA foreign_keys = ON;');
     runMigrations(db, dbPath, options, withTransaction);

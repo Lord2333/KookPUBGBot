@@ -11,6 +11,9 @@ import type {
 import type { AdviceLogger } from './advice/types.js';
 import { loadFileChannelsConfig, type LoadedChannelsResult } from './config/channels-config.js';
 import {
+  DEFAULT_MONTHLY_SUMMARY_ENABLED,
+  DEFAULT_MONTHLY_SUMMARY_HOUR,
+  DEFAULT_RETENTION_CONFIG,
   loadConfig,
   resolveLegacyPrimaryChannelId,
   type AppConfig,
@@ -57,6 +60,7 @@ import {
 } from './security/secret-box.js';
 import type { SafeDnsLookupFn } from './security/ssrf-guard.js';
 import { ChannelStore } from './storage/channel-store.js';
+import { DataRetentionService } from './storage/data-retention.js';
 import { openDatabase } from './storage/db.js';
 import { GlobalMetaStore } from './storage/global-meta-store.js';
 import { InviteCodeStore } from './storage/invite-code-store.js';
@@ -136,7 +140,7 @@ type FullKookRestClient = Pick<
 
 export type AppCardRenderer = Pick<
   PlaywrightCardRenderer,
-  'render' | 'renderDailySummary' | 'close'
+  'render' | 'renderDailySummary' | 'renderMonthlySummary' | 'close'
 >;
 
 export type AppKookWsClient = Pick<KookWsClient, 'start' | 'stop'>;
@@ -153,6 +157,7 @@ export interface AppOverrides {
   llmClient?: AppLlmClient;
   kookClient?: AppKookRestClient;
   cardRenderer?: AppCardRenderer;
+  dataRetentionService?: Pick<DataRetentionService, 'start' | 'stop'>;
   wizardCreatePubgClient?: OnboardingWizardOptions['createPubgClient'];
   wizardCreateLlmClient?: OnboardingWizardOptions['createLlmClient'];
   assertPublicLlmUrl?: OnboardingWizardOptions['assertPublicLlmUrl'];
@@ -426,6 +431,10 @@ export async function createApp(
   const db = overrides?.db ?? openDatabase(config.dbPath, { legacyPrimaryChannelId, logger });
   const ownsDb = overrides?.db === undefined;
 
+  const retention = config.retention ?? DEFAULT_RETENTION_CONFIG;
+  const monthlySummaryEnabled = config.monthlySummaryEnabled ?? DEFAULT_MONTHLY_SUMMARY_ENABLED;
+  const monthlySummaryHour = config.monthlySummaryHour ?? DEFAULT_MONTHLY_SUMMARY_HOUR;
+
   let secretBox: SecretBox | null = null;
   let channelStore: ChannelStore;
   let globalMetaStore: GlobalMetaStore;
@@ -434,6 +443,7 @@ export async function createApp(
   let cardRenderer: AppCardRenderer;
   let kookClient: FullKookRestClient;
   let channelManager: ChannelManager;
+  let dataRetentionService: Pick<DataRetentionService, 'start' | 'stop'>;
   let onboardingWizard: OnboardingWizard;
   let commandRouter: MultiChannelCommandRouter;
   let wsClient: AppKookWsClient | null = null;
@@ -565,7 +575,12 @@ export async function createApp(
             nowMs,
           }));
 
-    const matchCache = new PubgReadCache({ nowMs });
+    const matchCacheTtlCapMs = retention.matchCacheDays * 86_400_000;
+    const matchCache = new PubgReadCache({
+      matchTtlMs: Math.min(1_200_000, matchCacheTtlCapMs),
+      telemetryTtlMs: Math.min(900_000, matchCacheTtlCapMs),
+      nowMs,
+    });
     const telemetrySemaphore = new TelemetrySemaphore(config.telemetryConcurrency);
 
     cardRenderer =
@@ -607,6 +622,17 @@ export async function createApp(
       ...(overrides?.llmLookupImpl ? { llmLookupImpl: overrides.llmLookupImpl } : {}),
     });
 
+    dataRetentionService =
+      overrides?.dataRetentionService ??
+      new DataRetentionService({
+        db,
+        retention,
+        globalTimezone: config.timezone,
+        getChannelPolicy: (channelId) => channelManager.getChannelRetentionPolicy(channelId),
+        logger,
+        nowMs,
+      });
+
     const defaultPubgApiKey = loaded.defaults.pubgApiKey ?? config.pubgApiKey;
     const defaultPubgHttpProxy = loaded.defaults.pubgHttpProxy ?? config.pubgHttpProxy;
     const defaultLlm = resolveDefaultLlmForWizard(config, loaded);
@@ -639,6 +665,7 @@ export async function createApp(
           includeArcade: loaded.defaults.includeArcade,
           includeCustom: loaded.defaults.includeCustom,
           dailySummaryEnabled: loaded.defaults.dailySummaryEnabled,
+          monthlySummaryEnabled: loaded.defaults.monthlySummaryEnabled ?? monthlySummaryEnabled,
           timezone: loaded.defaults.timezone,
         },
         minPollIntervalSec: config.minPollIntervalSec,
@@ -745,6 +772,7 @@ export async function createApp(
 
     const runStart = (async (): Promise<void> => {
       let managerStarted = false;
+      let dataRetentionStarted = false;
       let wsStarted = false;
       let updateCheckerStarted = false;
 
@@ -754,6 +782,9 @@ export async function createApp(
         if (stopRequested) {
           return;
         }
+
+        dataRetentionService.start();
+        dataRetentionStarted = true;
 
         if (wsClient !== null) {
           wsStarted = true;
@@ -818,6 +849,14 @@ export async function createApp(
             systemNotifyConfigured: Boolean(config.systemNotifyChannelId),
             startupNotifyEnabled: config.startupNotifyEnabled,
             dailySummaryEnabled: config.dailySummaryEnabled,
+            monthlySummaryEnabled,
+            monthlySummaryHour,
+            retention: {
+              matchCacheDays: retention.matchCacheDays,
+              processedMatchDays: retention.processedMatchDays,
+              dailyStatsMonths: retention.dailyStatsMonths,
+              cleanupHour: retention.cleanupHour,
+            },
             updateCheckEnabled: config.updateCheckEnabled,
             ...(primaryConfig
               ? {
@@ -906,6 +945,9 @@ export async function createApp(
         if (managerStarted) {
           await channelManager.stopAll().catch(() => undefined);
         }
+        if (dataRetentionStarted) {
+          await dataRetentionService.stop().catch(() => undefined);
+        }
         throw err;
       }
     })();
@@ -931,7 +973,8 @@ export async function createApp(
       }
 
       // Shutdown order: wizard timer -> WS -> in-flight commands -> updateChecker ->
-      // channelManager -> pubgKeyPool (+ llm override) -> cardRenderer -> SQLite DB.
+      // channelManager -> dataRetentionService -> pubgKeyPool (+ llm override) ->
+      // cardRenderer -> SQLite DB.
       clearWizardCleanupTimer();
 
       if (wsClient !== null) {
@@ -958,6 +1001,12 @@ export async function createApp(
         await channelManager.stopAll();
       } catch (err) {
         logger.warn({ err: formatError(err) }, 'Error while stopping ChannelManager');
+      }
+
+      try {
+        await dataRetentionService.stop();
+      } catch (err) {
+        logger.warn({ err: formatError(err) }, 'Error while stopping DataRetentionService');
       }
 
       try {

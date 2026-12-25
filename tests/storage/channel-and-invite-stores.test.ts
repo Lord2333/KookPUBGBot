@@ -10,6 +10,7 @@ import { DailyStatsStore } from '../../src/storage/daily-stats-store.js';
 import { openDatabase, withTransaction } from '../../src/storage/db.js';
 import { InviteCodeStore } from '../../src/storage/invite-code-store.js';
 import { LlmSettingsStore } from '../../src/storage/llm-settings-store.js';
+import { MatchReportCacheStore } from '../../src/storage/match-report-cache-store.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
 
@@ -139,7 +140,21 @@ describe('ChannelStore & InviteCodeStore (RF-1 / RF-4 / RF-6)', () => {
       expect(ch.llmApiKey).toBeNull();
       expect(ch.pollSchedule).toBeNull();
       expect(ch.pollScheduleRawJson).toBeNull();
+      expect(ch.monthlySummaryEnabled).toBe(true);
       expect(store.countEnabledDynamic()).toBe(1);
+
+      const disabledMonthly = store.insertChannel({
+        channelId: 'ch-monthly-off',
+        guildId: 'g-2',
+        ownerKookId: 'owner-2',
+        useDefaultPubgKey: true,
+        monthlySummaryEnabled: false,
+      });
+      expect(disabledMonthly.monthlySummaryEnabled).toBe(false);
+      expect(store.findByChannelId('ch-monthly-off')?.monthlySummaryEnabled).toBe(false);
+      const reenabled = store.updateChannel('ch-monthly-off', { monthlySummaryEnabled: true });
+      expect(reenabled.monthlySummaryEnabled).toBe(true);
+      expect(store.updateChannel('ch-monthly-off', { monthlySummaryEnabled: false }).monthlySummaryEnabled).toBe(false);
 
       expect(() =>
         store.insertChannel({
@@ -210,12 +225,13 @@ describe('ChannelStore & InviteCodeStore (RF-1 / RF-4 / RF-6)', () => {
       expect(ok.adminKookIds).toEqual(['co-2', 'owner-1']);
     });
 
-    it('preserves all 4 business tables on setEnabled(false) and cascades purge across all 4 tables on deleteChannel', () => {
+    it('preserves all 5 business tables on setEnabled(false) and cascades purge across all 5 tables including match_report_cache on deleteChannel', () => {
       const db = createDb();
       const channels = new ChannelStore(db, null);
       channels.insertChannel({ channelId: 'ch-a', guildId: 'g-1', ownerKookId: 'u1', useDefaultPubgKey: true });
       channels.insertChannel({ channelId: 'ch-b', guildId: 'g-2', ownerKookId: 'u2', useDefaultPubgKey: true });
 
+      const nowMs = Date.parse('2026-12-24T12:00:00.000Z');
       const seedChannelData = (channelId: string) => {
         new RosterStore(db, channelId).upsertPlayer({ accountId: 'acc-1', pubgName: 'Alice' });
         new MatchStore(db, channelId).markPushed('m-1', 'r-1');
@@ -258,12 +274,47 @@ describe('ChannelStore & InviteCodeStore (RF-1 / RF-4 / RF-6)', () => {
           },
         ]);
         new LlmSettingsStore(db, channelId).setScopeOverride('daily');
+        new MatchReportCacheStore(db, channelId, () => nowMs).put({
+          matchId: 'm-1',
+          rosterId: 'r-1',
+          finishedAtMs: 2000,
+          ttlDays: 1,
+          viewModel: {
+            matchId: 'm-1',
+            rank: 1,
+            totalTeams: 20,
+            mapZh: '艾伦格',
+            mapEn: 'Erangel',
+            modeLabel: '经典四排 FPP',
+            durationSec: 1000,
+            finishedAtText: '2026-12-24 20:00',
+            members: [
+              {
+                accountId: 'acc-1',
+                pubgName: 'Alice',
+                isTracked: true,
+                isMvp: true,
+                kills: 2,
+                assists: 0,
+                dbnos: 1,
+                damageDealt: 200,
+                revives: 0,
+                survivalTimeSec: 1000,
+                headshotKills: 0,
+                longestKill: 50,
+              },
+            ],
+            highlights: [],
+            advices: [],
+            telemetryDegraded: false,
+          },
+        });
       };
 
       seedChannelData('ch-a');
       seedChannelData('ch-b');
 
-      // Disabling preserves all 4 business tables
+      // Disabling preserves all 5 business tables
       expect(channels.setEnabled('ch-a', false)).toBe(true);
       expect(channels.countEnabledDynamic()).toBe(1);
       expect(channels.listEnabled().map((c) => c.channelId)).toEqual(['ch-b']);
@@ -272,25 +323,29 @@ describe('ChannelStore & InviteCodeStore (RF-1 / RF-4 / RF-6)', () => {
       expect(new MatchStore(db, 'ch-a').isMatchFullyDone('m-1')).toBe(true);
       expect(new DailyStatsStore(db, 'ch-a').listByGamingDate('2026-12-24')).toHaveLength(1);
       expect(new LlmSettingsStore(db, 'ch-a').getScopeOverride()).toBe('daily');
+      expect(new MatchReportCacheStore(db, 'ch-a', () => nowMs).findValidByMatchAndAccount('m-1', 'acc-1')).not.toBeNull();
 
-      // Deleting with default purgeData: true removes ch-a from all 5 tables, leaves ch-b untouched
+      // Deleting with default purgeData: true removes ch-a from all 6 tables, leaves ch-b untouched
       expect(channels.deleteChannel('ch-a')).toBe(true);
       expect(channels.findByChannelId('ch-a')).toBeNull();
       expect(new RosterStore(db, 'ch-a').listActive()).toHaveLength(0);
       expect(new MatchStore(db, 'ch-a').isMatchFullyDone('m-1')).toBe(false);
       expect(new DailyStatsStore(db, 'ch-a').listByGamingDate('2026-12-24')).toHaveLength(0);
       expect(new LlmSettingsStore(db, 'ch-a').getScopeOverride()).toBeNull();
+      expect(new MatchReportCacheStore(db, 'ch-a', () => nowMs).findValidByMatchAndAccount('m-1', 'acc-1')).toBeNull();
 
       expect(channels.findByChannelId('ch-b')).not.toBeNull();
       expect(new RosterStore(db, 'ch-b').listActive()).toHaveLength(1);
       expect(new MatchStore(db, 'ch-b').isMatchFullyDone('m-1')).toBe(true);
       expect(new DailyStatsStore(db, 'ch-b').listByGamingDate('2026-12-24')).toHaveLength(1);
       expect(new LlmSettingsStore(db, 'ch-b').getScopeOverride()).toBe('daily');
+      expect(new MatchReportCacheStore(db, 'ch-b', () => nowMs).findValidByMatchAndAccount('m-1', 'acc-1')).not.toBeNull();
 
       // Deleting with purgeData: false keeps business table rows
       expect(channels.deleteChannel('ch-b', { purgeData: false })).toBe(true);
       expect(channels.findByChannelId('ch-b')).toBeNull();
       expect(new RosterStore(db, 'ch-b').listActive()).toHaveLength(1);
+      expect(new MatchReportCacheStore(db, 'ch-b', () => nowMs).findValidByMatchAndAccount('m-1', 'acc-1')).not.toBeNull();
     });
   });
 

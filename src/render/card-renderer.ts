@@ -5,6 +5,10 @@ import {
   buildDailySummaryCardHtml,
   type DailySummaryCardViewModel,
 } from './daily-card-html.js';
+import {
+  buildMonthlySummaryCardHtml,
+  type MonthlyReportCardViewModel,
+} from './monthly-card-html.js';
 
 export const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 export const DEFAULT_RENDER_TIMEOUT_MS = 20_000;
@@ -250,6 +254,13 @@ export class PlaywrightCardRenderer {
     options?: RenderJobOptions,
   ): Promise<Buffer> {
     return this.enqueueRender(() => buildDailySummaryCardHtml(vm), options);
+  }
+
+  async renderMonthlySummary(
+    vm: MonthlyReportCardViewModel,
+    options?: RenderJobOptions,
+  ): Promise<Buffer> {
+    return this.enqueueRender(() => buildMonthlySummaryCardHtml(vm), options);
   }
 
   private enqueueRender(buildHtml: () => string, options?: RenderJobOptions): Promise<Buffer> {

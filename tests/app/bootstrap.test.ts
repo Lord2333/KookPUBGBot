@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Writable } from 'node:stream';
+import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig } from '../../src/config/env.js';
 import type {
@@ -22,6 +23,7 @@ import type {
 import type { MatchReportViewModel } from '../../src/render/card-html.js';
 import { SecretBox } from '../../src/security/secret-box.js';
 import { ChannelStore } from '../../src/storage/channel-store.js';
+import { DailyStatsStore } from '../../src/storage/daily-stats-store.js';
 import { openDatabase } from '../../src/storage/db.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
@@ -210,6 +212,7 @@ function makeMockClients() {
   const cardRenderer = {
     render: vi.fn(async (_vm: MatchReportViewModel): Promise<Buffer> => Buffer.from('png-bytes')),
     renderDailySummary: vi.fn(async (): Promise<Buffer> => Buffer.from('daily-png-bytes')),
+    renderMonthlySummary: vi.fn(async (): Promise<Buffer> => Buffer.from('monthly-png-bytes')),
     close: vi.fn(async (): Promise<void> => {}),
   };
 
@@ -2659,6 +2662,297 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         expect(output).not.toContain(secret);
       }
       expect(output).toContain('[REDACTED]');
+    });
+
+    it('supports end-to-end !pubg last 1-day cache hit, !pubg month without polluting monthly_summary_sent, logs retention/monthly metadata, and stops DataRetentionService before db.close() (RF-4, RF-8)', async () => {
+      vi.useFakeTimers();
+      const nowAtBoot = Date.parse('2026-12-01T12:00:00+08:00');
+      vi.setSystemTime(nowAtBoot);
+
+      const dbPath = createTempDbPath();
+      const matchFinishedIso = new Date(nowAtBoot - 35 * 60_000).toISOString();
+
+      // Seed one November record (so !pubg month default queries 2026-11) without marking sent
+      const seedDb = openDatabase(dbPath);
+      const seedRoster = new RosterStore(seedDb, 'chan-pubg-1', () => new Date(nowAtBoot).toISOString());
+      seedRoster.upsertPlayer({
+        accountId: 'acc-alice',
+        pubgName: 'Alice',
+        platform: 'steam',
+        displayName: '阿丽',
+      });
+      const seedStats = new DailyStatsStore(seedDb, 'chan-pubg-1', () => new Date(nowAtBoot).toISOString());
+      seedStats.recordMatchPlayerStats([
+        {
+          matchId: 'match-nov-boot-1',
+          rosterId: 'roster-nov-boot-1',
+          gamingDate: '2026-11-25',
+          startedAtMs: Date.parse('2026-11-25T20:35:00+08:00'),
+          finishedAtMs: Date.parse('2026-11-25T21:00:00+08:00'),
+          durationSec: 1500,
+          mapZh: '艾伦格',
+          modeLabel: '四排 FPP',
+          rank: 1,
+          totalTeams: 25,
+          won: true,
+          accountId: 'acc-alice',
+          pubgName: 'Alice',
+          displayName: '阿丽',
+          kills: 6,
+          assists: 2,
+          deaths: 0,
+          dbnos: 5,
+          damageDealt: 780,
+          revives: 1,
+          survivalTimeSec: 1500,
+          headshotKills: 2,
+          longestKill: 210,
+          heals: 4,
+          boosts: 5,
+          healAmount: 200,
+          throwablePickups: 5,
+          throwablesUsed: 3,
+          throwableDamage: 120,
+          throwableKills: 1,
+          friendlyFireDamage: 0,
+          diedOutsideSafeZone: false,
+          selfKilled: false,
+          telemetryDegraded: false,
+        },
+      ]);
+      seedDb.close();
+
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      pubgClient.fetchPlayersByNames.mockResolvedValue([
+        {
+          accountId: 'acc-alice',
+          name: 'Alice',
+          platform: 'steam',
+          matchIds: ['match-cache-e2e-1'],
+        },
+      ]);
+      pubgClient.fetchPlayersByIds.mockResolvedValue([
+        {
+          accountId: 'acc-alice',
+          name: 'Alice',
+          platform: 'steam',
+          matchIds: ['match-cache-e2e-1'],
+        },
+      ]);
+      pubgClient.fetchMatch.mockResolvedValue({
+        matchId: 'match-cache-e2e-1',
+        platform: 'steam',
+        createdAt: matchFinishedIso,
+        durationSec: 1500,
+        gameMode: 'squad-fpp',
+        mapName: 'Baltic_Main',
+        matchType: 'official',
+        isCustomMatch: false,
+        telemetryUrl: 'https://telemetry-cdn.pubg.com/cache-e2e.json',
+        rosters: [
+          {
+            rosterId: 'roster-cache-1',
+            rank: 1,
+            won: true,
+            teamId: 1,
+            participants: [
+              {
+                accountId: 'acc-alice',
+                name: 'Alice',
+                kills: 5,
+                assists: 1,
+                dbnos: 3,
+                damageDealt: 610,
+                revives: 1,
+                survivalTimeSec: 1450,
+                headshotKills: 2,
+                longestKill: 180,
+                winPlace: 1,
+                heals: 3,
+                boosts: 4,
+                deathType: 'alive',
+              },
+            ],
+          },
+        ],
+      });
+      pubgClient.openTelemetryStream.mockImplementation(async () => {
+        const compressed = gzipSync(Buffer.from('[]', 'utf8'));
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(compressed));
+            controller.close();
+          },
+        });
+      });
+
+      const llmClient = {
+        completeJson: vi.fn(async () => ({
+          data: {
+            advices: [
+              {
+                accountId: 'acc-alice',
+                archetype: '突击手',
+                summary: '枪线果断，节奏稳健。',
+                tips: ['继续保持进圈控点。'],
+              },
+            ],
+          },
+          model: 'gpt-4o-mini',
+          elapsedMs: 120,
+          usedJsonMode: true,
+        })),
+        close: vi.fn(async () => {}),
+      };
+
+      const shutdownOrder: string[] = [];
+      const dataRetentionService = {
+        start: vi.fn(),
+        stop: vi.fn(async () => {
+          shutdownOrder.push('retention_stop');
+        }),
+      };
+
+      const { DatabaseSync } = await import('node:sqlite');
+      const origClose = DatabaseSync.prototype.close;
+      vi.spyOn(DatabaseSync.prototype, 'close').mockImplementation(function (this: DatabaseSync) {
+        shutdownOrder.push('db_close');
+        return origClose.call(this);
+      });
+
+      let capturedOnEvent: KookWsClientOptions['onEvent'] | null = null;
+      const logger = createSilentLogger();
+
+      const app = await createApp(
+        makeConfig(dbPath, {
+          interactionMode: 'interactive',
+          adviceMode: 'llm',
+          llm: {
+            baseUrl: 'https://relay.example.com/v1',
+            apiKey: 'sk-secret-bootstrap-check',
+            model: 'gpt-4o-mini',
+            scope: 'both',
+            style: 'balanced',
+            timeoutMs: 5000,
+            maxRetries: 0,
+          },
+          retention: {
+            matchCacheDays: 1,
+            processedMatchDays: 15,
+            dailyStatsMonths: 2,
+            cleanupHour: 5,
+          },
+          monthlySummaryEnabled: true,
+          monthlySummaryHour: 10,
+        }),
+        {
+          logger,
+          pubgClient,
+          llmClient,
+          kookClient,
+          cardRenderer,
+          dataRetentionService,
+          createKookWsClient: (opts) => {
+            capturedOnEvent = opts.onEvent;
+            return {
+              start: vi.fn(async () => {}),
+              stop: vi.fn(async () => {}),
+            };
+          },
+          nowMs: () => Date.now(),
+          maxStartupJitterMs: 0,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(app);
+
+      try {
+        await app.start();
+        expect(dataRetentionService.start).toHaveBeenCalledTimes(1);
+
+        // Verify startup log prints retention & monthly metadata without secrets
+        const startedCall = logger.info.mock.calls.find(
+          (call) => call[1] === 'KookPUBGBot started',
+        );
+        expect(startedCall?.[0]).toMatchObject({
+          retention: {
+            matchCacheDays: 1,
+            processedMatchDays: 15,
+            dailyStatsMonths: 2,
+            cleanupHour: 5,
+          },
+          monthlySummaryEnabled: true,
+          monthlySummaryHour: 10,
+        });
+
+        // First !pubg last -> real fetch + telemetry + LLM + caches non-degraded ViewModel
+        await capturedOnEvent!({
+          channel_type: 'GROUP',
+          type: 9,
+          target_id: 'chan-pubg-1',
+          author_id: 'u1',
+          content: '!pubg last Alice',
+          msg_id: 'msg-last-1',
+          msg_timestamp: Date.now(),
+          extra: { type: 9, author: { id: 'u1', bot: false } },
+        });
+        expect(pubgClient.fetchMatch).toHaveBeenCalledTimes(1);
+        expect(pubgClient.openTelemetryStream).toHaveBeenCalledTimes(1);
+        expect(llmClient.completeJson).toHaveBeenCalledTimes(1);
+        expect(cardRenderer.render).toHaveBeenCalledTimes(1);
+
+        // Second !pubg last -> MUST hit MatchReportCacheStore (0 extra fetchMatch / telemetry / LLM calls)
+        await capturedOnEvent!({
+          channel_type: 'GROUP',
+          type: 9,
+          target_id: 'chan-pubg-1',
+          author_id: 'u1',
+          content: '!pubg last Alice',
+          msg_id: 'msg-last-2',
+          msg_timestamp: Date.now() + 1000,
+          extra: { type: 9, author: { id: 'u1', bot: false } },
+        });
+        expect(pubgClient.fetchMatch).toHaveBeenCalledTimes(1);
+        expect(pubgClient.openTelemetryStream).toHaveBeenCalledTimes(1);
+        expect(llmClient.completeJson).toHaveBeenCalledTimes(1);
+        expect(cardRenderer.render).toHaveBeenCalledTimes(2);
+        expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(2);
+
+        // Manual !pubg month -> renders November report without polluting monthly_summary_sent:2026-11
+        await capturedOnEvent!({
+          channel_type: 'GROUP',
+          type: 9,
+          target_id: 'chan-pubg-1',
+          author_id: 'u1',
+          content: '!pubg month',
+          msg_id: 'msg-month-1',
+          msg_timestamp: Date.now() + 2000,
+          extra: { type: 9, author: { id: 'u1', bot: false } },
+        });
+        expect(cardRenderer.renderMonthlySummary).toHaveBeenCalledTimes(1);
+        expect(kookClient.uploadAsset).toHaveBeenLastCalledWith(
+          expect.any(Buffer),
+          'pubg-monthly-summary-2026-11.png',
+        );
+
+        await app.stop();
+        activeApps.pop();
+
+        // DataRetentionService.stop() MUST execute strictly BEFORE db.close()
+        const retentionIdx = shutdownOrder.indexOf('retention_stop');
+        const dbCloseIdx = shutdownOrder.indexOf('db_close');
+        expect(retentionIdx).toBeGreaterThanOrEqual(0);
+        expect(dbCloseIdx).toBeGreaterThan(retentionIdx);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.restoreAllMocks();
+      }
+
+      // Confirm manual !pubg month did NOT pollute monthly_summary_sent:2026-11
+      const verifyDb = openDatabase(dbPath);
+      openDbs.push(verifyDb);
+      const verifyStats = new DailyStatsStore(verifyDb, 'chan-pubg-1');
+      expect(verifyStats.getMonthlySummarySent('2026-11')).toBeNull();
     });
   });
 });

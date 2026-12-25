@@ -325,6 +325,7 @@ describe('ChannelManager & ChannelRuntime', () => {
     const cardRenderer = {
       render: vi.fn(async (_vm: MatchReportViewModel) => Buffer.from('png')),
       renderDailySummary: vi.fn(async (_vm: DailySummaryCardViewModel) => Buffer.from('daily')),
+      renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
     };
 
     const manager = new ChannelManager({
@@ -410,6 +411,7 @@ describe('ChannelManager & ChannelRuntime', () => {
     const cardRenderer = {
       render: vi.fn(async (_vm: MatchReportViewModel) => Buffer.from('png')),
       renderDailySummary: vi.fn(async (_vm: DailySummaryCardViewModel) => Buffer.from('daily')),
+      renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
     };
 
     const manager = new ChannelManager({
@@ -487,6 +489,7 @@ describe('ChannelManager & ChannelRuntime', () => {
         return Buffer.from('png');
       }),
       renderDailySummary: vi.fn(async (_vm: DailySummaryCardViewModel) => Buffer.from('daily')),
+      renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
     };
     const kookClient = {
       uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/card.png'),
@@ -601,6 +604,7 @@ describe('ChannelManager & ChannelRuntime', () => {
       cardRenderer: {
         render: vi.fn(async () => Buffer.from('png')),
         renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
       },
       kookClient: {
         uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
@@ -722,6 +726,7 @@ describe('ChannelManager & ChannelRuntime', () => {
       cardRenderer: {
         render: vi.fn(async () => Buffer.from('png')),
         renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
       },
       kookClient: {
         uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
@@ -854,6 +859,7 @@ describe('ChannelManager & ChannelRuntime', () => {
       cardRenderer: {
         render: vi.fn(async () => Buffer.from('png')),
         renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
       },
       kookClient: {
         uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
@@ -893,6 +899,7 @@ describe('ChannelManager & ChannelRuntime', () => {
       cardRenderer: {
         render: vi.fn(async () => Buffer.from('png')),
         renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
       },
       kookClient: {
         uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
@@ -938,5 +945,293 @@ describe('ChannelManager & ChannelRuntime', () => {
     expect(reloadRestore.unchanged).toEqual(['ch-file-a', 'ch-file-good']);
     expect(manager.isFileManagedChannel('ch-dyn-shadow')).toBe(false);
     expect(manager.getChannel('ch-dyn-shadow')?.config.source).toBe('dynamic');
+  });
+
+  it('wires MatchReportCacheStore for !pubg last acceleration, resolves monthlySummaryEnabled, exposes getChannelRetentionPolicy, and warns on maxMatchAge >= processedMatchDays * 1440', async () => {
+    const { db, channelStore } = setupDb();
+    const matchCreatedAt = new Date(BASE_NOW_MS - 35 * 60_000).toISOString();
+    let matchFetchCount = 0;
+    let telemetryFetchCount = 0;
+
+    const pubgKeyPool = new PubgKeyPool({
+      fetchImpl: vi.fn(async (url: string) => {
+        if (url.includes('/matches/match-cached-rt')) {
+          matchFetchCount += 1;
+          return makeJsonPubgResponse(makeMatchApiPayload('match-cached-rt', matchCreatedAt));
+        }
+        if (url.includes('telemetry-cdn.pubg.com')) {
+          telemetryFetchCount += 1;
+          return makeGzipTelemetryResponse([]);
+        }
+        return makeJsonPubgResponse(makePlayerApiPayload([]));
+      }),
+      nowMs: () => BASE_NOW_MS,
+    });
+    activePools.push(pubgKeyPool);
+    const logger = createSilentLogger();
+
+    const dynOff = channelStore.insertChannel({
+      channelId: 'ch-dyn-monthly-off',
+      guildId: 'g-1',
+      ownerKookId: 'owner-1',
+      pubgApiKey: 'key-dyn-1',
+      monthlySummaryEnabled: false,
+      maxMatchAgeMinutes: 15 * 1440,
+      timezone: 'America/New_York',
+    });
+    channelStore.insertChannel({
+      channelId: 'ch-dyn-disabled',
+      guildId: 'g-2',
+      ownerKookId: 'owner-2',
+      pubgApiKey: 'key-dyn-2',
+      enabled: false,
+      monthlySummaryEnabled: true,
+      timezone: 'Asia/Tokyo',
+    });
+
+    const manager = new ChannelManager({
+      db,
+      appConfig: makeAppConfig({
+        monthlySummaryEnabled: true,
+        retention: { matchCacheDays: 1, processedMatchDays: 15, dailyStatsMonths: 1, cleanupHour: 4 },
+      }),
+      defaults: makeDefaults(),
+      fileChannels: [makeFileChannel('ch-file-cache', { maxMatchAgeMinutes: 22_000 })],
+      channelStore,
+      pubgKeyPool,
+      matchCache: new PubgReadCache({ nowMs: () => BASE_NOW_MS }),
+      telemetrySemaphore: new TelemetrySemaphore(1),
+      cardRenderer: {
+        render: vi.fn(async () => Buffer.from('png')),
+        renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
+      },
+      kookClient: {
+        uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+        sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+        sendChannelMessage: vi.fn(async () => ({ msgId: 'm2' })),
+      },
+      logger,
+      nowMs: () => BASE_NOW_MS,
+      runPollersImmediatelyOnStart: false,
+      maxStartupJitterMs: 0,
+    });
+    activeManagers.push(manager);
+
+    await manager.startAll();
+
+    // 1. maxMatchAgeMinutes >= processedMatchDays * 1440 warns for both file & dynamic channels
+    const warnPayloads = (logger.warn as ReturnType<typeof vi.fn>).mock.calls
+      .map((call) => call.join(' '))
+      .join('\n');
+    expect(warnPayloads).toContain('maxMatchAgeMinutes');
+    expect(warnPayloads).toContain('ch-file-cache');
+    expect(warnPayloads).toContain(dynOff.channelId);
+
+    // 2. monthlySummaryEnabled forwarded & getter exposed
+    const rtFile = manager.getChannel('ch-file-cache')!;
+    const rtDynOff = manager.getChannel(dynOff.channelId)!;
+    expect(rtFile.monthlySummaryEnabled).toBe(true);
+    expect(rtDynOff.monthlySummaryEnabled).toBe(false);
+
+    // 3. getChannelRetentionPolicy returns active policy, disabled policy (enabled: false), and undefined for missing
+    expect(manager.getChannelRetentionPolicy('ch-file-cache')).toEqual({
+      timezone: 'Asia/Shanghai',
+      monthlySummaryEnabled: true,
+      enabled: true,
+    });
+    expect(manager.getChannelRetentionPolicy(dynOff.channelId)).toEqual({
+      timezone: 'America/New_York',
+      monthlySummaryEnabled: false,
+      enabled: true,
+    });
+    expect(manager.getChannelRetentionPolicy('ch-dyn-disabled')).toEqual({
+      timezone: 'Asia/Tokyo',
+      monthlySummaryEnabled: true,
+      enabled: false,
+    });
+    expect(manager.getChannelRetentionPolicy('ch-nonexistent')).toBeUndefined();
+
+    // 4. Non-degraded match is cached in match_report_cache; second !pubg last hits cache with 0 extra fetches
+    rtFile.rosterStore.upsertPlayer({
+      accountId: 'account.alice',
+      pubgName: 'Alice',
+      platform: 'steam',
+    });
+    const first = await rtFile.matchProcessor.processMatch('match-cached-rt', 'steam');
+    expect(first.pushedRosters).toBe(1);
+    expect(matchFetchCount).toBe(1);
+    expect(telemetryFetchCount).toBe(1);
+
+    const second = await rtFile.matchProcessor.processMatch('match-cached-rt', 'steam', {
+      force: true,
+      focusAccountId: 'account.alice',
+    });
+    expect(second.pushedRosters).toBe(1);
+    expect(matchFetchCount).toBe(1);
+    expect(telemetryFetchCount).toBe(1);
+  });
+
+  it('schedules monthly summary non-blockingly and waits for in-flight monthly push in ChannelRuntime.stop() to prevent hot-reload double sends (RF-8)', async () => {
+    vi.useFakeTimers();
+    const firstOfMonthAt10 = Date.parse('2026-12-01T10:05:00+08:00');
+    vi.setSystemTime(firstOfMonthAt10);
+
+    try {
+      const { db, channelStore } = setupDb();
+      const pubgKeyPool = new PubgKeyPool({
+        fetchImpl: vi.fn(async () => makeJsonPubgResponse(makePlayerApiPayload([]))),
+        nowMs: () => Date.now(),
+      });
+      activePools.push(pubgKeyPool);
+
+      const dyn = channelStore.insertChannel({
+        channelId: 'ch-monthly-lock',
+        guildId: 'g-lock',
+        ownerKookId: 'owner-lock',
+        pubgApiKey: 'key-lock',
+        monthlySummaryEnabled: true,
+        timezone: 'Asia/Shanghai',
+      });
+
+      // Seed one November match record so scheduled push on Dec 1 10:05 actually renders
+      const seedRt = new ChannelRuntime({
+        db,
+        config: makeFileChannel(dyn.channelId, { source: 'dynamic', timezone: 'Asia/Shanghai' }),
+        pubgKeyPool,
+        matchCache: new PubgReadCache(),
+        telemetrySemaphore: new TelemetrySemaphore(1),
+        cardRenderer: {
+          render: vi.fn(async () => Buffer.from('png')),
+          renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+          renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
+        },
+        kookClient: {
+          uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/m.png'),
+          sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+          sendChannelMessage: vi.fn(async () => ({ msgId: 'm2' })),
+        },
+        nowMs: () => Date.now(),
+      });
+      seedRt.dailyStatsStore.recordMatchPlayerStats([
+        {
+          matchId: 'match-nov-1',
+          rosterId: 'roster-nov-1',
+          gamingDate: '2026-11-20',
+          startedAtMs: Date.parse('2026-11-20T19:35:00+08:00'),
+          finishedAtMs: Date.parse('2026-11-20T20:00:00+08:00'),
+          durationSec: 1500,
+          mapZh: '艾伦格',
+          modeLabel: '四排 FPP',
+          rank: 1,
+          totalTeams: 25,
+          won: true,
+          accountId: 'account.alice',
+          pubgName: 'Alice',
+          displayName: '阿丽',
+          kills: 5,
+          assists: 2,
+          deaths: 0,
+          dbnos: 4,
+          damageDealt: 600,
+          revives: 1,
+          survivalTimeSec: 1500,
+          headshotKills: 2,
+          longestKill: 200,
+          heals: 3,
+          boosts: 4,
+          healAmount: 180,
+          throwablePickups: 5,
+          throwablesUsed: 3,
+          throwableDamage: 120,
+          throwableKills: 1,
+          friendlyFireDamage: 0,
+          diedOutsideSafeZone: false,
+          selfKilled: false,
+          telemetryDegraded: false,
+        },
+      ]);
+      await seedRt.stop();
+
+      let resolveRender!: (buf: Buffer) => void;
+      let markRenderStarted!: () => void;
+      const renderStarted = new Promise<void>((resolve) => {
+        markRenderStarted = resolve;
+      });
+      const renderMonthlySummary = vi.fn(async () => {
+        markRenderStarted();
+        return new Promise<Buffer>((resolve) => {
+          resolveRender = resolve;
+        });
+      });
+
+      const sendChannelImage = vi.fn(async () => ({ msgId: 'monthly-img-1' }));
+
+      const manager = new ChannelManager({
+        db,
+        appConfig: makeAppConfig({ monthlySummaryEnabled: true, monthlySummaryHour: 10 }),
+        defaults: makeDefaults(),
+        fileChannels: [],
+        channelStore,
+        pubgKeyPool,
+        matchCache: new PubgReadCache(),
+        telemetrySemaphore: new TelemetrySemaphore(1),
+        cardRenderer: {
+          render: vi.fn(async () => Buffer.from('png')),
+          renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+          renderMonthlySummary,
+        },
+        kookClient: {
+          uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/monthly.png'),
+          sendChannelImage,
+          sendChannelMessage: vi.fn(async () => ({ msgId: 'txt' })),
+        },
+        logger: createSilentLogger(),
+        nowMs: () => Date.now(),
+        runPollersImmediatelyOnStart: false,
+        maxStartupJitterMs: 0,
+        monthlyInitialJitterMs: 1_000,
+        monthlyCheckIntervalMs: 15 * 60_000,
+      });
+      activeManagers.push(manager);
+
+      // startAll() must NOT block on the 1s jitter timer
+      await manager.startAll();
+      expect(renderMonthlySummary).not.toHaveBeenCalled();
+
+      // Advance past jitter -> monthly render starts and stays in-flight
+      await vi.advanceTimersByTimeAsync(1_000);
+      await renderStarted;
+      expect(renderMonthlySummary).toHaveBeenCalledTimes(1);
+
+      // Trigger hot-reload while monthly report is still in flight
+      let reloadResolved = false;
+      const updatedRec = channelStore.updateChannel(dyn.channelId, { pollIntervalSec: 180 });
+      const reloadPromise = manager.upsertDynamicChannel(updatedRec).then((rt) => {
+        reloadResolved = true;
+        return rt;
+      });
+
+      // Reload MUST wait for existing runtime's in-flight monthly push to finish
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(reloadResolved).toBe(false);
+
+      resolveRender(Buffer.from('monthly-png'));
+      await reloadPromise;
+      expect(reloadResolved).toBe(true);
+      expect(sendChannelImage).toHaveBeenCalledTimes(1);
+
+      // Replacement runtime starts with jitter and sees monthly_summary_sent already recorded -> NO double push!
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(renderMonthlySummary).toHaveBeenCalledTimes(1);
+      expect(sendChannelImage).toHaveBeenCalledTimes(1);
+
+      await manager.stopAll();
+      activeManagers.pop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

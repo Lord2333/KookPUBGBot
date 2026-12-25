@@ -1,6 +1,16 @@
-import { classifyDamageCauser, getWeaponLabel } from './dictionaries.js';
+import {
+  classifyDamageCauser,
+  classifyVehicleDamageSubtype,
+  getWeaponLabel,
+  isBoostItemId,
+  isLv3GearItemId,
+  isMedItemId,
+  isSmokeItemId,
+} from './dictionaries.js';
 import type {
   FunHighlight,
+  NonGunMatchBreakdown,
+  NonGunNotableMoment,
   PlayerTelemetrySignals,
   TelemetryExtractionResult,
 } from './types.js';
@@ -8,12 +18,23 @@ import type {
 const LONGEST_KILL_THRESHOLD_CM = 15_000; // 150 meters in cm
 const ENDGAME_TIME_RATIO = 0.75; // final 25% of matchDurationSec
 const ENDGAME_MIN_PHASE = 5;
+const NON_GUN_BREAKDOWN_MAX_BYTES = 512;
+const PICKUP_DEDUP_WINDOW_MS = 10_000;
+const PICKUP_DEDUP_MAX_ENTRIES = 128;
+
+const PICKUP_EVENT_TYPES = new Set([
+  'LogItemPickup',
+  'LogItemPickupFromCarepackage',
+  'LogItemPickupFromLootBox',
+  'LogItemPickupFromVehicleTrunk',
+]);
 
 const THROWABLE_ITEM_PATTERNS: ReadonlyArray<RegExp> = [
   /(^|_)grenade(_|$)/i,
   /projgrenade/i,
   /weapgrenade/i,
   /smoke(bomb)?/i,
+  /m79/i,
   /flashbang/i,
   /stun_?grenade/i,
   /molotov/i,
@@ -157,6 +178,20 @@ function roundTo1(value: number): number {
   return Math.round(value * 10) / 10;
 }
 
+interface PickupDedupCounter {
+  generic: number;
+  specialized: number;
+  eventMs: number | null;
+}
+
+interface MomentWeaponStats {
+  kills: number;
+  damage: number;
+  maxDistanceM?: number;
+}
+
+type NonGunCategory = NonGunNotableMoment['category'];
+
 function addToStringSetMap(map: Map<string, Set<string>>, key: string, value: string): void {
   if (!value) {
     return;
@@ -169,6 +204,144 @@ function addToStringSetMap(map: Map<string, Set<string>>, key: string, value: st
   set.add(value);
 }
 
+function incrementKillCount(
+  byPlayer: Map<string, Map<string, number>>,
+  accountId: string,
+  weaponLabel: string,
+): void {
+  if (!weaponLabel || weaponLabel === '未知') {
+    return;
+  }
+  let weaponMap = byPlayer.get(accountId);
+  if (!weaponMap) {
+    weaponMap = new Map<string, number>();
+    byPlayer.set(accountId, weaponMap);
+  }
+  weaponMap.set(weaponLabel, (weaponMap.get(weaponLabel) ?? 0) + 1);
+}
+
+function mapToRecord(map: Map<string, number> | undefined): Record<string, number> | undefined {
+  if (!map || map.size === 0) {
+    return undefined;
+  }
+  const rec: Record<string, number> = {};
+  for (const [label, count] of map) {
+    if (count > 0) {
+      rec[label] = count;
+    }
+  }
+  return Object.keys(rec).length > 0 ? rec : undefined;
+}
+
+function pruneTopEntries(
+  record: Record<string, number> | undefined,
+  limit?: number,
+): Record<string, number> | undefined {
+  if (!record) {
+    return undefined;
+  }
+  const entries = Object.entries(record).filter(
+    ([label, count]) => label.length > 0 && Number.isFinite(count) && count > 0,
+  );
+  if (entries.length === 0) {
+    return undefined;
+  }
+  if (limit !== undefined && entries.length > limit) {
+    entries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    entries.length = limit;
+  }
+  if (entries.length === 0) {
+    return undefined;
+  }
+  return Object.fromEntries(entries);
+}
+
+function normalizeNonGunBreakdown(breakdown: NonGunMatchBreakdown): NonGunMatchBreakdown | null {
+  const throwableKills = pruneTopEntries(breakdown.throwableKills);
+  const meleeKills = pruneTopEntries(breakdown.meleeKills);
+  const impact =
+    breakdown.vehicleKills?.impact !== undefined &&
+    Number.isFinite(breakdown.vehicleKills.impact) &&
+    breakdown.vehicleKills.impact > 0
+      ? breakdown.vehicleKills.impact
+      : undefined;
+  const explosion =
+    breakdown.vehicleKills?.explosion !== undefined &&
+    Number.isFinite(breakdown.vehicleKills.explosion) &&
+    breakdown.vehicleKills.explosion > 0
+      ? breakdown.vehicleKills.explosion
+      : undefined;
+  const vehicleKills =
+    impact !== undefined || explosion !== undefined
+      ? {
+          ...(impact !== undefined ? { impact } : {}),
+          ...(explosion !== undefined ? { explosion } : {}),
+        }
+      : undefined;
+  const moments =
+    Array.isArray(breakdown.moments) && breakdown.moments.length > 0 ? breakdown.moments : undefined;
+
+  if (!throwableKills && !meleeKills && !vehicleKills && !moments) {
+    return null;
+  }
+
+  return {
+    ...(throwableKills ? { throwableKills } : {}),
+    ...(meleeKills ? { meleeKills } : {}),
+    ...(vehicleKills ? { vehicleKills } : {}),
+    ...(moments ? { moments } : {}),
+  };
+}
+
+/**
+ * Serializes a player's non-gun breakdown into compact UTF-8 JSON guaranteed <= 512 bytes.
+ * Returns null when the breakdown is absent or contains no entries.
+ * On overflow, performs structured pruning without ever truncating raw JSON strings:
+ *   1) drop `moments`
+ *   2) keep top 4 entries (descending count) in `throwableKills` / `meleeKills`
+ *   3) step down top-K limit (3 -> 2 -> 1 -> 0) until UTF-8 byte length fits <= 512
+ */
+export function serializeNonGunBreakdown(breakdown?: NonGunMatchBreakdown | null): string | null {
+  if (!breakdown) {
+    return null;
+  }
+  const normalized = normalizeNonGunBreakdown(breakdown);
+  if (!normalized) {
+    return null;
+  }
+
+  const fullJson = JSON.stringify(normalized);
+  if (Buffer.byteLength(fullJson, 'utf8') <= NON_GUN_BREAKDOWN_MAX_BYTES) {
+    return fullJson;
+  }
+
+  const withoutMoments: NonGunMatchBreakdown = {
+    ...(normalized.throwableKills ? { throwableKills: normalized.throwableKills } : {}),
+    ...(normalized.meleeKills ? { meleeKills: normalized.meleeKills } : {}),
+    ...(normalized.vehicleKills ? { vehicleKills: normalized.vehicleKills } : {}),
+  };
+  const noMomentsJson = JSON.stringify(withoutMoments);
+  if (Buffer.byteLength(noMomentsJson, 'utf8') <= NON_GUN_BREAKDOWN_MAX_BYTES) {
+    return noMomentsJson;
+  }
+
+  for (const limit of [4, 3, 2, 1, 0]) {
+    const throwableKills = pruneTopEntries(normalized.throwableKills, limit);
+    const meleeKills = pruneTopEntries(normalized.meleeKills, limit);
+    const candidate: NonGunMatchBreakdown = {
+      ...(throwableKills ? { throwableKills } : {}),
+      ...(meleeKills ? { meleeKills } : {}),
+      ...(normalized.vehicleKills ? { vehicleKills: normalized.vehicleKills } : {}),
+    };
+    const json = JSON.stringify(candidate);
+    if (Buffer.byteLength(json, 'utf8') <= NON_GUN_BREAKDOWN_MAX_BYTES) {
+      return json;
+    }
+  }
+
+  return '{}';
+}
+
 function createInitialSignals(accountId: string): PlayerTelemetrySignals {
   return {
     accountId,
@@ -179,7 +352,17 @@ function createInitialSignals(accountId: string): PlayerTelemetrySignals {
     healAmount: 0,
     vehicleKills: 0,
     meleeKills: 0,
+    meleeDamage: 0,
     crossbowKills: 0,
+    crossbowDamage: 0,
+    vehicleImpactKills: 0,
+    vehicleImpactDamage: 0,
+    vehicleExplosionKills: 0,
+    vehicleExplosionDamage: 0,
+    medPickups: 0,
+    boostPickups: 0,
+    smokePickups: 0,
+    lv3GearPickups: 0,
     friendlyFireDamageDealt: 0,
     friendlyFireKnocks: 0,
     friendlyFireKills: 0,
@@ -211,8 +394,105 @@ export async function extractSquadTelemetry(
   const throwableWeaponsByPlayer = new Map<string, Set<string>>();
   const vehicleWeaponsByPlayer = new Map<string, Set<string>>();
   const meleeWeaponsByPlayer = new Map<string, Set<string>>();
+  const throwableKillCountsByPlayer = new Map<string, Map<string, number>>();
+  const meleeKillCountsByPlayer = new Map<string, Map<string, number>>();
+  const momentStatsByPlayer = new Map<string, Map<NonGunCategory, Map<string, MomentWeaponStats>>>();
+  const pickupDedup = new Map<string, PickupDedupCounter>();
   const ffVictimsByPlayer = new Map<string, Set<string>>();
   const unusualDeathByPlayer = new Map<string, UnusualDeathRecord>();
+
+  const getMomentStats = (
+    accountId: string,
+    category: NonGunCategory,
+    weaponLabel: string,
+  ): MomentWeaponStats => {
+    let byCategory = momentStatsByPlayer.get(accountId);
+    if (!byCategory) {
+      byCategory = new Map();
+      momentStatsByPlayer.set(accountId, byCategory);
+    }
+    let byWeapon = byCategory.get(category);
+    if (!byWeapon) {
+      byWeapon = new Map();
+      byCategory.set(category, byWeapon);
+    }
+    let stats = byWeapon.get(weaponLabel);
+    if (!stats) {
+      stats = { kills: 0, damage: 0 };
+      byWeapon.set(weaponLabel, stats);
+    }
+    return stats;
+  };
+
+  const recordMomentDamage = (
+    accountId: string,
+    category: NonGunCategory,
+    weaponLabel: string,
+    damage: number,
+  ): void => {
+    if (!weaponLabel || weaponLabel === '未知' || damage <= 0) {
+      return;
+    }
+    getMomentStats(accountId, category, weaponLabel).damage += damage;
+  };
+
+  const recordMomentKill = (
+    accountId: string,
+    category: NonGunCategory,
+    weaponLabel: string,
+    distanceCm: number | null,
+  ): void => {
+    if (!weaponLabel || weaponLabel === '未知') {
+      return;
+    }
+    const stats = getMomentStats(accountId, category, weaponLabel);
+    stats.kills += 1;
+    if (distanceCm !== null && distanceCm > 0) {
+      const distanceM = Math.round(distanceCm / 100);
+      if (distanceM > 0 && (stats.maxDistanceM === undefined || distanceM > stats.maxDistanceM)) {
+        stats.maxDistanceM = distanceM;
+      }
+    }
+  };
+
+  const shouldCountPickup = (
+    eventType: string,
+    tsKey: string,
+    eventMs: number | null,
+    accountId: string,
+    itemId: string,
+    qty: number,
+  ): boolean => {
+    if (!tsKey) {
+      return true;
+    }
+    if (eventMs !== null && pickupDedup.size > 0) {
+      for (const [k, entry] of pickupDedup) {
+        if (entry.eventMs !== null && eventMs - entry.eventMs > PICKUP_DEDUP_WINDOW_MS) {
+          pickupDedup.delete(k);
+        }
+      }
+    }
+    const key = `${tsKey}|${accountId}|${itemId}|${qty}`;
+    let counter = pickupDedup.get(key);
+    if (!counter) {
+      if (pickupDedup.size >= PICKUP_DEDUP_MAX_ENTRIES) {
+        const oldestKey = pickupDedup.keys().next().value;
+        if (oldestKey !== undefined) {
+          pickupDedup.delete(oldestKey);
+        }
+      }
+      counter = { generic: 0, specialized: 0, eventMs };
+      pickupDedup.set(key, counter);
+    }
+    const prevMax = Math.max(counter.generic, counter.specialized);
+    if (eventType === 'LogItemPickup') {
+      counter.generic += 1;
+    } else {
+      counter.specialized += 1;
+    }
+    return Math.max(counter.generic, counter.specialized) > prevMax;
+  };
 
   let bestLongestKill: LongestKillCandidate | null = null;
   let matchStartMs: number | null = null;
@@ -371,6 +651,30 @@ export async function extractSquadTelemetry(
         if (label !== '未知') {
           addToStringSetMap(throwableWeaponsByPlayer, attacker.accountId, label);
         }
+        recordMomentDamage(attacker.accountId, 'throwable', label, damage);
+      } else if (category === 'melee') {
+        attackerSignals.meleeDamage = (attackerSignals.meleeDamage ?? 0) + damage;
+        const label = getWeaponLabel(causer || dmgType);
+        recordMomentDamage(attacker.accountId, 'melee', label, damage);
+      } else if (category === 'crossbow') {
+        attackerSignals.crossbowDamage = (attackerSignals.crossbowDamage ?? 0) + damage;
+        const label = getWeaponLabel(causer || dmgType);
+        recordMomentDamage(attacker.accountId, 'melee', label, damage);
+      } else if (category === 'vehicle') {
+        const subtype = classifyVehicleDamageSubtype(causer, dmgType);
+        if (subtype === 'explosion') {
+          attackerSignals.vehicleExplosionDamage =
+            (attackerSignals.vehicleExplosionDamage ?? 0) + damage;
+        } else {
+          attackerSignals.vehicleImpactDamage =
+            (attackerSignals.vehicleImpactDamage ?? 0) + damage;
+        }
+        recordMomentDamage(
+          attacker.accountId,
+          'vehicle',
+          subtype === 'explosion' ? '载具爆炸' : '载具撞击',
+          damage,
+        );
       }
       continue;
     }
@@ -407,7 +711,7 @@ export async function extractSquadTelemetry(
       continue;
     }
 
-    if (eventType === 'LogItemPickup') {
+    if (PICKUP_EVENT_TYPES.has(eventType)) {
       const char = extractCharacter(event.character);
       if (!char || !squadAccountIds.has(char.accountId)) {
         continue;
@@ -416,10 +720,38 @@ export async function extractSquadTelemetry(
       const item = asRecord(event.item);
       const itemId = asString(item?.itemId);
       const subCategory = asString(item?.subCategory);
-      if (isThrowableItemId(itemId, subCategory)) {
-        const stack = asFiniteNumber(item?.stackCount);
-        const qty = stack !== null && stack >= 1 ? Math.round(stack) : 1;
-        playerSignals[char.accountId]!.throwablePickups += qty;
+      const stack = asFiniteNumber(item?.stackCount);
+      const qty = stack !== null && stack >= 1 ? Math.round(stack) : 1;
+
+      const isThrowable = isThrowableItemId(itemId, subCategory);
+      const isMed = isMedItemId(itemId, subCategory);
+      const isBoost = isBoostItemId(itemId, subCategory);
+      const isLv3Gear = isLv3GearItemId(itemId);
+      if (!isThrowable && !isMed && !isBoost && !isLv3Gear) {
+        continue;
+      }
+
+      const rawTs = asString(event._D);
+      const tsKey = eventMs !== null ? String(eventMs) : rawTs;
+      if (!shouldCountPickup(eventType, tsKey, eventMs, char.accountId, itemId, qty)) {
+        continue;
+      }
+
+      const signals = playerSignals[char.accountId]!;
+      if (isThrowable) {
+        signals.throwablePickups += qty;
+        if (isSmokeItemId(itemId, subCategory)) {
+          signals.smokePickups = (signals.smokePickups ?? 0) + qty;
+        }
+      }
+      if (isMed) {
+        signals.medPickups = (signals.medPickups ?? 0) + qty;
+      }
+      if (isBoost) {
+        signals.boostPickups = (signals.boostPickups ?? 0) + qty;
+      }
+      if (isLv3Gear) {
+        signals.lv3GearPickups = (signals.lv3GearPickups ?? 0) + qty;
       }
       continue;
     }
@@ -566,19 +898,39 @@ export async function extractSquadTelemetry(
           killerSignals.throwableKills += 1;
           if (weaponLabel !== '未知') {
             addToStringSetMap(throwableWeaponsByPlayer, killer.accountId, weaponLabel);
+            incrementKillCount(throwableKillCountsByPlayer, killer.accountId, weaponLabel);
+            recordMomentKill(killer.accountId, 'throwable', weaponLabel, distanceCm);
           }
         } else if (causeCategory === 'vehicle') {
+          const subtype = classifyVehicleDamageSubtype(causer, dmgType);
+          if (subtype === 'explosion') {
+            killerSignals.vehicleExplosionKills = (killerSignals.vehicleExplosionKills ?? 0) + 1;
+          } else {
+            killerSignals.vehicleImpactKills = (killerSignals.vehicleImpactKills ?? 0) + 1;
+          }
           killerSignals.vehicleKills += 1;
           if (weaponLabel !== '未知') {
             addToStringSetMap(vehicleWeaponsByPlayer, killer.accountId, weaponLabel);
           }
+          recordMomentKill(
+            killer.accountId,
+            'vehicle',
+            subtype === 'explosion' ? '载具爆炸' : '载具撞击',
+            distanceCm,
+          );
         } else if (causeCategory === 'melee') {
           killerSignals.meleeKills += 1;
           if (weaponLabel !== '未知') {
             addToStringSetMap(meleeWeaponsByPlayer, killer.accountId, weaponLabel);
+            incrementKillCount(meleeKillCountsByPlayer, killer.accountId, weaponLabel);
+            recordMomentKill(killer.accountId, 'melee', weaponLabel, distanceCm);
           }
         } else if (causeCategory === 'crossbow') {
           killerSignals.crossbowKills += 1;
+          if (weaponLabel !== '未知') {
+            incrementKillCount(meleeKillCountsByPlayer, killer.accountId, weaponLabel);
+            recordMomentKill(killer.accountId, 'melee', weaponLabel, distanceCm);
+          }
         }
 
         if (distanceCm !== null && distanceCm >= LONGEST_KILL_THRESHOLD_CM) {
@@ -594,11 +946,92 @@ export async function extractSquadTelemetry(
     }
   }
 
-  // Normalize floating-point accumulated damage and healing fields
+  // Normalize floating-point accumulated damage/healing fields and build nonGunBreakdown
+  const momentCategoryOrder: ReadonlyArray<NonGunCategory> = ['throwable', 'melee', 'vehicle'];
   for (const signals of Object.values(playerSignals)) {
     signals.throwableDamage = roundTo2(signals.throwableDamage);
+    signals.meleeDamage = roundTo2(signals.meleeDamage ?? 0);
+    signals.crossbowDamage = roundTo2(signals.crossbowDamage ?? 0);
+    signals.vehicleImpactDamage = roundTo2(signals.vehicleImpactDamage ?? 0);
+    signals.vehicleExplosionDamage = roundTo2(signals.vehicleExplosionDamage ?? 0);
     signals.friendlyFireDamageDealt = roundTo2(signals.friendlyFireDamageDealt);
     signals.healAmount = roundTo1(signals.healAmount);
+
+    const hasNonGunActivity =
+      signals.throwableKills > 0 ||
+      signals.throwableDamage > 0 ||
+      signals.meleeKills > 0 ||
+      signals.meleeDamage > 0 ||
+      signals.crossbowKills > 0 ||
+      signals.crossbowDamage > 0 ||
+      signals.vehicleKills > 0 ||
+      signals.vehicleImpactDamage > 0 ||
+      signals.vehicleExplosionDamage > 0;
+
+    if (hasNonGunActivity) {
+      const throwableKills = mapToRecord(throwableKillCountsByPlayer.get(signals.accountId));
+      const meleeKills = mapToRecord(meleeKillCountsByPlayer.get(signals.accountId));
+      const impact = signals.vehicleImpactKills ?? 0;
+      const explosion = signals.vehicleExplosionKills ?? 0;
+      const vehicleKills =
+        impact > 0 || explosion > 0
+          ? {
+              ...(impact > 0 ? { impact } : {}),
+              ...(explosion > 0 ? { explosion } : {}),
+            }
+          : undefined;
+
+      const moments: NonGunNotableMoment[] = [];
+      const byCategory = momentStatsByPlayer.get(signals.accountId);
+      if (byCategory) {
+        for (const cat of momentCategoryOrder) {
+          const byWeapon = byCategory.get(cat);
+          if (!byWeapon || byWeapon.size === 0) {
+            continue;
+          }
+          let bestLabel = '';
+          let bestStats: MomentWeaponStats | null = null;
+          for (const [label, stats] of byWeapon) {
+            if (stats.kills <= 0 && stats.damage <= 0) {
+              continue;
+            }
+            if (
+              bestStats === null ||
+              stats.kills > bestStats.kills ||
+              (stats.kills === bestStats.kills && stats.damage > bestStats.damage) ||
+              (stats.kills === bestStats.kills &&
+                stats.damage === bestStats.damage &&
+                (stats.maxDistanceM ?? 0) > (bestStats.maxDistanceM ?? 0)) ||
+              (stats.kills === bestStats.kills &&
+                stats.damage === bestStats.damage &&
+                (stats.maxDistanceM ?? 0) === (bestStats.maxDistanceM ?? 0) &&
+                label.localeCompare(bestLabel) < 0)
+            ) {
+              bestLabel = label;
+              bestStats = stats;
+            }
+          }
+          if (bestStats !== null) {
+            moments.push({
+              category: cat,
+              weaponLabel: bestLabel,
+              kills: bestStats.kills,
+              damage: roundTo2(bestStats.damage),
+              ...(bestStats.maxDistanceM !== undefined && bestStats.maxDistanceM > 0
+                ? { distanceM: bestStats.maxDistanceM }
+                : {}),
+            });
+          }
+        }
+      }
+
+      signals.nonGunBreakdown = {
+        ...(throwableKills ? { throwableKills } : {}),
+        ...(meleeKills ? { meleeKills } : {}),
+        ...(vehicleKills ? { vehicleKills } : {}),
+        ...(moments.length > 0 ? { moments } : {}),
+      };
+    }
   }
 
   const highlights: FunHighlight[] = [];

@@ -671,6 +671,12 @@ describe('PubgClient', () => {
               heals: 0,
               boosts: 0,
               deathType: '',
+              weaponsAcquired: 0,
+              walkDistance: 0,
+              rideDistance: 0,
+              swimDistance: 0,
+              roadKills: 0,
+              vehicleDestroys: 0,
             },
             {
               accountId: 'account.bob',
@@ -687,6 +693,12 @@ describe('PubgClient', () => {
               heals: 0,
               boosts: 0,
               deathType: '',
+              weaponsAcquired: 0,
+              walkDistance: 0,
+              rideDistance: 0,
+              swimDistance: 0,
+              roadKills: 0,
+              vehicleDestroys: 0,
             },
           ],
         },
@@ -711,10 +723,123 @@ describe('PubgClient', () => {
               heals: 0,
               boosts: 0,
               deathType: '',
+              weaponsAcquired: 0,
+              walkDistance: 0,
+              rideDistance: 0,
+              swimDistance: 0,
+              roadKills: 0,
+              vehicleDestroys: 0,
             },
           ],
         },
       ],
+    });
+  });
+
+  it('fetchMatch parses extended participant movement, weapon, and vehicle stats with 0 defaults when absent', async () => {
+    const fetchMock = vi.fn(async (): Promise<PubgResponseLike> => {
+      return jsonResponse({
+        data: {
+          type: 'match',
+          id: 'match-ext',
+          attributes: {
+            mapName: 'Desert_Main',
+            gameMode: 'squad-fpp',
+            matchType: 'official',
+            isCustomMatch: false,
+            createdAt: '2026-12-20T12:00:00Z',
+            duration: 1620,
+          },
+          relationships: {
+            rosters: { data: [{ type: 'roster', id: 'r-1' }] },
+          },
+        },
+        included: [
+          {
+            type: 'participant',
+            id: 'p-full',
+            attributes: {
+              stats: {
+                playerId: 'account.driver',
+                name: 'Driver',
+                kills: 4,
+                assists: 1,
+                DBNOs: 3,
+                damageDealt: 520.5,
+                revives: 1,
+                timeSurvived: 1620,
+                headshotKills: 1,
+                longestKill: 112.3,
+                winPlace: 1,
+                heals: 3,
+                boosts: 5,
+                deathType: 'alive',
+                weaponsAcquired: 7,
+                walkDistance: 1456.78,
+                rideDistance: 3290.5,
+                swimDistance: 42.25,
+                roadKills: 2,
+                vehicleDestroys: 1,
+              },
+            },
+          },
+          {
+            type: 'participant',
+            id: 'p-missing',
+            attributes: {
+              stats: {
+                playerId: 'account.minimal',
+                name: 'Minimal',
+                kills: 0,
+                assists: 0,
+                DBNOs: 0,
+                damageDealt: 0,
+                revives: 0,
+                timeSurvived: 300,
+                headshotKills: 0,
+                longestKill: 0,
+                winPlace: 12,
+                weaponsAcquired: null,
+                walkDistance: 'invalid',
+              },
+            },
+          },
+          {
+            type: 'roster',
+            id: 'r-1',
+            attributes: { won: 'true', stats: { rank: 1, teamId: 3 } },
+            relationships: {
+              participants: {
+                data: [
+                  { type: 'participant', id: 'p-full' },
+                  { type: 'participant', id: 'p-missing' },
+                ],
+              },
+            },
+          },
+        ],
+      });
+    });
+
+    const client = new PubgClient({ apiKey: 'test-key', fetchImpl: fetchMock });
+    const detail = await client.fetchMatch('steam', 'match-ext');
+    const [driver, minimal] = detail.rosters[0]!.participants;
+
+    expect(driver).toMatchObject({
+      weaponsAcquired: 7,
+      walkDistance: 1456.78,
+      rideDistance: 3290.5,
+      swimDistance: 42.25,
+      roadKills: 2,
+      vehicleDestroys: 1,
+    });
+    expect(minimal).toMatchObject({
+      weaponsAcquired: 0,
+      walkDistance: 0,
+      rideDistance: 0,
+      swimDistance: 0,
+      roadKills: 0,
+      vehicleDestroys: 0,
     });
   });
 

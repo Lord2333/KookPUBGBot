@@ -7,10 +7,13 @@ import {
 } from '../pipeline/poll-schedule.js';
 import {
   ADVICE_MODES,
+  DEFAULT_MONTHLY_SUMMARY_ENABLED,
+  DEFAULT_RETENTION_CONFIG,
   INTERACTION_MODES,
   LLM_SCOPES,
   LLM_STYLES,
   PUBG_PLATFORMS,
+  checkMaxMatchAgeAgainstRetention,
   redactProxyUrl,
   resolveLegacyPrimaryChannelId,
   trimToUndefined,
@@ -61,11 +64,17 @@ export interface ChannelConfig {
   includeArcade: boolean;
   includeCustom: boolean;
   dailySummaryEnabled: boolean;
+  // Optional on ChannelConfig for Wave 1 compatibility with unmigrated callers; always populated by loadFileChannelsConfig.
+  monthlySummaryEnabled?: boolean;
   timezone: string;
   adviceMode: AdviceMode;
   llm?: ChannelLlmConfig;
   seedPlayers: SeedPlayerInput[];
 }
+
+export type LoadedChannelConfig = ChannelConfig & {
+  monthlySummaryEnabled: boolean;
+};
 
 export interface ChannelFileLlmInput {
   baseUrl?: string;
@@ -95,6 +104,7 @@ export interface ChannelFileDefaultsInput {
   includeArcade?: boolean;
   includeCustom?: boolean;
   dailySummaryEnabled?: boolean;
+  monthlySummaryEnabled?: boolean;
   timezone?: string;
   adviceMode?: AdviceMode;
   llm?: ChannelFileLlmInput;
@@ -131,15 +141,21 @@ export interface ChannelDefaultsConfig {
   includeArcade: boolean;
   includeCustom: boolean;
   dailySummaryEnabled: boolean;
+  // Optional on ChannelDefaultsConfig for Wave 1 compatibility; always populated by loadFileChannelsConfig.
+  monthlySummaryEnabled?: boolean;
   timezone: string;
   adviceMode: AdviceMode;
   llm?: Partial<ChannelLlmConfig>;
   allowPrivateLlmUrl: boolean;
 }
 
+export type LoadedChannelDefaultsConfig = ChannelDefaultsConfig & {
+  monthlySummaryEnabled: boolean;
+};
+
 export interface LoadedChannelsResult {
-  channels: ChannelConfig[];
-  defaults: ChannelDefaultsConfig;
+  channels: LoadedChannelConfig[];
+  defaults: LoadedChannelDefaultsConfig;
   warnings: string[];
   fileExists: boolean;
   filePath: string;
@@ -209,6 +225,7 @@ const defaultsFileFieldsShape = {
   includeArcade: z.boolean().optional(),
   includeCustom: z.boolean().optional(),
   dailySummaryEnabled: z.boolean().optional(),
+  monthlySummaryEnabled: z.boolean().optional(),
   timezone: nonEmptyTrimmedString.optional(),
   adviceMode: z.enum(ADVICE_MODES).optional(),
   llm: llmFileSchema.optional(),
@@ -323,7 +340,10 @@ function validateAndFormatProxy(proxyUrl: string | undefined, fieldLabel: string
   return proxyUrl;
 }
 
-function buildDefaultsFromEnv(config: AppConfig, allowPrivateLlmUrl: boolean): ChannelDefaultsConfig {
+function buildDefaultsFromEnv(
+  config: AppConfig,
+  allowPrivateLlmUrl: boolean,
+): LoadedChannelDefaultsConfig {
   const llmDefaults: Partial<ChannelLlmConfig> | undefined = config.llm
     ? {
         ...config.llm,
@@ -346,6 +366,7 @@ function buildDefaultsFromEnv(config: AppConfig, allowPrivateLlmUrl: boolean): C
     includeArcade: config.includeArcade,
     includeCustom: config.includeCustom,
     dailySummaryEnabled: config.dailySummaryEnabled,
+    monthlySummaryEnabled: config.monthlySummaryEnabled ?? DEFAULT_MONTHLY_SUMMARY_ENABLED,
     timezone: config.timezone,
     adviceMode: config.adviceMode,
     ...(llmDefaults !== undefined ? { llm: llmDefaults } : {}),
@@ -463,7 +484,9 @@ export function loadFileChannelsConfig(
   if (!existsSync(resolvedPath)) {
     const legacyAllowPrivate = config.llmAllowPrivateUrl ?? true;
     const defaults = buildDefaultsFromEnv(config, legacyAllowPrivate);
-    const channels: ChannelConfig[] = [];
+    const channels: LoadedChannelConfig[] = [];
+    const processedMatchDays =
+      config.retention?.processedMatchDays ?? DEFAULT_RETENTION_CONFIG.processedMatchDays;
 
     if (config.kookChannelId !== undefined && config.pubgApiKey !== undefined) {
       const legacyLlm: ChannelLlmConfig | undefined = config.llm
@@ -492,11 +515,21 @@ export function loadFileChannelsConfig(
         includeArcade: config.includeArcade,
         includeCustom: config.includeCustom,
         dailySummaryEnabled: config.dailySummaryEnabled,
+        monthlySummaryEnabled: defaults.monthlySummaryEnabled,
         timezone: config.timezone,
         adviceMode: config.adviceMode,
         ...(legacyLlm !== undefined ? { llm: legacyLlm } : {}),
         seedPlayers: config.seedPlayers.map((p) => ({ ...p })),
       });
+
+      const retentionWarning = checkMaxMatchAgeAgainstRetention(
+        config.maxMatchAgeMinutes,
+        processedMatchDays,
+        config.kookChannelId,
+      );
+      if (retentionWarning !== null) {
+        warnings.push(retentionWarning);
+      }
     }
 
     return {
@@ -603,6 +636,9 @@ export function loadFileChannelsConfig(
     if (fileDefaults.dailySummaryEnabled !== undefined) {
       defaults.dailySummaryEnabled = fileDefaults.dailySummaryEnabled;
     }
+    if (fileDefaults.monthlySummaryEnabled !== undefined) {
+      defaults.monthlySummaryEnabled = fileDefaults.monthlySummaryEnabled;
+    }
     if (fileDefaults.timezone !== undefined) {
       if (!validateTimezone(fileDefaults.timezone)) {
         throw new Error(
@@ -676,7 +712,9 @@ export function loadFileChannelsConfig(
 
   const seenChannelIds = new Set<string>();
   let legacyPrimaryCount = 0;
-  const channels: ChannelConfig[] = [];
+  const channels: LoadedChannelConfig[] = [];
+  const processedMatchDays =
+    config.retention?.processedMatchDays ?? DEFAULT_RETENTION_CONFIG.processedMatchDays;
 
   for (let i = 0; i < fileData.channels.length; i += 1) {
     const entry = fileData.channels[i]!;
@@ -761,6 +799,16 @@ export function loadFileChannelsConfig(
       }
     }
 
+    const maxMatchAgeMinutes = entry.maxMatchAgeMinutes ?? defaults.maxMatchAgeMinutes;
+    const retentionWarning = checkMaxMatchAgeAgainstRetention(
+      maxMatchAgeMinutes,
+      processedMatchDays,
+      entry.channelId,
+    );
+    if (retentionWarning !== null) {
+      warnings.push(retentionWarning);
+    }
+
     channels.push({
       channelId: entry.channelId,
       ...(entry.guildId !== undefined ? { guildId: entry.guildId } : {}),
@@ -780,11 +828,12 @@ export function loadFileChannelsConfig(
       pollIntervalSec: entry.pollIntervalSec ?? defaults.pollIntervalSec,
       pollSchedule,
       pollActiveIdleMinutes: entry.pollActiveIdleMinutes ?? defaults.pollActiveIdleMinutes,
-      maxMatchAgeMinutes: entry.maxMatchAgeMinutes ?? defaults.maxMatchAgeMinutes,
+      maxMatchAgeMinutes,
       includeIbr: entry.includeIbr ?? defaults.includeIbr,
       includeArcade: entry.includeArcade ?? defaults.includeArcade,
       includeCustom: entry.includeCustom ?? defaults.includeCustom,
       dailySummaryEnabled: entry.dailySummaryEnabled ?? defaults.dailySummaryEnabled,
+      monthlySummaryEnabled: entry.monthlySummaryEnabled ?? defaults.monthlySummaryEnabled,
       timezone,
       adviceMode,
       ...(llm !== undefined ? { llm } : {}),

@@ -1,7 +1,7 @@
 import { chmodSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const MIGRATED_FROM_V1_AT_KEY = 'migrated_from_v1_at';
 export const MIGRATED_LEGACY_CHANNEL_ID_KEY = 'migrated_legacy_channel_id';
@@ -29,7 +29,7 @@ export interface OpenDatabaseOptions {
 }
 
 export interface MigrationResult {
-  action: 'initialized_v2' | 'noop_v2' | 'migrated_v1_to_v2';
+  action: 'initialized_v3' | 'noop_v3' | 'migrated_v2_to_v3' | 'migrated_v1_to_v3';
   backupPath?: string;
   legacyPrimaryChannelId?: string;
   migratedCounts?: {
@@ -39,6 +39,49 @@ export interface MigrationResult {
     channelMeta: number;
   };
 }
+
+const V3_DAILY_MATCH_STATS_NEW_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['weapons_acquired', 'INTEGER NOT NULL DEFAULT 0'],
+  ['walk_distance', 'REAL NOT NULL DEFAULT 0'],
+  ['ride_distance', 'REAL NOT NULL DEFAULT 0'],
+  ['swim_distance', 'REAL NOT NULL DEFAULT 0'],
+  ['road_kills', 'INTEGER NOT NULL DEFAULT 0'],
+  ['vehicle_destroys', 'INTEGER NOT NULL DEFAULT 0'],
+  ['melee_kills', 'INTEGER NOT NULL DEFAULT 0'],
+  ['melee_damage', 'REAL NOT NULL DEFAULT 0'],
+  ['crossbow_kills', 'INTEGER NOT NULL DEFAULT 0'],
+  ['crossbow_damage', 'REAL NOT NULL DEFAULT 0'],
+  ['vehicle_impact_kills', 'INTEGER NOT NULL DEFAULT 0'],
+  ['vehicle_impact_damage', 'REAL NOT NULL DEFAULT 0'],
+  ['vehicle_explosion_kills', 'INTEGER NOT NULL DEFAULT 0'],
+  ['vehicle_explosion_damage', 'REAL NOT NULL DEFAULT 0'],
+  ['med_pickups', 'INTEGER NOT NULL DEFAULT 0'],
+  ['boost_pickups', 'INTEGER NOT NULL DEFAULT 0'],
+  ['smoke_pickups', 'INTEGER NOT NULL DEFAULT 0'],
+  ['lv3_gear_pickups', 'INTEGER NOT NULL DEFAULT 0'],
+  ['endgame_throwables_used', 'INTEGER NOT NULL DEFAULT 0'],
+  ['nearest_teammate_at_death_m', 'REAL'],
+  ['non_gun_breakdown_json', 'TEXT'],
+];
+
+const V3_ADDITIONS_SQL = `
+CREATE TABLE IF NOT EXISTS match_report_cache (
+  channel_id TEXT NOT NULL,
+  match_id TEXT NOT NULL,
+  roster_id TEXT NOT NULL,
+  view_model_json TEXT NOT NULL,
+  finished_at_ms INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (channel_id, match_id, roster_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_match_report_cache_expires_at
+  ON match_report_cache (expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_processed_matches_updated_at
+  ON processed_matches (updated_at);
+`;
 
 export const V2_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS channels (
@@ -284,6 +327,28 @@ export function createV1ColdBackup(
   return backupPath;
 }
 
+function listColumnNames(db: DatabaseSync, tableName: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>;
+  return new Set(rows.map((r) => r.name));
+}
+
+function applyV2ToV3SchemaChanges(db: DatabaseSync): void {
+  const dailyCols = listColumnNames(db, 'daily_match_stats');
+  for (const [colName, colDef] of V3_DAILY_MATCH_STATS_NEW_COLUMNS) {
+    if (!dailyCols.has(colName)) {
+      db.exec(`ALTER TABLE daily_match_stats ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+
+  const channelCols = listColumnNames(db, 'channels');
+  if (!channelCols.has('monthly_summary_enabled')) {
+    db.exec('ALTER TABLE channels ADD COLUMN monthly_summary_enabled INTEGER NOT NULL DEFAULT 1;');
+  }
+
+  db.exec(V3_ADDITIONS_SQL);
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+}
+
 export function runMigrations(
   db: DatabaseSync,
   dbPath: string,
@@ -292,25 +357,37 @@ export function runMigrations(
 ): MigrationResult {
   const userVersion = assertSupportedSchemaVersion(db);
   if (userVersion === SCHEMA_VERSION) {
-    return { action: 'noop_v2' };
+    return { action: 'noop_v3' };
+  }
+
+  // Incremental v2 -> v3 upgrade: idempotent ALTER TABLE + new table/indexes, NO automatic VACUUM INTO.
+  if (userVersion === 2) {
+    runInTransaction(db, () => {
+      applyV2ToV3SchemaChanges(db);
+    });
+    options.logger?.info?.(
+      { schemaVersion: SCHEMA_VERSION },
+      'Migrated SQLite database from v2 to v3',
+    );
+    return { action: 'migrated_v2_to_v3' };
   }
 
   const hasLegacyPlayers = tableExists(db, 'players');
   const hasChannelPlayers = tableExists(db, 'channel_players');
 
-  // Fresh database (or v2-shaped DB missing user_version without legacy players table).
+  // Fresh database (or v2/v3-shaped DB missing user_version without legacy players table).
   if (!hasLegacyPlayers) {
     runInTransaction(db, () => {
       db.exec(V2_SCHEMA_SQL);
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+      applyV2ToV3SchemaChanges(db);
     });
     if (!hasChannelPlayers) {
       options.logger?.info?.(
         { schemaVersion: SCHEMA_VERSION },
-        'Initialized fresh SQLite v2 schema',
+        'Initialized fresh SQLite v3 schema',
       );
     }
-    return { action: 'initialized_v2' };
+    return { action: 'initialized_v3' };
   }
 
   const hasProcessedMatches = tableExists(db, 'processed_matches');
@@ -432,7 +509,9 @@ export function runMigrations(
       db.exec('DROP TABLE _v1_daily_match_stats;');
     }
 
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    // Chained v1 -> v2 -> v3 inside the same atomic transaction.
+    db.exec('PRAGMA user_version = 2;');
+    applyV2ToV3SchemaChanges(db);
   });
 
   const migratedCounts = {
@@ -448,11 +527,11 @@ export function runMigrations(
       legacyPrimaryChannelId,
       migratedCounts,
     },
-    'Migrated SQLite database from v1 to v2',
+    'Migrated SQLite database from v1 to v3',
   );
 
   return {
-    action: 'migrated_v1_to_v2',
+    action: 'migrated_v1_to_v3',
     ...(backupPath !== undefined ? { backupPath } : {}),
     ...(legacyPrimaryChannelId !== undefined ? { legacyPrimaryChannelId } : {}),
     migratedCounts,
