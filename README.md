@@ -141,6 +141,29 @@ docker kill -s HUP kook-pubg-bot
 
 ---
 
+## 使用 AI 协助部署
+
+不想手动拉取代码和配置环境？直接打开你的 AI 助手（如 Claude Code、Cursor、Codex、Antigravity 等），复制下方提示词发给它，即可从拉取仓库到启动服务一站式完成部署：
+
+```text
+请帮我从 GitHub 拉取并部署 KookPUBGBot（仓库地址：https://github.com/Lord2333/KookPUBGBot.git）。请按以下步骤执行：
+
+1. 先检查当前机器的运行环境（Git、Docker、Docker Compose 以及内存/Swap 状态）；如有缺失或低内存（如 ≤ 1 GiB 无 Swap），先给出安装或 Swap 方案并征求我确认。
+2. 询问我希望将项目部署到哪个目录（默认当前目录下的 `KookPUBGBot`），确认后从 GitHub 克隆代码（若目标目录已是该仓库，先确认是否拉取最新更新），并确认 `data/` 目录对容器 UID 1000 读写权限正常。
+3. 阅读仓库中的 `.env.example`、`docker-compose.yml`、`Dockerfile`、`data/channels.example.json` 和 `data/players.example.json`，了解配置项与运行要求。
+4. 依次向我收集部署所需信息（不要自行编造，也不要在日志或回复中明文回显我的密钥）：
+   - 部署方式：多频道模式（推荐，支持私信自助开通 `!pubg setup` / `data/channels.json` 托管）还是单频道快速模式
+   - KOOK Bot Token、超级管理员 KOOK ID（多频道模式，可选 `CONFIG_MASTER_KEY` 可由你用 `openssl rand -hex 32` 生成并提醒我备份），以及（如配置初始频道）目标文字频道 ID 与 PUBG API Key
+   - 初始监控的好友 PUBG ID（及可选中文备注名）
+   - 是否接入 OpenAI 兼容 V1 大模型中转站进行战绩点评（`ADVICE_MODE=llm`，可选；默认 `rules` 零费用规则引擎）
+   - 当前网络是否需要为 PUBG 配置代理（注意 Docker 容器访问宿主机代理的地址写法）
+5. 根据我提供的信息，在项目目录生成 `.env`（设置 `chmod 600 .env`）以及所需配置文件（保留 `.example` 模板文件不变）。
+6. 使用 Docker Compose 构建并启动服务，随后检查容器运行状态和启动日志，确认连接与初始化正常。
+7. 部署完成后，向我汇报部署路径、当前运行状态、需要我在 KOOK 开发者后台确认的权限设置，以及后续更新代码、热重载/修改名单和重启服务的常用命令。
+```
+
+---
+
 ## KOOK 私信自助开通与运维指令
 
 ### 1. 频道自助开通（`!pubg setup` / 入服欢迎卡）
@@ -304,3 +327,9 @@ npm run dev
   不会。`PubgKeyPool` 严格按 `sha256(apiKey)` 指纹共享同一个滑动窗口限流器，且用户手动 `!pubg add/bind/last` 优先于后台轮询。
 - **为什么重启后没有收到上线通知或版本更新通知？**
   多频道模式下若未设置 `SYSTEM_NOTIFY_CHANNEL_ID`，系统通知仅写日志而不群发到业务频道。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

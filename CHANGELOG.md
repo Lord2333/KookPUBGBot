@@ -59,12 +59,13 @@
   - 当检测到连续 `POLL_ACTIVE_IDLE_MINUTES`（默认 26 分钟）未开启/结束新对局时，自动聚合当日从首局至末局全员数据（**KDA、总伤害、总治疗、道具拾取量、道具伤害**等）及战局轨迹，生成每位成员的数据与行为简评（内置离线规则引擎 `RuleBasedDailySummaryProvider`，同时预留标准 `DailySummaryReviewProvider` / `ReservedLlmDailySummaryProvider` 接口供后续接入大模型深度复盘，当前不发起外部 LLM 请求），渲染 `960px @ 2x DPR` 离线中文长图推送至频道（支持 `DAILY_SUMMARY_ENABLED` 开关与幂等水位线防重复发送）；
   - Mode B 频道新增 `!pubg today` 指令（全员可用，随时手动生成并推送当日「今日战况」），本地预览脚本新增 `npm run preview:card -- --daily`。
 - **手动触发高频监听指令 `!pubg start`**：开打前可在频道内手动发送 `!pubg start`，立即中断当前慢速等待并切换至 2 分钟高频检测（重复发送可刷新 26 分钟活跃窗口，全员可用）。
-- **启动上线提示**：机器人完成启动后自动向目标 KOOK 频道发送 Markdown 富文本上线通知（展示版本号、运行模式、默认平台、监控人数、当前检测策略、激战模式开关及上线时间；支持通过 `STARTUP_NOTIFY_ENABLED=false` 关闭，发送异常不影响启动）。
+- **启动上线提示**：机器人完成启动后自动向目标 KOOK 频道发送 KMarkdown 富文本上线通知（展示版本号、运行模式、默认平台、监控人数、当前检测策略、激战模式开关及上线时间；支持通过 `STARTUP_NOTIFY_ENABLED=false` 关闭，发送异常不影响启动）。
 - **PUBG API 连通性与延迟探测**：在 `PubgClient` 中新增轻量级 `checkApiStatus()` 方法，直连或经 `PUBG_HTTP_PROXY` 探测 `GET /status` 接口（不消耗 `/players` 限流配额），实时返回连通状态与毫秒延迟。
+- **AI 一键协助部署提示词**：在 `README.md` 中新增面向 AI 助手的一站式部署提示词，支持直接从 GitHub（`Lord2333/KookPUBGBot`）克隆仓库，引导完成环境检查、配置收集、生成配置文件并通过 Docker Compose 启动。
 
 ### Changed
 
-- **`!pubg status` 升级为 Markdown 富文本状态面板**：新增本次开机运行时长、服务器至 PUBG API 连通性与延迟（含直连/代理标识）以及当前检测频率/活跃加速倒计时展示，并保留全部原有运行状态指标。
+- **`!pubg status` 升级为 KMarkdown 富文本状态面板**：新增当前版本号、本次开机运行时长、服务器至 PUBG API 连通性与延迟（含直连/代理标识）以及当前检测频率/活跃加速倒计时展示，并保留全部原有运行状态指标。
 
 ### Fixed
 
@@ -102,7 +103,7 @@
 - **流式 Telemetry 遥测解析与趣味高光**：边解压边流式解析 gzip 遥测 JSON 数组（内置 80 MB 体积上限保护），遥测缺失或超限时优雅降级为基础战绩图；内置中文化地图、模式与武器词典，按需提炼 150m+ 超远狙杀、投掷/爆破物输出与淘汰、载具击杀、近战（含平底锅）击杀、十字弩击杀、友伤警告及离奇阵亡（自雷、蓝圈、摔落、轰炸区等）等 7 类趣味高光。
 - **高清离线中文战绩长图渲染**：使用 Playwright Chromium 串行离线渲染 `960px @ 2x DPR` 深色战术 HUD 中文战绩长图，包含吃鸡、前十突围与常规战局三套名次视觉主题，展示对局概览、小队数据明细（伤害、击杀/助攻、击倒、救援、存活时长、MVP 与好友高亮标识）、趣味高光与个人复盘板块；支持浏览器空闲自动关闭（`BROWSER_IDLE_TIMEOUT_SEC`）及 `npm run preview:card` 本地预览脚本。
 - **个人复盘建议引擎与可扩展 LLM 接口**：内置零外部成本的规则复盘引擎（`ADVICE_MODE=rules`），结合战斗统计与遥测信号生成个人风格标签与客观中文技战术建议；支持 `ADVICE_MODE=off` 关闭该板块，并预留标准 `AdviceProvider` 接口与 `ADVICE_MODE=llm` 占位回退机制（v1.0.0 不发起外部 LLM 请求，配置为 `llm` 时自动安全回退至规则引擎）。
-- **定向网络代理与自托管部署支持**：支持通过 `PUBG_HTTP_PROXY`（或备选 `HTTPS_PROXY`）仅对 PUBG API 与 Telemetry 流量走代理，保持 KOOK 接口直连；提供内置 `Noto Sans CJK` 中文字体与非 root 运行的 `Dockerfile`、带 `init: true` 与数据卷持久化的 `docker-compose.yml`、配置模板（`.env.example`、`data/players.example.json`）、项目文档（`README.md`）以及基于 TypeScript 与 Vitest 的自动化测试套件。
+- **定向网络代理与自托管部署支持**：支持通过 `PUBG_HTTP_PROXY`（或备选 `HTTPS_PROXY`）仅对 PUBG API 与 Telemetry 流量走代理，保持 KOOK 接口直连；提供内置 `Noto Sans CJK` 中文字体与非 root 运行的 `Dockerfile`、带 `init: true` 与数据卷持久化的 `docker-compose.yml`、配置模板（`.env.example`、`data/players.example.json`）、项目文档（`README.md`）、MIT 开源协议（`LICENSE`）以及基于 TypeScript 与 Vitest 的自动化测试套件。
 
 [Unreleased]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.3...HEAD
 [1.0.3]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.2...v1.0.3
