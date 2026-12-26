@@ -12,15 +12,50 @@ import {
   runMigrations,
 } from '../../src/storage/migrations.js';
 
-const EXPECTED_V3_TABLES = [
+const EXPECTED_V4_TABLES = [
+  'admin_audit_logs',
+  'bot_invite_links',
   'bot_meta',
+  'broadcast_deliveries',
+  'broadcast_jobs',
   'channel_meta',
   'channel_players',
   'channels',
   'daily_match_stats',
+  'daily_summary_pushes',
+  'guild_blacklist',
+  'guilds',
   'invite_codes',
   'match_report_cache',
   'processed_matches',
+  'shared_pubg_keys',
+  'system_settings',
+  'user_bindings',
+];
+
+const EXPECTED_V4_CHANNELS_NEW_COLS: Array<{ name: string; type: string; notnull: number; dflt_value: string | null }> = [
+  { name: 'tier', type: 'TEXT', notnull: 1, dflt_value: "'byok_standard'" },
+  { name: 'size_tier', type: 'TEXT', notnull: 1, dflt_value: "'small'" },
+  { name: 'max_auto_watch', type: 'INTEGER', notnull: 1, dflt_value: '10' },
+  { name: 'use_shared_pubg_pool', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'shared_pubg_key_id', type: 'TEXT', notnull: 0, dflt_value: null },
+  { name: 'allow_private_llm_url', type: 'INTEGER', notnull: 1, dflt_value: '0' },
+  { name: 'daily_msg_cap', type: 'INTEGER', notnull: 1, dflt_value: '400' },
+  { name: 'hibernated_at', type: 'TEXT', notnull: 0, dflt_value: null },
+  { name: 'last_match_at', type: 'TEXT', notnull: 0, dflt_value: null },
+  { name: 'last_command_at', type: 'TEXT', notnull: 0, dflt_value: null },
+];
+
+const EXPECTED_V4_PLAYER_NEW_COLS: Array<{ name: string; type: string; notnull: number; dflt_value: string | null }> = [
+  { name: 'auto_watch', type: 'INTEGER', notnull: 1, dflt_value: '1' },
+  { name: 'temp_watch_expires_at_ms', type: 'INTEGER', notnull: 0, dflt_value: null },
+];
+
+const EXPECTED_V4_INVITE_NEW_COLS: Array<{ name: string; type: string; notnull: number; dflt_value: string | null }> = [
+  { name: 'tier', type: 'TEXT', notnull: 1, dflt_value: "'shared_trial'" },
+  { name: 'source', type: 'TEXT', notnull: 1, dflt_value: "'manual'" },
+  { name: 'bound_guild_id', type: 'TEXT', notnull: 0, dflt_value: null },
+  { name: 'issued_for_owner_id', type: 'TEXT', notnull: 0, dflt_value: null },
 ];
 
 const EXPECTED_V3_NEW_DAILY_COLS: Array<{ name: string; type: string; notnull: number; dflt_value: string | null }> = [
@@ -145,7 +180,37 @@ function createV2DatabaseFile(dbPath: string, seedFn?: (db: DatabaseSync) => voi
   db.close();
 }
 
-describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
+function createV3DatabaseFile(dbPath: string, seedFn?: (db: DatabaseSync) => void): void {
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec(V2_SCHEMA_SQL);
+  for (const col of EXPECTED_V3_NEW_DAILY_COLS) {
+    const def = `${col.type}${col.notnull ? ' NOT NULL' : ''}${col.dflt_value !== null ? ` DEFAULT ${col.dflt_value}` : ''}`;
+    db.exec(`ALTER TABLE daily_match_stats ADD COLUMN ${col.name} ${def};`);
+  }
+  db.exec('ALTER TABLE channels ADD COLUMN monthly_summary_enabled INTEGER NOT NULL DEFAULT 1;');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS match_report_cache (
+      channel_id TEXT NOT NULL,
+      match_id TEXT NOT NULL,
+      roster_id TEXT NOT NULL,
+      view_model_json TEXT NOT NULL,
+      finished_at_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY (channel_id, match_id, roster_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_match_report_cache_expires_at
+      ON match_report_cache (expires_at);
+    CREATE INDEX IF NOT EXISTS idx_processed_matches_updated_at
+      ON processed_matches (updated_at);
+  `);
+  db.exec('PRAGMA user_version = 3;');
+  seedFn?.(db);
+  db.close();
+}
+
+describe('SQLite v1 -> v2 -> v3 -> v4 schema migrations (RF-1)', () => {
   const openDbs: DatabaseSync[] = [];
   const tempDirs: string[] = [];
 
@@ -167,7 +232,7 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     }
   });
 
-  it('initializes fresh blank DB with all 8 v3 tables, 57 daily_match_stats columns, indexes, and PRAGMA user_version = 3', () => {
+  it('initializes fresh blank DB with all 18 v4 tables, 57 daily_match_stats columns, new v4 columns, indexes, and PRAGMA user_version = 4', () => {
     const db = openDatabase(':memory:');
     openDbs.push(db);
 
@@ -175,9 +240,10 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
       (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version,
     );
     expect(version).toBe(SCHEMA_VERSION);
-    expect(version).toBe(3);
+    expect(version).toBe(4);
 
-    expect(listTables(db)).toEqual(EXPECTED_V3_TABLES);
+    expect(listTables(db)).toEqual(EXPECTED_V4_TABLES);
+    expect(EXPECTED_V4_TABLES).toHaveLength(18);
 
     const dailyCols = db.prepare('PRAGMA table_info(daily_match_stats)').all() as Array<{
       name: string;
@@ -208,6 +274,41 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
       notnull: 1,
       dflt_value: '1',
     });
+    for (const expectedCol of EXPECTED_V4_CHANNELS_NEW_COLS) {
+      const actual = channelCols.find((c) => c.name === expectedCol.name);
+      expect(actual, `channels.${expectedCol.name} should exist`).toBeDefined();
+      expect(actual?.type).toBe(expectedCol.type);
+      expect(actual?.notnull).toBe(expectedCol.notnull);
+      expect(actual?.dflt_value).toBe(expectedCol.dflt_value);
+    }
+
+    const playerCols = db.prepare('PRAGMA table_info(channel_players)').all() as Array<{
+      name: string;
+      type: string;
+      notnull: number;
+      dflt_value: string | null;
+    }>;
+    for (const expectedCol of EXPECTED_V4_PLAYER_NEW_COLS) {
+      const actual = playerCols.find((c) => c.name === expectedCol.name);
+      expect(actual, `channel_players.${expectedCol.name} should exist`).toBeDefined();
+      expect(actual?.type).toBe(expectedCol.type);
+      expect(actual?.notnull).toBe(expectedCol.notnull);
+      expect(actual?.dflt_value).toBe(expectedCol.dflt_value);
+    }
+
+    const inviteCols = db.prepare('PRAGMA table_info(invite_codes)').all() as Array<{
+      name: string;
+      type: string;
+      notnull: number;
+      dflt_value: string | null;
+    }>;
+    for (const expectedCol of EXPECTED_V4_INVITE_NEW_COLS) {
+      const actual = inviteCols.find((c) => c.name === expectedCol.name);
+      expect(actual, `invite_codes.${expectedCol.name} should exist`).toBeDefined();
+      expect(actual?.type).toBe(expectedCol.type);
+      expect(actual?.notnull).toBe(expectedCol.notnull);
+      expect(actual?.dflt_value).toBe(expectedCol.dflt_value);
+    }
 
     const indexes = (
       db
@@ -216,6 +317,16 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     ).map((idx) => `${idx.tbl_name}:${idx.name}`);
     expect(indexes).toContain('match_report_cache:idx_match_report_cache_expires_at');
     expect(indexes).toContain('processed_matches:idx_processed_matches_updated_at');
+    expect(indexes).toContain('user_bindings:idx_user_bindings_account_id');
+    expect(indexes).toContain('user_bindings:idx_user_bindings_pubg_name');
+    expect(indexes).toContain('daily_summary_pushes:idx_daily_summary_pushes_channel_date');
+    expect(indexes).toContain('guilds:idx_guilds_exited_purge');
+    expect(indexes).toContain('broadcast_jobs:idx_broadcast_jobs_created_at');
+    expect(indexes).toContain('broadcast_deliveries:idx_broadcast_deliveries_job_status');
+    expect(indexes).toContain('admin_audit_logs:idx_admin_audit_logs_created_at');
+    expect(indexes).toContain('admin_audit_logs:idx_admin_audit_logs_source_action');
+    expect(indexes).toContain('invite_codes:idx_invite_codes_owner_created');
+    expect(indexes).toContain('invite_codes:idx_invite_codes_bound_guild');
 
     const playerIndexes = (
       db
@@ -250,7 +361,7 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     const version = Number(
       (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version,
     );
-    expect(version).toBe(3);
+    expect(version).toBe(4);
   });
 
   it('creates 0600 VACUUM INTO backup, migrates all 4 tables (35+1 cols) and 6 channel bot_meta keys losslessly, keeps last_notified_version, and is idempotent on reopen', () => {
@@ -368,9 +479,9 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     const bakPlayers = backupDb.prepare('SELECT COUNT(*) AS cnt FROM players').get() as { cnt: number };
     expect(bakPlayers.cnt).toBe(2);
 
-    // Migrated DB must have v3 schema (v1 -> v2 -> v3 chained) with no leftover _v1_* or players tables
-    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
-    expect(listTables(db)).toEqual(EXPECTED_V3_TABLES);
+    // Migrated DB must have v4 schema (v1 -> v2 -> v3 -> v4 chained) with no leftover _v1_* or players tables
+    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(4);
+    expect(listTables(db)).toEqual(EXPECTED_V4_TABLES);
 
     // Verify players migrated with channel_id
     const players = db
@@ -519,15 +630,15 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     expect(listTables(checkDb)).not.toContain('channel_players');
   });
 
-  it('fails fast when user_version > 3 without mutating database', () => {
+  it('fails fast when user_version > 4 without mutating database', () => {
     const dir = makeTempDir();
     const dbPath = join(dir, 'future.sqlite');
     const futureDb = new DatabaseSync(dbPath);
-    futureDb.exec('PRAGMA user_version = 4;');
+    futureDb.exec('PRAGMA user_version = 5;');
     futureDb.exec('CREATE TABLE future_table (id INTEGER PRIMARY KEY);');
     futureDb.close();
 
-    expect(() => openDatabase(dbPath)).toThrow(/Unsupported SQLite schema version 4/);
+    expect(() => openDatabase(dbPath)).toThrow(/Unsupported SQLite schema version 5/);
 
     // Ensure journal_mode was NOT flipped to WAL and table was untouched
     const verify = new DatabaseSync(dbPath, { readOnly: true });
@@ -540,11 +651,11 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
   it('skips creating backup files for :memory: and file: URI databases', () => {
     const mem = openDatabase(':memory:');
     openDbs.push(mem);
-    expect(Number((mem.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
+    expect(Number((mem.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(4);
 
     const fileUriDb = openDatabase('file:mig_test_mem?mode=memory&cache=shared');
     openDbs.push(fileUriDb);
-    expect(Number((fileUriDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
+    expect(Number((fileUriDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(4);
     expect(listTables(fileUriDb)).toContain('channels');
   });
 
@@ -578,7 +689,7 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     expect(listTables(verify)).not.toContain('channel_players');
   });
 
-  it('migrates empty v1 DB without requiring legacyPrimaryChannelId and reaches v3', () => {
+  it('migrates empty v1 DB without requiring legacyPrimaryChannelId and reaches v4', () => {
     const dir = makeTempDir();
     const dbPath = join(dir, 'empty-v1.sqlite');
     createV1DatabaseFile(dbPath, (v1) => {
@@ -595,13 +706,13 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
 
     const db = openDatabase(dbPath);
     openDbs.push(db);
-    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
+    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(4);
     expect(new GlobalMetaStore(db).getLastNotifiedVersion()).toBe('1.0.2');
     expect(new GlobalMetaStore(db).get('daily_summary_last_match_ms_other')).toBe('123');
   });
 
-  it('migrates v2 DB to v3 losslessly without creating VACUUM INTO backup, adds 21 cols + monthly_summary_enabled + cache table + indexes, and is idempotent (RF-1)', () => {
-    const dir = makeTempDir('kook-pubg-v2v3-');
+  it('migrates v2 DB to v4 losslessly without creating VACUUM INTO backup, adds v3+v4 cols/tables/indexes, and is idempotent (RF-1)', () => {
+    const dir = makeTempDir('kook-pubg-v2v4-');
     const dbPath = join(dir, 'v2.sqlite');
     const nowIso = '2026-12-25T00:00:00.000Z';
 
@@ -654,7 +765,7 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     const db = openDatabase(dbPath);
     openDbs.push(db);
 
-    // Must NOT create any VACUUM INTO backup copy for v2 -> v3
+    // Must NOT create any VACUUM INTO backup copy for v2 -> v4
     const backupFiles = readdirSync(dir).filter((f) => f.includes('.bak.'));
     expect(backupFiles).toEqual([]);
 
@@ -664,14 +775,21 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     );
     expect(autoVacuum).toBe(0);
 
-    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
-    expect(listTables(db)).toEqual(EXPECTED_V3_TABLES);
+    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(4);
+    expect(listTables(db)).toEqual(EXPECTED_V4_TABLES);
 
-    // Existing channel gets monthly_summary_enabled = 1
+    // Existing channel gets monthly_summary_enabled = 1 + v4 defaults
     const chRow = db
-      .prepare('SELECT channel_id, monthly_summary_enabled FROM channels WHERE channel_id = ?')
-      .get('ch-1') as { channel_id: string; monthly_summary_enabled: number };
-    expect(chRow).toEqual({ channel_id: 'ch-1', monthly_summary_enabled: 1 });
+      .prepare('SELECT channel_id, monthly_summary_enabled, tier, size_tier, max_auto_watch, daily_msg_cap FROM channels WHERE channel_id = ?')
+      .get('ch-1') as Record<string, unknown>;
+    expect(chRow).toEqual({
+      channel_id: 'ch-1',
+      monthly_summary_enabled: 1,
+      tier: 'byok_standard',
+      size_tier: 'small',
+      max_auto_watch: 10,
+      daily_msg_cap: 400,
+    });
 
     // Existing daily_match_stats row preserved with 21 new default columns
     const statRow = db
@@ -711,14 +829,14 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     expect(indexes).toContain('idx_match_report_cache_expires_at');
     expect(indexes).toContain('idx_processed_matches_updated_at');
 
-    // Re-running runMigrations returns noop_v3
-    expect(runMigrations(db, dbPath)).toEqual({ action: 'noop_v3' });
+    // Re-running runMigrations returns noop_v4
+    expect(runMigrations(db, dbPath)).toEqual({ action: 'noop_v4' });
 
-    // Re-running v2 -> v3 when some columns already exist is idempotent
+    // Re-running v2 -> v4 when some columns already exist is idempotent
     db.exec('PRAGMA user_version = 2;');
     const rerunResult = runMigrations(db, dbPath);
-    expect(rerunResult).toEqual({ action: 'migrated_v2_to_v3' });
-    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(3);
+    expect(rerunResult).toEqual({ action: 'migrated_v2_to_v4' });
+    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(4);
 
     // Partial-column v2 DB
     const partialDb = new DatabaseSync(':memory:');
@@ -727,15 +845,81 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
     partialDb.exec('ALTER TABLE daily_match_stats ADD COLUMN weapons_acquired INTEGER NOT NULL DEFAULT 0;');
     partialDb.exec('ALTER TABLE channels ADD COLUMN monthly_summary_enabled INTEGER NOT NULL DEFAULT 1;');
     partialDb.exec('PRAGMA user_version = 2;');
-    expect(runMigrations(partialDb, ':memory:')).toEqual({ action: 'migrated_v2_to_v3' });
+    expect(runMigrations(partialDb, ':memory:')).toEqual({ action: 'migrated_v2_to_v4' });
     expect(partialDb.prepare('PRAGMA table_info(daily_match_stats)').all()).toHaveLength(57);
+    expect(listTables(partialDb)).toEqual(EXPECTED_V4_TABLES);
   });
 
-  it('returns accurate MigrationResult actions for initialized_v3 and migrated_v1_to_v3', () => {
+  it('migrates v3 DB to v4 losslessly without VACUUM INTO backup, preserves all rows, adds 16 cols + 10 tables, and is idempotent on partial v3 DB (RF-1)', () => {
+    const dir = makeTempDir('kook-pubg-v3v4-');
+    const dbPath = join(dir, 'v3.sqlite');
+    const nowIso = '2026-12-26T00:00:00.000Z';
+
+    createV3DatabaseFile(dbPath, (v3) => {
+      v3.prepare(
+        `INSERT INTO channels (channel_id, guild_id, owner_kook_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run('ch-v3', 'g-v3', 'owner-v3', nowIso, nowIso);
+      v3.prepare(
+        `INSERT INTO channel_players (channel_id, account_id, pubg_name, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run('ch-v3', 'acc-v3', 'Veteran', nowIso, nowIso);
+      v3.prepare(
+        `INSERT INTO invite_codes (code, created_by, created_at)
+         VALUES (?, ?, ?)`,
+      ).run('PUBG-OLD3-CODE', 'super-1', nowIso);
+    });
+
+    const db = openDatabase(dbPath);
+    openDbs.push(db);
+
+    // Must NOT create any VACUUM INTO backup copy for v3 -> v4
+    const backupFiles = readdirSync(dir).filter((f) => f.includes('.bak.'));
+    expect(backupFiles).toEqual([]);
+
+    expect(Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)).toBe(4);
+    expect(listTables(db)).toEqual(EXPECTED_V4_TABLES);
+
+    // Existing rows preserve safe defaults
+    expect(
+      db.prepare('SELECT channel_id, tier, size_tier, max_auto_watch, use_shared_pubg_pool, allow_private_llm_url, daily_msg_cap FROM channels WHERE channel_id = ?').get('ch-v3'),
+    ).toEqual({
+      channel_id: 'ch-v3',
+      tier: 'byok_standard',
+      size_tier: 'small',
+      max_auto_watch: 10,
+      use_shared_pubg_pool: 0,
+      allow_private_llm_url: 0,
+      daily_msg_cap: 400,
+    });
+    expect(
+      db.prepare('SELECT account_id, auto_watch, temp_watch_expires_at_ms FROM channel_players WHERE channel_id = ?').get('ch-v3'),
+    ).toEqual({
+      account_id: 'acc-v3',
+      auto_watch: 1,
+      temp_watch_expires_at_ms: null,
+    });
+    expect(
+      db.prepare('SELECT code, tier, source, bound_guild_id, issued_for_owner_id FROM invite_codes WHERE code = ?').get('PUBG-OLD3-CODE'),
+    ).toEqual({
+      code: 'PUBG-OLD3-CODE',
+      tier: 'shared_trial',
+      source: 'manual',
+      bound_guild_id: null,
+      issued_for_owner_id: null,
+    });
+
+    // Re-running v3 -> v4 is idempotent
+    db.exec('PRAGMA user_version = 3;');
+    expect(runMigrations(db, dbPath)).toEqual({ action: 'migrated_v3_to_v4' });
+    expect(runMigrations(db, dbPath)).toEqual({ action: 'noop_v4' });
+  });
+
+  it('returns accurate MigrationResult actions for initialized_v4 and migrated_v1_to_v4', () => {
     const freshDb = new DatabaseSync(':memory:');
     openDbs.push(freshDb);
-    expect(runMigrations(freshDb, ':memory:')).toEqual({ action: 'initialized_v3' });
-    expect(runMigrations(freshDb, ':memory:')).toEqual({ action: 'noop_v3' });
+    expect(runMigrations(freshDb, ':memory:')).toEqual({ action: 'initialized_v4' });
+    expect(runMigrations(freshDb, ':memory:')).toEqual({ action: 'noop_v4' });
 
     const v1Db = new DatabaseSync(':memory:');
     openDbs.push(v1Db);
@@ -747,10 +931,10 @@ describe('SQLite v1 -> v2 -> v3 schema migrations (RF-1)', () => {
       )
       .run('acc-1', 'Alice', 'steam', null, null, 1, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
     const res = runMigrations(v1Db, ':memory:', { legacyPrimaryChannelId: 'ch-legacy' });
-    expect(res.action).toBe('migrated_v1_to_v3');
+    expect(res.action).toBe('migrated_v1_to_v4');
     expect(res.migratedCounts?.players).toBe(1);
     expect(v1Db.prepare('PRAGMA table_info(daily_match_stats)').all()).toHaveLength(57);
-    expect(listTables(v1Db)).toEqual(EXPECTED_V3_TABLES);
+    expect(listTables(v1Db)).toEqual(EXPECTED_V4_TABLES);
   });
 });
 

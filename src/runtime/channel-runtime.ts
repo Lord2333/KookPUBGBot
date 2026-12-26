@@ -5,7 +5,16 @@ import { LlmCircuitBreaker, type LlmCircuitBreakerState } from '../advice/llm-ci
 import { OpenAiCompatLlmClient } from '../advice/llm-client.js';
 import { createMonthlySummaryReviewProvider } from '../advice/monthly-summary-provider.js';
 import type { AdviceLogger } from '../advice/types.js';
-import type { ChannelConfig, ChannelSource } from '../config/channels-config.js';
+import {
+  DEFAULT_CHANNEL_SIZE_TIER,
+  DEFAULT_CHANNEL_TIER,
+  DEFAULT_DAILY_MSG_CAP,
+  defaultMaxAutoWatchForTier,
+  type ChannelConfig,
+  type ChannelSizeTier,
+  type ChannelSource,
+  type ChannelTier,
+} from '../config/channels-config.js';
 import {
   DEFAULT_MONTHLY_SUMMARY_ENABLED,
   DEFAULT_MONTHLY_SUMMARY_HOUR,
@@ -15,6 +24,7 @@ import {
   type PubgPlatform,
   type SeedPlayerInput,
 } from '../config/env.js';
+import type { KookQuotaGuard } from '../kook/quota-guard.js';
 import type { KookRestClient } from '../kook/rest-client.js';
 import type { LoggerLike } from '../kook/ws-client.js';
 import { DailySummaryService } from '../pipeline/daily-summary.js';
@@ -25,11 +35,14 @@ import type { TelemetrySemaphore } from '../pipeline/telemetry-semaphore.js';
 import { PubgApiError, PubgNotFoundError, type PubgClient } from '../pubg/client.js';
 import type { PooledPubgClientHandle, PubgKeyPool } from '../pubg/key-pool.js';
 import type { PubgReadCache } from '../pubg/match-cache.js';
+import type { SharedPubgKeyManager } from '../pubg/shared-key-pool.js';
 import type { PubgPlayerSummary } from '../pubg/types.js';
+import type { AssetUrlCache } from '../render/asset-url-cache.js';
 import type { PlaywrightCardRenderer } from '../render/card-renderer.js';
 import { redactSecretTokens } from '../security/secret-box.js';
 import type { SafeDnsLookupFn } from '../security/ssrf-guard.js';
 import { DailyStatsStore } from '../storage/daily-stats-store.js';
+import { DailySummaryPushStore } from '../storage/daily-summary-push-store.js';
 import { LlmSettingsStore } from '../storage/llm-settings-store.js';
 import { MatchReportCacheStore } from '../storage/match-report-cache-store.js';
 import { MatchStore } from '../storage/match-store.js';
@@ -52,6 +65,8 @@ export interface ChannelHealthSnapshot {
   interactionMode: InteractionMode;
   activePlayers: number;
   pushedCount: number;
+  pushedMatchCount: number;
+  activeGroupCount: number;
   pubgKeyFingerprint: string;
   adviceMode: AdviceMode;
   llmModel?: string;
@@ -88,6 +103,16 @@ export interface ChannelRuntimeOptions {
     'render' | 'renderDailySummary' | 'renderMonthlySummary'
   >;
   kookClient: Pick<KookRestClient, 'uploadAsset' | 'sendChannelImage' | 'sendChannelMessage'>;
+  assetUrlCache?: Pick<AssetUrlCache, 'get' | 'set' | 'getOrUpload'>;
+  quotaGuard?: Pick<KookQuotaGuard, 'canSendAutoPush'>;
+  sharedPubgKeyManager?: Pick<
+    SharedPubgKeyManager,
+    'assignKeyForChannel' | 'decryptApiKey' | 'handleKeyAuthError'
+  >;
+  sharedPoolPaused?: boolean;
+  isSharedPoolPaused?: () => boolean;
+  onMatchRecorded?: (finishedAtIso: string) => void;
+  onSharedKeyAuthError?: (keyId: string, errorMessage: string) => Promise<void> | void;
   matchCacheRetentionDays?: number;
   monthlySummaryHour?: number;
   monthlyInitialJitterMs?: number;
@@ -161,10 +186,17 @@ function normalizeSeedPlayers(
 export class ChannelRuntime {
   readonly channelId: string;
   readonly config: ChannelConfig;
+  readonly tier: ChannelTier;
+  readonly sizeTier: ChannelSizeTier;
+  readonly maxAutoWatch: number;
+  readonly dailyMsgCap: number;
+  readonly useSharedPubgPool: boolean;
+  readonly sharedPubgKeyId: string | null;
   readonly pubgKeyFingerprint: string;
   readonly rosterStore: RosterStore;
   readonly matchStore: MatchStore;
   readonly dailyStatsStore: DailyStatsStore;
+  readonly dailySummaryPushStore: DailySummaryPushStore;
   readonly matchReportCacheStore: MatchReportCacheStore;
   readonly llmSettingsStore: LlmSettingsStore;
   readonly pubgClient: PubgClient;
@@ -180,6 +212,11 @@ export class ChannelRuntime {
   private readonly pooledPubg: PooledPubgClientHandle;
   private readonly llmClient: OpenAiCompatLlmClient | null;
   private readonly kookClient: ChannelRuntimeOptions['kookClient'];
+  private readonly quotaGuard?: ChannelRuntimeOptions['quotaGuard'];
+  private readonly sharedPubgKeyManager?: ChannelRuntimeOptions['sharedPubgKeyManager'];
+  private readonly onSharedKeyAuthError?: ChannelRuntimeOptions['onSharedKeyAuthError'];
+  private readonly isSharedPoolPausedFn?: () => boolean;
+  private sharedPoolPausedState: boolean;
   private readonly logger: ChannelRuntimeLogger;
   private readonly nowMs: () => number;
   private readonly onAuthErrorAlert?: ChannelRuntimeOptions['onAuthErrorAlert'];
@@ -196,6 +233,7 @@ export class ChannelRuntime {
   private authAlertSent = false;
   private started = false;
   private startPromise: Promise<void> | null = null;
+  private recoveryScanPromise: Promise<void> | null = null;
   private stopRequested = false;
   private stopPromise: Promise<void> | null = null;
   private monthlyJitterTimer: ReturnType<typeof setTimeout> | null = null;
@@ -208,6 +246,14 @@ export class ChannelRuntime {
   constructor(options: ChannelRuntimeOptions) {
     this.channelId = options.config.channelId;
     this.config = options.config;
+    this.tier = options.config.tier ?? DEFAULT_CHANNEL_TIER;
+    this.sizeTier = options.config.sizeTier ?? DEFAULT_CHANNEL_SIZE_TIER;
+    const rawMaxAutoWatch =
+      options.config.maxAutoWatch ?? defaultMaxAutoWatchForTier(this.tier);
+    this.maxAutoWatch =
+      this.tier === 'shared_trial' ? Math.min(10, rawMaxAutoWatch) : rawMaxAutoWatch;
+    this.dailyMsgCap = options.config.dailyMsgCap ?? DEFAULT_DAILY_MSG_CAP;
+    this.useSharedPubgPool = options.config.useSharedPubgPool ?? false;
     this._monthlySummaryEnabled =
       options.config.monthlySummaryEnabled ?? DEFAULT_MONTHLY_SUMMARY_ENABLED;
     this.monthlyInitialJitterMsOverride = options.monthlyInitialJitterMs;
@@ -218,6 +264,11 @@ export class ChannelRuntime {
         ? Math.floor(options.monthlyCheckIntervalMs)
         : MONTHLY_CHECK_INTERVAL_MS;
     this.kookClient = options.kookClient;
+    this.quotaGuard = options.quotaGuard;
+    this.sharedPubgKeyManager = options.sharedPubgKeyManager;
+    this.onSharedKeyAuthError = options.onSharedKeyAuthError;
+    this.isSharedPoolPausedFn = options.isSharedPoolPaused;
+    this.sharedPoolPausedState = options.sharedPoolPaused ?? false;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.onAuthErrorAlert = options.onAuthErrorAlert;
@@ -225,11 +276,42 @@ export class ChannelRuntime {
 
     const nowIso = (): string => new Date(this.nowMs()).toISOString();
 
-    this.pooledPubg = options.pubgKeyPool.acquireClient({
-      apiKey: options.config.pubgApiKey,
-      rateLimitRpm: options.config.pubgRateLimitRpm,
-      ...(options.config.pubgHttpProxy ? { proxyUrl: options.config.pubgHttpProxy } : {}),
-    });
+    if (this.useSharedPubgPool && this.sharedPubgKeyManager) {
+      const assigned = this.sharedPubgKeyManager.assignKeyForChannel(
+        this.channelId,
+        options.config.sharedPubgKeyId ?? null,
+      );
+      if (!assigned) {
+        throw new Error(
+          `No assignable shared PUBG API key available for channel ${this.channelId}`,
+        );
+      }
+      const decryptedKey = this.sharedPubgKeyManager.decryptApiKey(assigned);
+      this.sharedPubgKeyId = assigned.id;
+      this.pooledPubg = options.pubgKeyPool.acquireClient({
+        apiKey: decryptedKey,
+        rateLimitRpm:
+          assigned.observedRpmLimit ?? assigned.configuredRpm ?? options.config.pubgRateLimitRpm,
+        label: assigned.label,
+        isSharedPool: true,
+        healthStatus: assigned.healthStatus,
+        channelId: this.channelId,
+        defaultPriority: 'shared_background',
+        ...(options.config.pubgHttpProxy ? { proxyUrl: options.config.pubgHttpProxy } : {}),
+      });
+    } else {
+      this.sharedPubgKeyId = this.useSharedPubgPool
+        ? (options.config.sharedPubgKeyId ?? null)
+        : null;
+      this.pooledPubg = options.pubgKeyPool.acquireClient({
+        apiKey: options.config.pubgApiKey,
+        rateLimitRpm: options.config.pubgRateLimitRpm,
+        isSharedPool: this.useSharedPubgPool,
+        channelId: this.channelId,
+        defaultPriority: this.useSharedPubgPool ? 'shared_background' : 'byok_or_boost',
+        ...(options.config.pubgHttpProxy ? { proxyUrl: options.config.pubgHttpProxy } : {}),
+      });
+    }
 
     let llmClient: OpenAiCompatLlmClient | null = null;
     try {
@@ -239,6 +321,7 @@ export class ChannelRuntime {
       this.rosterStore = new RosterStore(options.db, this.channelId, nowIso);
       this.matchStore = new MatchStore(options.db, this.channelId, this.nowMs);
       this.dailyStatsStore = new DailyStatsStore(options.db, this.channelId, nowIso);
+      this.dailySummaryPushStore = new DailySummaryPushStore(options.db, this.nowMs);
       this.matchReportCacheStore = new MatchReportCacheStore(options.db, this.channelId, this.nowMs);
       this.llmSettingsStore = new LlmSettingsStore(options.db, this.channelId);
 
@@ -253,7 +336,7 @@ export class ChannelRuntime {
                 style: options.config.llm.style,
                 timeoutMs: options.config.llm.timeoutMs,
                 maxRetries: options.config.llm.maxRetries,
-                allowPrivateUrl: false,
+                allowPrivateUrl: options.config.llm.allowPrivateUrl === true,
                 ...(options.config.llm.extraPrompt
                   ? { extraPrompt: options.config.llm.extraPrompt }
                   : {}),
@@ -314,6 +397,8 @@ export class ChannelRuntime {
         llmProviderOptions,
       );
 
+      const canAutoPush = (): boolean => this.canAutoPush();
+
       this.matchProcessor = new MatchProcessor({
         rosterStore: this.rosterStore,
         matchStore: this.matchStore,
@@ -327,6 +412,9 @@ export class ChannelRuntime {
         adviceProvider,
         cardRenderer: options.cardRenderer,
         kookClient: options.kookClient,
+        ...(options.assetUrlCache ? { assetUrlCache: options.assetUrlCache } : {}),
+        canAutoPush,
+        ...(options.onMatchRecorded ? { onMatchRecorded: options.onMatchRecorded } : {}),
         onKookPushSuccess: () => this.handleKookPushSuccess(),
         onKookPushError: (err) => this.handleKookPushError(err),
         config: {
@@ -343,11 +431,16 @@ export class ChannelRuntime {
 
       this.dailySummaryService = new DailySummaryService({
         dailyStatsStore: this.dailyStatsStore,
+        dailySummaryPushStore: this.dailySummaryPushStore,
         reviewProvider: dailySummaryReviewProvider,
         cardRenderer: options.cardRenderer,
         kookClient: options.kookClient,
         kookChannelId: this.channelId,
         timezone: options.config.timezone,
+        pollActiveIdleMinutes: options.config.pollActiveIdleMinutes,
+        matchStore: this.matchStore,
+        dailySummaryEnabled: options.config.dailySummaryEnabled,
+        canAutoPush,
         logger: this.logger,
         nowMs: this.nowMs,
       });
@@ -359,6 +452,8 @@ export class ChannelRuntime {
         cardRenderer: options.cardRenderer,
         kookClient: options.kookClient,
         reviewProvider: monthlySummaryReviewProvider,
+        ...(options.assetUrlCache ? { assetUrlCache: options.assetUrlCache } : {}),
+        canAutoPush,
         channelId: this.channelId,
         channelName: options.config.name ?? this.channelId,
         timezone: options.config.timezone,
@@ -380,16 +475,15 @@ export class ChannelRuntime {
         pollSchedule: options.config.pollSchedule,
         timezone: options.config.timezone,
         activeIdleMinutes: options.config.pollActiveIdleMinutes,
+        channelId: this.channelId,
+        tier: this.tier,
+        useSharedPubgPool: this.useSharedPubgPool,
         beforePollSync: () => this.runBeforePollSync(),
         onAuthError: (err) => this.enterAuthError(err),
         onAuthRecovered: () => this.handleAuthRecovered(),
-        ...(options.config.dailySummaryEnabled
-          ? {
-              onSessionIdle: async (referenceMatchMs: number) => {
-                await this.dailySummaryService.pushDailySummary({ referenceMs: referenceMatchMs });
-              },
-            }
-          : {}),
+        onPollCycleComplete: async () => {
+          await this.dailySummaryService.checkIdleGroupsAndPush();
+        },
         logger: this.logger,
         nowMs: this.nowMs,
         runImmediatelyOnStart: options.runImmediatelyOnStart ?? true,
@@ -455,8 +549,28 @@ export class ChannelRuntime {
         return;
       }
 
-      this.poller.start(initialJitterMs);
+      if (!(this.useSharedPubgPool && this.isSharedPoolPausedEffective())) {
+        this.poller.start(initialJitterMs);
+      }
       this.scheduleMonthlySummaryChecks();
+
+      if (!this.stopRequested && this.config.dailySummaryEnabled) {
+        const recovery = this.dailySummaryService
+          .checkIdleGroupsAndPush()
+          .then(() => undefined)
+          .catch((err) => {
+            this.logger.warn(
+              { channelId: this.channelId, err: redactSecretTokens(formatError(err)) },
+              'Unexpected error during startup daily summary recovery scan',
+            );
+          });
+        this.recoveryScanPromise = recovery;
+        void recovery.finally(() => {
+          if (this.recoveryScanPromise === recovery) {
+            this.recoveryScanPromise = null;
+          }
+        });
+      }
     })();
 
     this.startPromise = runStart;
@@ -469,7 +583,19 @@ export class ChannelRuntime {
     }
   }
 
-  resetHealthError(): void {
+  async setSharedPoolPaused(paused: boolean): Promise<void> {
+    if (!this.useSharedPubgPool) {
+      return;
+    }
+    this.sharedPoolPausedState = paused;
+    if (paused) {
+      await this.poller.stop().catch(() => undefined);
+    } else if (this.started && !this.stopRequested) {
+      this.poller.start();
+    }
+  }
+
+  resetHealth(): void {
     this.healthErrorStatus = null;
     this.consecutiveFailures = 0;
     this.consecutiveKookFailures = 0;
@@ -481,11 +607,18 @@ export class ChannelRuntime {
     this.poller.resetAuthCooldown();
   }
 
+  resetHealthError(): void {
+    this.resetHealth();
+  }
+
   getHealthSnapshot(): ChannelHealthSnapshot {
+    const sharedPaused = this.useSharedPubgPool && this.isSharedPoolPausedEffective();
     const status: ChannelHealthStatus =
-      this.healthErrorStatus ?? (this.matchStore.isAutoPushPaused() ? 'paused' : 'running');
+      this.healthErrorStatus ??
+      (this.matchStore.isAutoPushPaused() || sharedPaused ? 'paused' : 'running');
     const activePlayers = this.rosterStore.listActive().length;
     const pushedCount = this.matchStore.getStats().pushedCount;
+    const activeGroupCount = this.dailySummaryService.getActiveGroupCount();
     const llmCircuitState = this.llmCircuitBreaker?.getState().state;
 
     return {
@@ -497,6 +630,8 @@ export class ChannelRuntime {
       interactionMode: this.config.interactionMode,
       activePlayers,
       pushedCount,
+      pushedMatchCount: pushedCount,
+      activeGroupCount,
       pubgKeyFingerprint: this.pubgKeyFingerprint,
       adviceMode: this.config.adviceMode,
       ...(this.config.adviceMode === 'llm' && this.config.llm?.model
@@ -522,6 +657,9 @@ export class ChannelRuntime {
       }
       this.clearMonthlySummaryTimers();
       await this.poller.stop().catch(() => undefined);
+      if (this.recoveryScanPromise !== null) {
+        await this.recoveryScanPromise.catch(() => undefined);
+      }
       await this.monthlySummaryService.waitForInFlight().catch(() => undefined);
       if (this.llmClient !== null) {
         await this.llmClient.close().catch(() => undefined);
@@ -530,6 +668,26 @@ export class ChannelRuntime {
     })();
     this.stopPromise = runStop;
     return runStop;
+  }
+
+  private isSharedPoolPausedEffective(): boolean {
+    if (this.sharedPoolPausedState) {
+      return true;
+    }
+    return this.isSharedPoolPausedFn?.() ?? false;
+  }
+
+  private canAutoPush(): boolean {
+    if (this.useSharedPubgPool && this.isSharedPoolPausedEffective()) {
+      return false;
+    }
+    if (!this.quotaGuard) {
+      return true;
+    }
+    return this.quotaGuard.canSendAutoPush(this.channelId, {
+      tier: this.tier,
+      dailyCap: this.dailyMsgCap,
+    }).allowed;
   }
 
   private scheduleMonthlySummaryChecks(): void {
@@ -645,7 +803,8 @@ export class ChannelRuntime {
       let summaries: PubgPlayerSummary[];
       try {
         summaries = await this.pubgClient.fetchPlayersByNames(platform, names, {
-          priority: 'background',
+          priority: this.useSharedPubgPool ? 'shared_background' : 'byok_or_boost',
+          channelId: this.channelId,
         });
       } catch (err) {
         if (err instanceof PubgNotFoundError) {
@@ -741,7 +900,8 @@ export class ChannelRuntime {
       }
       try {
         const summaries = await this.pubgClient.fetchPlayersByIds(platform, accountIds, {
-          priority: 'background',
+          priority: this.useSharedPubgPool ? 'shared_background' : 'byok_or_boost',
+          channelId: this.channelId,
         });
         for (const summary of summaries) {
           matchIdsToBaseline.push(...summary.matchIds);
@@ -917,6 +1077,35 @@ export class ChannelRuntime {
     }
     this.authAlertSent = true;
 
+    let sharedFailoverHandled = false;
+    if (this.useSharedPubgPool && this.sharedPubgKeyId) {
+      const keyId = this.sharedPubgKeyId;
+      const failoverTask = this.onSharedKeyAuthError
+        ? () => this.onSharedKeyAuthError!(keyId, sanitizedMessage)
+        : this.sharedPubgKeyManager
+          ? () => this.sharedPubgKeyManager!.handleKeyAuthError(keyId, sanitizedMessage)
+          : null;
+      if (failoverTask) {
+        sharedFailoverHandled = true;
+        // Decouple failover from pollOnce() stack so hot-rebuilding this runtime never deadlocks
+        // waiting for the active pollOnce() promise to finish.
+        void Promise.resolve()
+          .then(async () => {
+            await failoverTask();
+          })
+          .catch((failoverErr) => {
+            this.logger.warn(
+              {
+                channelId: this.channelId,
+                sharedPubgKeyId: keyId,
+                err: redactSecretTokens(formatError(failoverErr)),
+              },
+              'Shared PUBG key failover callback failed',
+            );
+          });
+      }
+    }
+
     const alert: ChannelAuthErrorAlert = {
       channelId: this.channelId,
       ...(this.config.name !== undefined ? { channelName: this.config.name } : {}),
@@ -937,6 +1126,10 @@ export class ChannelRuntime {
           'onAuthErrorAlert callback failed',
         );
       }
+      return;
+    }
+
+    if (sharedFailoverHandled) {
       return;
     }
 

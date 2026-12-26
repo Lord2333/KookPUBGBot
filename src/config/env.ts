@@ -70,6 +70,12 @@ export const DEFAULT_RETENTION_CONFIG: Readonly<RetentionConfig> = Object.freeze
 export const DEFAULT_MONTHLY_SUMMARY_ENABLED = true;
 export const DEFAULT_MONTHLY_SUMMARY_HOUR = 10;
 
+export const DEPLOYMENT_PROFILES = ['private', 'public'] as const;
+export type DeploymentProfile = (typeof DEPLOYMENT_PROFILES)[number];
+
+export const DEFAULT_ADMIN_API_CONFIG_PATH = './data/admin-api.json';
+export const DEFAULT_BOT_PID_FILE_PATH = './data/bot.pid';
+
 export interface AppConfig {
   kookBotToken: string;
   kookChannelId?: string;
@@ -121,12 +127,23 @@ export interface AppConfig {
   retention?: RetentionConfig;
   monthlySummaryEnabled?: boolean;
   monthlySummaryHour?: number;
+  // Dual deployment profile, 4C 8G & Admin API settings (Phase 6a; optional for fixture compatibility, non-nullable fields always populated by loadConfig)
+  deploymentProfile?: DeploymentProfile;
+  kookAppId?: string;
+  renderConcurrency?: number;
+  archiveDir?: string;
+  adminApiConfigPath?: string;
+  botPidFilePath?: string;
 }
 
 export type LoadedAppConfig = AppConfig & {
   retention: RetentionConfig;
   monthlySummaryEnabled: boolean;
   monthlySummaryHour: number;
+  deploymentProfile: DeploymentProfile;
+  renderConcurrency: number;
+  adminApiConfigPath: string;
+  botPidFilePath: string;
 };
 
 export function checkMaxMatchAgeAgainstRetention(
@@ -502,7 +519,7 @@ const rawEnvSchema = z.object({
   LLM_ALLOW_PRIVATE_URL: optionalBooleanEnvSchema('LLM_ALLOW_PRIVATE_URL'),
   DYNAMIC_ALLOW_DEFAULT_PUBG_KEY: booleanEnvSchema('DYNAMIC_ALLOW_DEFAULT_PUBG_KEY', false),
   DYNAMIC_ALLOW_DEFAULT_LLM: booleanEnvSchema('DYNAMIC_ALLOW_DEFAULT_LLM', false),
-  MAX_ACTIVE_CHANNELS: intRangeEnvSchema('MAX_ACTIVE_CHANNELS', 8, 1, 100),
+  MAX_ACTIVE_CHANNELS: intRangeEnvSchema('MAX_ACTIVE_CHANNELS', 8, 1, 500),
   MIN_POLL_INTERVAL_SEC: intRangeEnvSchema('MIN_POLL_INTERVAL_SEC', 30, 15, 3600),
   TELEMETRY_CONCURRENCY: intRangeEnvSchema('TELEMETRY_CONCURRENCY', 1, 1, 8),
   RENDER_TIMEOUT_MS: intRangeEnvSchema('RENDER_TIMEOUT_MS', 20000, 5000, 120000),
@@ -522,6 +539,19 @@ const rawEnvSchema = z.object({
   // Monthly summary settings
   MONTHLY_SUMMARY_ENABLED: booleanEnvSchema('MONTHLY_SUMMARY_ENABLED', true),
   MONTHLY_SUMMARY_HOUR: intRangeEnvSchema('MONTHLY_SUMMARY_HOUR', 10, 0, 23),
+  // Dual deployment profile, 4C 8G & Admin API settings (Phase 6a)
+  DEPLOYMENT_PROFILE: optionalEnumEnvSchema(DEPLOYMENT_PROFILES, 'private'),
+  KOOK_APP_ID: z.string().optional(),
+  RENDER_CONCURRENCY: intRangeEnvSchema('RENDER_CONCURRENCY', 1, 1, 4),
+  ARCHIVE_DIR: z.string().optional(),
+  ADMIN_API_CONFIG_PATH: z.preprocess(
+    (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
+    z.string().default(DEFAULT_ADMIN_API_CONFIG_PATH),
+  ),
+  BOT_PID_FILE_PATH: z.preprocess(
+    (v) => (typeof v === 'string' ? trimToUndefined(v) : v),
+    z.string().default(DEFAULT_BOT_PID_FILE_PATH),
+  ),
 });
 
 export function resolveLegacyPrimaryChannelId(
@@ -559,8 +589,13 @@ export function loadConfig(
 
   const data = result.data;
 
-  const kookChannelId = trimToUndefined(data.KOOK_CHANNEL_ID);
-  const pubgApiKey = trimToUndefined(data.PUBG_API_KEY);
+  const deploymentProfile = data.DEPLOYMENT_PROFILE;
+  const kookChannelId =
+    deploymentProfile === 'public' ? undefined : trimToUndefined(data.KOOK_CHANNEL_ID);
+  const pubgApiKey =
+    deploymentProfile === 'public' ? undefined : trimToUndefined(data.PUBG_API_KEY);
+  const kookAppId = trimToUndefined(data.KOOK_APP_ID);
+  const archiveDir = trimToUndefined(data.ARCHIVE_DIR);
   const superAdminKookIds = parseAdminIds(data.SUPER_ADMIN_KOOK_IDS);
   const channelsFileExists = existsSync(resolve(cwd, data.CHANNELS_FILE_PATH));
   const dbFileExists =
@@ -570,17 +605,25 @@ export function loadConfig(
   const hasLegacyChannel = kookChannelId !== undefined && pubgApiKey !== undefined;
 
   const selfServeOnboardingExplicit = data.SELF_SERVE_ONBOARDING_ENABLED !== undefined;
-  // Preserve 12-21 Mode A zero-WS behavior when onboarding is not explicitly configured.
+  // Preserve 12-21 Mode A zero-WS behavior when onboarding is not explicitly configured in private mode.
   const selfServeOnboardingEnabled = selfServeOnboardingExplicit
     ? data.SELF_SERVE_ONBOARDING_ENABLED!
-    : !(
-        !channelsFileExists &&
-        superAdminKookIds.length === 0 &&
-        hasLegacyChannel &&
-        data.INTERACTION_MODE === 'push_only'
-      );
+    : deploymentProfile === 'public'
+      ? true
+      : !(
+          !channelsFileExists &&
+          superAdminKookIds.length === 0 &&
+          hasLegacyChannel &&
+          data.INTERACTION_MODE === 'push_only'
+        );
 
-  if (!hasLegacyChannel && !channelsFileExists && !dbFileExists && !selfServeOnboardingEnabled) {
+  if (
+    deploymentProfile === 'private' &&
+    !hasLegacyChannel &&
+    !channelsFileExists &&
+    !dbFileExists &&
+    !selfServeOnboardingEnabled
+  ) {
     const missing: string[] = [];
     if (!kookChannelId) {
       missing.push('KOOK_CHANNEL_ID');
@@ -599,6 +642,12 @@ export function loadConfig(
   } catch (err) {
     const detail = err instanceof Error ? err.message : 'invalid master key format';
     throw new Error(`Invalid configuration:\n- ${detail}`);
+  }
+
+  if (deploymentProfile === 'public' && configMasterKey === null) {
+    throw new Error(
+      'Invalid configuration:\n- CONFIG_MASTER_KEY: is required when DEPLOYMENT_PROFILE=public',
+    );
   }
 
   const timezone =
@@ -732,5 +781,11 @@ export function loadConfig(
     },
     monthlySummaryEnabled: data.MONTHLY_SUMMARY_ENABLED,
     monthlySummaryHour: data.MONTHLY_SUMMARY_HOUR,
+    deploymentProfile,
+    ...(kookAppId !== undefined ? { kookAppId } : {}),
+    renderConcurrency: data.RENDER_CONCURRENCY,
+    ...(archiveDir !== undefined ? { archiveDir } : {}),
+    adminApiConfigPath: data.ADMIN_API_CONFIG_PATH,
+    botPidFilePath: data.BOT_PID_FILE_PATH,
   };
 }

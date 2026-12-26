@@ -1,16 +1,25 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SecretBox } from '../../src/security/secret-box.js';
+import { AuditLogStore } from '../../src/storage/audit-log-store.js';
+import { BroadcastStore } from '../../src/storage/broadcast-store.js';
+import { ChannelStore } from '../../src/storage/channel-store.js';
+import { DailySummaryPushStore } from '../../src/storage/daily-summary-push-store.js';
 import {
   DataRetentionService,
+  RetentionAlreadyRunningError,
   canPurgeChannelMonth,
   shiftYearMonth,
   type ChannelRetentionPolicy,
 } from '../../src/storage/data-retention.js';
 import { DailyStatsStore, type DailyMatchPlayerRecord } from '../../src/storage/daily-stats-store.js';
 import { openDatabase } from '../../src/storage/db.js';
+import { GuildStore } from '../../src/storage/guild-store.js';
 import { MatchReportCacheStore } from '../../src/storage/match-report-cache-store.js';
 import { runMigrations } from '../../src/storage/migrations.js';
 import type { MatchReportViewModel } from '../../src/render/card-html.js';
@@ -504,5 +513,217 @@ describe('DataRetentionService (RF-2 & RF-3)', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(springRunSpy).toHaveBeenCalledTimes(2);
     await springService.stop();
+  });
+
+  it('purges monthly daily_summary_pushes, purges exited guilds past 7d grace period with key wipe & audit log, spares rejoined guilds, archives 180d audit logs, and prunes 90d broadcast jobs (RF-1)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kook-pubg-v4-ret-'));
+    tempDirs.push(dir);
+    const db = createMemoryDb();
+    const box = new SecretBox(randomBytes(32));
+    const nowMs = Date.parse('2026-12-26T04:00:00.000Z');
+    const nowIso = new Date(nowMs).toISOString();
+
+    const channelStore = new ChannelStore(db, box, () => nowIso);
+    const guildStore = new GuildStore(db, () => nowIso);
+    const pushStore = new DailySummaryPushStore(db, () => nowMs);
+    const auditStore = new AuditLogStore(db, () => nowIso);
+    const broadcastStore = new BroadcastStore(db, () => nowIso);
+
+    // 1. Seed monthly daily_summary_pushes (2026-10 eligible, 2026-11 retained)
+    pushStore.recordPush({
+      channelId: 'ch-keep',
+      gamingDate: '2026-10-15',
+      scope: 'group',
+      groupKey: 'g1',
+      coveredMatchIds: ['m-old'],
+      latestFinishedAtMs: 1000,
+      triggerType: 'auto_idle',
+    });
+    pushStore.recordPush({
+      channelId: 'ch-keep',
+      gamingDate: '2026-11-15',
+      scope: 'group',
+      groupKey: 'g1',
+      coveredMatchIds: ['m-nov'],
+      latestFinishedAtMs: 2000,
+      triggerType: 'auto_idle',
+    });
+
+    // 2. Exited guild past 7-day grace period (must be purged + enc keys wiped + audit logged)
+    guildStore.upsertGuild({ guildId: 'g-expired', name: 'Gone Server' });
+    guildStore.markExited('g-expired', '2026-12-18T00:00:00.000Z', '2026-12-25T00:00:00.000Z');
+    channelStore.insertChannel({
+      channelId: 'ch-exp-1',
+      guildId: 'g-expired',
+      ownerKookId: 'owner-exp',
+      pubgApiKey: 'pubg-exp-secret',
+      llmApiKey: 'llm-exp-secret',
+    });
+    db.prepare(
+      `INSERT INTO channel_players (channel_id, account_id, pubg_name, created_at, updated_at)
+       VALUES ('ch-exp-1', 'acc-exp', 'ExpPlayer', ?, ?)`,
+    ).run(nowIso, nowIso);
+    pushStore.recordPush({
+      channelId: 'ch-exp-1',
+      gamingDate: '2026-12-10',
+      scope: 'all',
+      groupKey: 'all',
+      coveredMatchIds: ['m-exp'],
+      latestFinishedAtMs: 1000,
+      triggerType: 'auto_idle',
+    });
+
+    // 3. Guild exited then rejoined within 7 days (MUST NOT be purged)
+    guildStore.upsertGuild({ guildId: 'g-rejoined', name: 'Back Server' });
+    guildStore.markExited('g-rejoined', '2026-12-18T00:00:00.000Z', '2026-12-25T00:00:00.000Z');
+    channelStore.insertChannel({
+      channelId: 'ch-rej-1',
+      guildId: 'g-rejoined',
+      ownerKookId: 'owner-rej',
+      pubgApiKey: 'pubg-rej-secret',
+    });
+    // Re-join clears exited_at & purge_after_at
+    guildStore.clearExited('g-rejoined');
+
+    // 4. Guild exited but still inside 7-day window (MUST NOT be purged)
+    guildStore.upsertGuild({ guildId: 'g-grace', name: 'Grace Server' });
+    guildStore.markExited('g-grace', '2026-12-24T00:00:00.000Z', '2026-12-31T00:00:00.000Z');
+    channelStore.insertChannel({
+      channelId: 'ch-grace-1',
+      guildId: 'g-grace',
+      ownerKookId: 'owner-grace',
+      pubgApiKey: 'pubg-grace-secret',
+    });
+
+    // 5. Audit logs > 180 days (archived to NDJSON.gz and deleted)
+    auditStore.append({
+      source: 'admin_api',
+      actor: 'admin_api',
+      action: 'old.event',
+      result: 'ok',
+      createdAt: '2026-06-01T00:00:00.000Z',
+    });
+    auditStore.append({
+      source: 'admin_api',
+      actor: 'admin_api',
+      action: 'recent.event',
+      result: 'ok',
+      createdAt: '2026-12-20T00:00:00.000Z',
+    });
+
+    // 6. Broadcast job completed > 90 days ago
+    broadcastStore.createJob({
+      id: 'bc-old',
+      title: 'Old BC',
+      contentType: 'kmarkdown',
+      content: 'old',
+      targetFilter: { scope: 'all_active' },
+      status: 'completed',
+      createdBy: 'admin_api',
+      createdAt: '2026-09-01T00:00:00.000Z',
+    });
+    broadcastStore.updateJobStatus('bc-old', 'completed', {
+      finishedAt: '2026-09-01T00:05:00.000Z',
+    });
+    broadcastStore.insertDeliveries('bc-old', [{ channelId: 'ch-1', guildId: 'g-1' }]);
+
+    const service = new DataRetentionService({
+      db,
+      retention: { matchCacheDays: 1, processedMatchDays: 15, dailyStatsMonths: 1, cleanupHour: 4 },
+      globalTimezone: 'Asia/Shanghai',
+      archiveDir: dir,
+      getChannelPolicy: (id) =>
+        id === 'ch-keep'
+          ? { timezone: 'Asia/Shanghai', monthlySummaryEnabled: true, enabled: true }
+          : undefined,
+      nowMs: () => nowMs,
+      batchSize: 100,
+    });
+
+    const report = service.runOnce();
+    expect(report).toMatchObject({
+      ranAtUtc: nowIso,
+      deletedMatchCache: 0,
+      deletedProcessedMatches: 0,
+      deletedDailyStats: 0,
+      deletedDailySummaryPushes: 1,
+      purgedExitedGuilds: 1,
+      prunedAuditLogs: 1,
+      prunedBroadcastJobs: 1,
+    });
+
+    // Expired guild channel & all business tables purged, purge_after_at cleared
+    expect(channelStore.findByChannelId('ch-exp-1')).toBeNull();
+    expect(
+      (db.prepare("SELECT COUNT(*) AS cnt FROM channel_players WHERE channel_id = 'ch-exp-1'").get() as { cnt: number }).cnt,
+    ).toBe(0);
+    expect(
+      (db.prepare("SELECT COUNT(*) AS cnt FROM daily_summary_pushes WHERE channel_id = 'ch-exp-1'").get() as { cnt: number }).cnt,
+    ).toBe(0);
+    expect(guildStore.getById('g-expired')).toMatchObject({
+      exitedAt: '2026-12-18T00:00:00.000Z',
+      purgeAfterAt: null,
+    });
+
+    // Rejoined and grace-period guilds untouched
+    expect(channelStore.findByChannelId('ch-rej-1')?.pubgApiKey).toBe('pubg-rej-secret');
+    expect(channelStore.findByChannelId('ch-grace-1')?.pubgApiKey).toBe('pubg-grace-secret');
+
+    // Audit log archived to disk and system_security purge entry recorded
+    const archivePath = join(dir, 'audit', 'audit-logs-202606.ndjson.gz');
+    expect(existsSync(archivePath)).toBe(true);
+    const archivedLines = gunzipSync(readFileSync(archivePath)).toString('utf8').trim().split('\n');
+    expect(archivedLines).toHaveLength(1);
+    expect(JSON.parse(archivedLines[0]!).action).toBe('old.event');
+
+    const remainingAudits = auditStore.listFiltered({});
+    expect(remainingAudits.items.map((a) => a.action).sort()).toEqual([
+      'guild.grace_period_purged',
+      'recent.event',
+    ]);
+    expect(remainingAudits.items.find((a) => a.action === 'guild.grace_period_purged')?.source).toBe(
+      'system_security',
+    );
+
+    // Broadcast job & delivery pruned
+    expect(broadcastStore.getJob('bc-old')).toBeNull();
+    expect(broadcastStore.listDeliveries('bc-old').total).toBe(0);
+
+    // ch-keep 2026-11 push survived
+    expect(pushStore.listByGamingDate('ch-keep', '2026-10-15')).toHaveLength(0);
+    expect(pushStore.listByGamingDate('ch-keep', '2026-11-15')).toHaveLength(1);
+  });
+
+  it('guards runOnce() against concurrent/re-entrant execution with RetentionAlreadyRunningError (RF-1)', () => {
+    const db = createMemoryDb();
+    new DailyStatsStore(db, 'ch-lock').recordMatchPlayerStats([
+      makeDailyRecord({ matchId: 'm-1', accountId: 'acc-1', gamingDate: '2026-10-01' }),
+    ]);
+
+    let threwConflict = false;
+    const service = new DataRetentionService({
+      db,
+      retention: { matchCacheDays: 1, processedMatchDays: 15, dailyStatsMonths: 1, cleanupHour: 4 },
+      globalTimezone: 'Asia/Shanghai',
+      getChannelPolicy: () => {
+        try {
+          service.runOnce({ throwIfRunning: true });
+        } catch (err) {
+          if (err instanceof RetentionAlreadyRunningError) {
+            threwConflict = true;
+          } else {
+            throw err;
+          }
+        }
+        return undefined;
+      },
+      nowMs: () => Date.parse('2026-12-26T04:00:00.000Z'),
+    });
+
+    service.runOnce();
+    expect(threwConflict).toBe(true);
+
+    // Lock must be released after completion so subsequent calls succeed
+    expect(() => service.runOnce({ throwIfRunning: true })).not.toThrow();
   });
 });

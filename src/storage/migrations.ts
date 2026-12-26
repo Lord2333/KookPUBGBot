@@ -1,7 +1,7 @@
 import { chmodSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const MIGRATED_FROM_V1_AT_KEY = 'migrated_from_v1_at';
 export const MIGRATED_LEGACY_CHANNEL_ID_KEY = 'migrated_legacy_channel_id';
@@ -29,7 +29,12 @@ export interface OpenDatabaseOptions {
 }
 
 export interface MigrationResult {
-  action: 'initialized_v3' | 'noop_v3' | 'migrated_v2_to_v3' | 'migrated_v1_to_v3';
+  action:
+    | 'initialized_v4'
+    | 'noop_v4'
+    | 'migrated_v3_to_v4'
+    | 'migrated_v2_to_v4'
+    | 'migrated_v1_to_v4';
   backupPath?: string;
   legacyPrimaryChannelId?: string;
   migratedCounts?: {
@@ -81,6 +86,176 @@ CREATE INDEX IF NOT EXISTS idx_match_report_cache_expires_at
 
 CREATE INDEX IF NOT EXISTS idx_processed_matches_updated_at
   ON processed_matches (updated_at);
+`;
+
+const V4_CHANNELS_NEW_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['tier', "TEXT NOT NULL DEFAULT 'byok_standard'"],
+  ['size_tier', "TEXT NOT NULL DEFAULT 'small'"],
+  ['max_auto_watch', 'INTEGER NOT NULL DEFAULT 10'],
+  ['use_shared_pubg_pool', 'INTEGER NOT NULL DEFAULT 0'],
+  ['shared_pubg_key_id', 'TEXT'],
+  ['allow_private_llm_url', 'INTEGER NOT NULL DEFAULT 0'],
+  ['daily_msg_cap', 'INTEGER NOT NULL DEFAULT 400'],
+  ['hibernated_at', 'TEXT'],
+  ['last_match_at', 'TEXT'],
+  ['last_command_at', 'TEXT'],
+];
+
+const V4_CHANNEL_PLAYERS_NEW_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['auto_watch', 'INTEGER NOT NULL DEFAULT 1'],
+  ['temp_watch_expires_at_ms', 'INTEGER'],
+];
+
+const V4_INVITE_CODES_NEW_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['tier', "TEXT NOT NULL DEFAULT 'shared_trial'"],
+  ['source', "TEXT NOT NULL DEFAULT 'manual'"],
+  ['bound_guild_id', 'TEXT'],
+  ['issued_for_owner_id', 'TEXT'],
+];
+
+export const V4_ADDITIONS_SQL = `
+CREATE TABLE IF NOT EXISTS user_bindings (
+  kook_user_id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  pubg_name TEXT NOT NULL,
+  platform TEXT NOT NULL DEFAULT 'steam',
+  display_name TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_bindings_account_id ON user_bindings (account_id);
+CREATE INDEX IF NOT EXISTS idx_user_bindings_pubg_name ON user_bindings (pubg_name COLLATE NOCASE, platform);
+
+CREATE TABLE IF NOT EXISTS daily_summary_pushes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel_id TEXT NOT NULL,
+  gaming_date TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  group_key TEXT NOT NULL,
+  covered_match_ids_json TEXT NOT NULL,
+  latest_finished_at_ms INTEGER NOT NULL,
+  uploaded_asset_url TEXT,
+  trigger_type TEXT NOT NULL,
+  pushed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_daily_summary_pushes_channel_date
+  ON daily_summary_pushes (channel_id, gaming_date, pushed_at DESC);
+
+CREATE TABLE IF NOT EXISTS shared_pubg_keys (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  api_key_enc TEXT NOT NULL,
+  key_fingerprint TEXT NOT NULL UNIQUE,
+  configured_rpm INTEGER NOT NULL DEFAULT 10,
+  observed_rpm_limit INTEGER,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  health_status TEXT NOT NULL DEFAULT 'healthy',
+  last_verified_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS system_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  updated_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_invite_links (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  permissions INTEGER NOT NULL DEFAULT 30720,
+  state_tag TEXT NOT NULL UNIQUE,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  max_joins INTEGER,
+  used_joins INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT,
+  default_tier TEXT,
+  bypass_invite_code INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS guilds (
+  guild_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  icon TEXT,
+  topic TEXT,
+  region TEXT,
+  owner_kook_id TEXT,
+  default_channel_id TEXT,
+  joined_at TEXT,
+  exited_at TEXT,
+  purge_after_at TEXT,
+  invite_state_tag TEXT,
+  onboarding_dm_status TEXT NOT NULL DEFAULT 'not_needed',
+  last_synced_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_guilds_exited_purge ON guilds (purge_after_at) WHERE exited_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS guild_blacklist (
+  guild_id TEXT PRIMARY KEY,
+  guild_name TEXT,
+  reason TEXT,
+  blocked_by TEXT NOT NULL,
+  auto_rejected_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS broadcast_jobs (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  content TEXT NOT NULL,
+  target_filter_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  total_targets INTEGER NOT NULL DEFAULT 0,
+  sent_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  recalled_count INTEGER NOT NULL DEFAULT 0,
+  rate_per_sec REAL NOT NULL DEFAULT 1,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_created_at ON broadcast_jobs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS broadcast_deliveries (
+  job_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  guild_id TEXT NOT NULL,
+  channel_name TEXT,
+  status TEXT NOT NULL,
+  msg_id TEXT,
+  error TEXT,
+  sent_at TEXT,
+  recalled_at TEXT,
+  PRIMARY KEY (job_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_broadcast_deliveries_job_status ON broadcast_deliveries (job_id, status);
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT,
+  target_id TEXT,
+  payload_summary_json TEXT,
+  ip TEXT,
+  result TEXT NOT NULL,
+  error_message TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created_at ON admin_audit_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_source_action ON admin_audit_logs (source, action);
+
+CREATE INDEX IF NOT EXISTS idx_invite_codes_owner_created ON invite_codes (issued_for_owner_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_invite_codes_bound_guild ON invite_codes (bound_guild_id);
 `;
 
 export const V2_SCHEMA_SQL = `
@@ -332,13 +507,21 @@ function listColumnNames(db: DatabaseSync, tableName: string): Set<string> {
   return new Set(rows.map((r) => r.name));
 }
 
-function applyV2ToV3SchemaChanges(db: DatabaseSync): void {
-  const dailyCols = listColumnNames(db, 'daily_match_stats');
-  for (const [colName, colDef] of V3_DAILY_MATCH_STATS_NEW_COLUMNS) {
-    if (!dailyCols.has(colName)) {
-      db.exec(`ALTER TABLE daily_match_stats ADD COLUMN ${colName} ${colDef};`);
+function addMissingColumns(
+  db: DatabaseSync,
+  tableName: string,
+  columns: ReadonlyArray<readonly [string, string]>,
+): void {
+  const existingCols = listColumnNames(db, tableName);
+  for (const [colName, colDef] of columns) {
+    if (!existingCols.has(colName)) {
+      db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef};`);
     }
   }
+}
+
+function applyV2ToV3SchemaChanges(db: DatabaseSync): void {
+  addMissingColumns(db, 'daily_match_stats', V3_DAILY_MATCH_STATS_NEW_COLUMNS);
 
   const channelCols = listColumnNames(db, 'channels');
   if (!channelCols.has('monthly_summary_enabled')) {
@@ -346,6 +529,14 @@ function applyV2ToV3SchemaChanges(db: DatabaseSync): void {
   }
 
   db.exec(V3_ADDITIONS_SQL);
+  db.exec('PRAGMA user_version = 3;');
+}
+
+function applyV3ToV4SchemaChanges(db: DatabaseSync): void {
+  addMissingColumns(db, 'channels', V4_CHANNELS_NEW_COLUMNS);
+  addMissingColumns(db, 'channel_players', V4_CHANNEL_PLAYERS_NEW_COLUMNS);
+  addMissingColumns(db, 'invite_codes', V4_INVITE_CODES_NEW_COLUMNS);
+  db.exec(V4_ADDITIONS_SQL);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
 }
 
@@ -357,37 +548,51 @@ export function runMigrations(
 ): MigrationResult {
   const userVersion = assertSupportedSchemaVersion(db);
   if (userVersion === SCHEMA_VERSION) {
-    return { action: 'noop_v3' };
+    return { action: 'noop_v4' };
   }
 
-  // Incremental v2 -> v3 upgrade: idempotent ALTER TABLE + new table/indexes, NO automatic VACUUM INTO.
-  if (userVersion === 2) {
+  // Incremental v3 -> v4 upgrade: idempotent ALTER TABLE + new tables/indexes, NO automatic VACUUM INTO.
+  if (userVersion === 3) {
     runInTransaction(db, () => {
-      applyV2ToV3SchemaChanges(db);
+      applyV3ToV4SchemaChanges(db);
     });
     options.logger?.info?.(
       { schemaVersion: SCHEMA_VERSION },
-      'Migrated SQLite database from v2 to v3',
+      'Migrated SQLite database from v3 to v4',
     );
-    return { action: 'migrated_v2_to_v3' };
+    return { action: 'migrated_v3_to_v4' };
+  }
+
+  // Chained v2 -> v3 -> v4 upgrade: single atomic transaction, NO automatic VACUUM INTO.
+  if (userVersion === 2) {
+    runInTransaction(db, () => {
+      applyV2ToV3SchemaChanges(db);
+      applyV3ToV4SchemaChanges(db);
+    });
+    options.logger?.info?.(
+      { schemaVersion: SCHEMA_VERSION },
+      'Migrated SQLite database from v2 to v4',
+    );
+    return { action: 'migrated_v2_to_v4' };
   }
 
   const hasLegacyPlayers = tableExists(db, 'players');
   const hasChannelPlayers = tableExists(db, 'channel_players');
 
-  // Fresh database (or v2/v3-shaped DB missing user_version without legacy players table).
+  // Fresh database (or v2/v3/v4-shaped DB missing user_version without legacy players table).
   if (!hasLegacyPlayers) {
     runInTransaction(db, () => {
       db.exec(V2_SCHEMA_SQL);
       applyV2ToV3SchemaChanges(db);
+      applyV3ToV4SchemaChanges(db);
     });
     if (!hasChannelPlayers) {
       options.logger?.info?.(
         { schemaVersion: SCHEMA_VERSION },
-        'Initialized fresh SQLite v3 schema',
+        'Initialized fresh SQLite v4 schema',
       );
     }
-    return { action: 'initialized_v3' };
+    return { action: 'initialized_v4' };
   }
 
   const hasProcessedMatches = tableExists(db, 'processed_matches');
@@ -509,9 +714,10 @@ export function runMigrations(
       db.exec('DROP TABLE _v1_daily_match_stats;');
     }
 
-    // Chained v1 -> v2 -> v3 inside the same atomic transaction.
+    // Chained v1 -> v2 -> v3 -> v4 inside the same atomic transaction.
     db.exec('PRAGMA user_version = 2;');
     applyV2ToV3SchemaChanges(db);
+    applyV3ToV4SchemaChanges(db);
   });
 
   const migratedCounts = {
@@ -527,11 +733,11 @@ export function runMigrations(
       legacyPrimaryChannelId,
       migratedCounts,
     },
-    'Migrated SQLite database from v1 to v3',
+    'Migrated SQLite database from v1 to v4',
   );
 
   return {
-    action: 'migrated_v1_to_v3',
+    action: 'migrated_v1_to_v4',
     ...(backupPath !== undefined ? { backupPath } : {}),
     ...(legacyPrimaryChannelId !== undefined ? { legacyPrimaryChannelId } : {}),
     migratedCounts,

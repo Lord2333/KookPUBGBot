@@ -7,8 +7,10 @@ import {
   KookRestClient,
   type SendChannelMessageOptions,
 } from '../../src/kook/rest-client.js';
+import { KookQuotaGuard } from '../../src/kook/quota-guard.js';
 import {
   extractButtonClickEvent,
+  extractGuildLifecycleEvent,
   KookWsClient,
   type KookButtonClickBody,
   type KookEventPayload,
@@ -2122,6 +2124,437 @@ describe('extractButtonClickEvent & KookEventPayload extensions', () => {
             target_id: 'chan-1',
           },
         },
+      }),
+    ).toBeNull();
+  });
+
+  it('supports extra.mention?: string[] on KookEventPayload', () => {
+    const event: KookEventPayload = {
+      channel_type: 'GROUP',
+      type: 9,
+      target_id: 'chan-1',
+      author_id: 'u1',
+      content: '!pubg last (met)222(met)',
+      msg_id: 'm-mention-1',
+      msg_timestamp: 1_700_000_000_000,
+      extra: {
+        type: 9,
+        mention: ['222'],
+      },
+    };
+    expect(event.extra?.mention).toEqual(['222']);
+  });
+});
+
+describe('KookRestClient v4 extensions', () => {
+  it('getCurrentUser parses GET /api/v3/user/me including optional client_id', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          code: 0,
+          message: 'ok',
+          data: { id: '57655610', username: 'PUBG战绩助手', client_id: 'xiDWoVygvPsP6bov' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          code: 0,
+          message: 'ok',
+          data: { id: '57655611', username: 'MinimalBot' },
+        }),
+      );
+
+    const client = new KookRestClient({
+      botToken: 'tok-me',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    await expect(client.getCurrentUser()).resolves.toEqual({
+      id: '57655610',
+      username: 'PUBG战绩助手',
+      clientId: 'xiDWoVygvPsP6bov',
+    });
+    expect(fetchMock.mock.calls[0]![0]).toBe('https://www.kookapp.cn/api/v3/user/me');
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe('GET');
+
+    await expect(client.getCurrentUser()).resolves.toEqual({
+      id: '57655611',
+      username: 'MinimalBot',
+    });
+  });
+
+  it('getGuildList parses paginated items and meta from GET /api/v3/guild/list', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        code: 0,
+        message: 'ok',
+        data: {
+          items: [
+            {
+              id: 'g-1',
+              name: 'Alpha Squad',
+              user_id: 'owner-1',
+              icon: 'https://img.kookapp.cn/icon.png',
+              topic: 'PUBG',
+              region: 'beijing',
+              default_channel_id: 'ch-1',
+              welcome_channel_id: 'ch-w',
+            },
+            {
+              id: 'g-2',
+              name: 'Beta Squad',
+              user_id: 'owner-2',
+            },
+            { name: 'missing-id-ignored' },
+          ],
+          meta: {
+            page: 2,
+            page_total: 3,
+            page_size: 20,
+            total: 42,
+          },
+        },
+      }),
+    );
+
+    const client = new KookRestClient({
+      botToken: 'tok-guilds',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    const result = await client.getGuildList(2, 20);
+    expect(fetchMock.mock.calls[0]![0]).toBe(
+      'https://www.kookapp.cn/api/v3/guild/list?page=2&page_size=20',
+    );
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe('GET');
+    expect(result).toEqual({
+      items: [
+        {
+          id: 'g-1',
+          name: 'Alpha Squad',
+          userId: 'owner-1',
+          icon: 'https://img.kookapp.cn/icon.png',
+          topic: 'PUBG',
+          region: 'beijing',
+          defaultChannelId: 'ch-1',
+          welcomeChannelId: 'ch-w',
+        },
+        {
+          id: 'g-2',
+          name: 'Beta Squad',
+          userId: 'owner-2',
+        },
+      ],
+      meta: {
+        page: 2,
+        pageTotal: 3,
+        pageSize: 20,
+        total: 42,
+      },
+    });
+  });
+
+  it('leaveGuild posts guild_id to POST /api/v3/guild/leave and rejects empty guildId', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: {} }));
+
+    const client = new KookRestClient({
+      botToken: 'tok-leave',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    await expect(client.leaveGuild('   ')).rejects.toThrow(/guildId/i);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await expect(client.leaveGuild('g-leave-9')).resolves.toBeUndefined();
+    const [reqUrl, init] = fetchMock.mock.calls[0]!;
+    expect(reqUrl).toBe('https://www.kookapp.cn/api/v3/guild/leave');
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ guild_id: 'g-leave-9' });
+  });
+
+  it('sendChannelImage passes reply_msg_id when options.replyMsgId is provided while preserving legacy call', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'img-1' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'img-2' } }));
+
+    const client = new KookRestClient({
+      botToken: 'tok-reply-img',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+    });
+
+    await client.sendChannelImage('chan-1', 'https://img/1.png');
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))).toEqual({
+      type: 2,
+      target_id: 'chan-1',
+      content: 'https://img/1.png',
+    });
+
+    await client.sendChannelImage('chan-1', 'https://img/2.png', { replyMsgId: 'cmd-msg-9' });
+    expect(JSON.parse(String(fetchMock.mock.calls[1]![1]?.body))).toEqual({
+      type: 2,
+      target_id: 'chan-1',
+      content: 'https://img/2.png',
+      reply_msg_id: 'cmd-msg-9',
+    });
+  });
+
+  it('records billed, discounted_reply, and free_temp counts into optional quotaGuard and excludes uploadAsset', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({ code: 0, message: 'ok', data: { url: 'https://img/a.png' } }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'm1' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'm2' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'm3' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'm4' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'dm1' } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, message: 'ok', data: { msg_id: 'dm2' } }));
+
+    const quotaGuard = new KookQuotaGuard({
+      nowMs: () => Date.parse('2026-12-26T06:00:00.000Z'),
+    });
+    const client = new KookRestClient({
+      botToken: 'tok-qg',
+      fetchImpl: fetchMock,
+      sleepMs: async () => {},
+      quotaGuard,
+    });
+
+    await client.uploadAsset(Buffer.from([1, 2, 3]), 'a.png');
+    await client.sendChannelImage('ch-1', 'https://img/a.png'); // billed
+    await client.sendChannelImage('ch-1', 'https://img/a.png', { replyMsgId: 'r1' }); // discounted
+    await client.sendChannelMessage('ch-1', 'hi'); // billed
+    await client.sendChannelMessage('ch-1', 'hint', { tempTargetId: 'u-1', replyMsgId: 'r2' }); // free_temp takes precedence
+    await client.sendDirectMessage('chat-1', 'dm billed'); // billed (global only)
+    await client.sendDirectMessage('chat-1', 'dm reply', { replyMsgId: 'r3' }); // discounted (global only)
+
+    const snap = quotaGuard.getSnapshot();
+    expect(snap.billedCount).toBe(3);
+    expect(snap.discountedReplyCount).toBe(2);
+    expect(snap.freeTempCount).toBe(1);
+    expect(snap.estimatedEffectiveUsed).toBe(3); // Math.round(3 + 2 * 0.2) = 3
+    expect(snap.topChannels).toEqual([
+      {
+        channelId: 'ch-1',
+        channelName: null,
+        guildId: '',
+        usedToday: 2, // Math.round(2 + 1 * 0.2) = 2
+        dailyCap: 0,
+      },
+    ]);
+  });
+});
+
+describe('KookWsClient metrics & extractGuildLifecycleEvent', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('tracks heartbeat RTT latency and rolling 24h reconnect count via getMetrics()', async () => {
+    let now = Date.parse('2026-12-26T00:00:00.000Z');
+    const sockets: MockWebSocket[] = [];
+    const client = new KookWsClient({
+      restClient: { getGatewayUrl: vi.fn().mockResolvedValue('wss://gw.test/ws?compress=0') },
+      onEvent: () => {},
+      logger: createMockLogger(),
+      nowMs: () => now,
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      timers: {
+        pingIntervalMs: 30_000,
+        pingJitterMs: 0,
+        pongTimeoutMs: 6_000,
+        resumeRetryDelaysMs: [1_000],
+        freshReconnectBaseDelayMs: 2_000,
+      },
+    });
+
+    await client.start();
+    expect(client.getMetrics()).toEqual({
+      connected: false,
+      lastHeartbeatLatencyMs: null,
+      reconnectCount24h: 0,
+    });
+
+    const ws1 = sockets[0]!;
+    ws1.emitOpen();
+    ws1.emitFrame({ s: 1, d: { code: 0, session_id: 'sess-m1' } });
+    expect(client.getMetrics()).toEqual({
+      connected: true,
+      lastHeartbeatLatencyMs: null,
+      reconnectCount24h: 0,
+    });
+
+    // Advance 30s -> PING sent at `now`
+    now += 30_000;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(ws1.sent).toHaveLength(1);
+
+    // PONG arrives 42ms later
+    now += 42;
+    ws1.emitFrame({ s: 3 });
+    expect(client.getMetrics()).toEqual({
+      connected: true,
+      lastHeartbeatLatencyMs: 42,
+      reconnectCount24h: 0,
+    });
+
+    // Unexpected close triggers RESUME reconnect (#1)
+    ws1.emitClose(1006, 'drop');
+    expect(client.getMetrics()).toEqual({
+      connected: false,
+      lastHeartbeatLatencyMs: 42,
+      reconnectCount24h: 1,
+    });
+
+    // Advance 1s -> RESUME socket opens; s:5 triggers fresh reconnect (#2)
+    now += 1_000;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const ws2 = sockets[1]!;
+    ws2.emitOpen();
+    ws2.emitFrame({ s: 5, d: { code: 40106 } });
+    await flushMicrotasks();
+    expect(client.getMetrics().reconnectCount24h).toBe(2);
+
+    // Advance past 24h window -> old reconnects roll out
+    now += 86_400_000;
+    expect(client.getMetrics().reconnectCount24h).toBe(0);
+
+    await client.stop();
+  });
+
+  it('extractGuildLifecycleEvent extracts self_joined_guild, self_exited_guild, and deleted_channel (extra.body.id)', () => {
+    expect(
+      extractGuildLifecycleEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'ignored',
+        author_id: '1',
+        content: '',
+        msg_id: 'm-join',
+        msg_timestamp: 1,
+        extra: {
+          type: 'self_joined_guild',
+          body: { guild_id: 'g-101', state: 'ln_abc123' },
+        },
+      }),
+    ).toEqual({
+      type: 'self_joined_guild',
+      guildId: 'g-101',
+      state: 'ln_abc123',
+    });
+
+    expect(
+      extractGuildLifecycleEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'ignored',
+        author_id: '1',
+        content: '',
+        msg_id: 'm-join-empty-state',
+        msg_timestamp: 1,
+        extra: {
+          type: 'self_joined_guild',
+          body: { guild_id: 'g-102', state: '   ' },
+        },
+      }),
+    ).toEqual({
+      type: 'self_joined_guild',
+      guildId: 'g-102',
+    });
+
+    expect(
+      extractGuildLifecycleEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'ignored',
+        author_id: '1',
+        content: '',
+        msg_id: 'm-exit',
+        msg_timestamp: 1,
+        extra: {
+          type: 'self_exited_guild',
+          body: { guild_id: 'g-101' },
+        },
+      }),
+    ).toEqual({
+      type: 'self_exited_guild',
+      guildId: 'g-101',
+    });
+
+    expect(
+      extractGuildLifecycleEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'g-202', // guildId lives on target_id!
+        author_id: '1',
+        content: '',
+        msg_id: 'm-del-ch',
+        msg_timestamp: 1,
+        extra: {
+          type: 'deleted_channel',
+          body: { id: 'ch-909', type: 1 }, // channelId lives on extra.body.id!
+        },
+      }),
+    ).toEqual({
+      type: 'deleted_channel',
+      guildId: 'g-202',
+      channelId: 'ch-909',
+    });
+
+    // Missing required fields or unrelated events return null
+    expect(
+      extractGuildLifecycleEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: '',
+        author_id: '1',
+        content: '',
+        msg_id: 'm-bad-del',
+        msg_timestamp: 1,
+        extra: { type: 'deleted_channel', body: { id: 'ch-909' } },
+      }),
+    ).toBeNull();
+
+    expect(
+      extractGuildLifecycleEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'g-202',
+        author_id: '1',
+        content: '',
+        msg_id: 'm-bad-del-2',
+        msg_timestamp: 1,
+        extra: { type: 'deleted_channel', body: {} },
+      }),
+    ).toBeNull();
+
+    expect(
+      extractGuildLifecycleEvent({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'g-202',
+        author_id: '1',
+        content: '',
+        msg_id: 'm-btn',
+        msg_timestamp: 1,
+        extra: { type: 'message_btn_click', body: { user_id: 'u1', value: 'x' } },
       }),
     ).toBeNull();
   });

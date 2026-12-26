@@ -6,23 +6,48 @@
 
 ## [Unreleased]
 
-> 说明：本次增量改造**保持 `package.json` 版本号为 `1.0.3` 不变**（不触发 `UpdateChecker` 误报），仅数据库内部 `SCHEMA_VERSION` 由 `2` 升至 `3`（单事务幂等增量扩列与建表，无损零丢数且不触发 `VACUUM INTO`）。
+## [1.1.0] - 2026-12-26
+
+> 说明：本次为面向「公开开放使用 + 原生 Admin API v1」的里程碑版本升级，`package.json` 版本号由 `1.0.3` 升至 **`1.1.0`**，SQLite 内部 `SCHEMA_VERSION` 由 `3` 升至 **`4`**（新增 10 张表共 18 张表；支持 `v0/v1/v2/v3 → v4` 幂等链式无损迁移，`v2/v3 → v4` 不触发阻塞 `VACUUM INTO`），并保持 `DEPLOYMENT_PROFILE` 默认 `'private'` 对既有部署零破坏兼容。
 
 ### Added
 
-- **服务端数据保存期限配置与定时清理（仅宿主机 `.env` 独占控制）**：
-  - 新增 4 项宿主机独占环境变量（Zod `.strict()` 严禁进入 `data/channels.json`、`channels` 表、私信向导或任何 `!pubg` 指令）：`MATCH_CACHE_RETENTION_DAYS`（`1..30`，默认 `1`）、`PROCESSED_MATCH_RETENTION_DAYS`（硬下限 `15..365`，默认 `15`，覆盖 PUBG 14 天历史窗口防重拉循环）、`DAILY_STATS_RETENTION_MONTHS`（`1..36`，默认 `1`，保留当月与上个完整游戏月）、`DATA_CLEANUP_HOUR`（`0..23`，默认 `4`）；
-  - 新增 `match_report_cache` 轻量 JSON 缓存表与 `MatchReportCacheStore`（全局上限 500 条、仅缓存非遥测降级报告、损坏 JSON 静默删脏行自愈），封装于 `MatchProcessor` 内实现 1 天内 `!pubg last` 秒回（0 次 Match API / Telemetry / LLM 调用），并对内存 `PubgReadCache` TTL 施加 `MATCH_CACHE_RETENTION_DAYS` 上限钳位；
-  - 新增全局单例 `DataRetentionService`（延迟 60s 非阻塞首跑 + 每日 `DATA_CLEANUP_HOUR:00` 调度 + `lastCleanupLocalDate` 防 DST 双跑；统一使用 `rowid IN (... LIMIT 1000)` 分批短事务删除兼容 Node 22 `node:sqlite`，保护 `processing`/`retry_pending` 行；按各频道 `06:00` 游戏月与「月报安全锁」清理 `daily_match_stats` 及孤儿 `daily_summary_last_match_ms:*` 水位线；`monthly_summary_sent:*` 保留 24 个月；新建空库在 `WAL` 前预置 `PRAGMA auto_vacuum = INCREMENTAL` 并平滑执行 `incremental_vacuum(200)`，既有 `NONE` 库绝不执行全库阻塞 `VACUUM`）。
-- **每月初「月度战报」高清长图（风格 A · 战术指挥室）**：
-  - SQLite `SCHEMA_VERSION` 升至 `3`：`daily_match_stats` 幂等扩充 21 列（Match API 6 列、非枪械 Telemetry 8 列、物资与站位 Telemetry 6 列、结构化 ≤ 512B 裁剪的 `non_gun_breakdown_json` 1 列），`channels` 新增 `monthly_summary_enabled`（默认 `1`）；
-  - PUBG 遥测与词典零破坏扩展：新增双参 `classifyVehicleDamageSubtype`（拆解 `impact`/`explosion`）、`M79` 纳入投掷物保证 `smoke_pickups <= throwable_pickups`、合并监听 4 类拾取事件（含空投/舔包/载具后备箱）、`crossbow` 并入冷兵器细项芯片；
-  - 新增 `aggregateMonthlyRecords` 纯聚合器（动态 4/5/6 周 `28/35/42` 格自然月日历含当月未来日 `.is-future`、`matchId:rosterId` 去重、3 战况雷达卡及空态兜底、25% 门槛 MVP、载具撞杀逐局 `Math.max(vehicleImpactKills, roadKills)` 后求和）；
-  - 新增三维度深度分析双引擎（`Noop`/`RuleBased`/`LlmMonthlySummaryReviewProvider`，严格锚定真实指标并兼容 `adviceMode=off`、熔断回退、昵称防注入、禁词局部回退与 8 人详评上限）；
-  - 新增 100% 离线、无 `xmlns` 内联 SVG 模板 `src/render/monthly-card-html.ts` 及 `PlaywrightCardRenderer.renderMonthlySummary`（`960px @ 2x DPR`），`scripts/preview-card.ts` 新增 `--monthly`、`--monthly --llm` 并纳入 `--all`；
-  - 新增 `MonthlySummaryService` 与 `ChannelRuntime` 非阻塞错峰调度（`0..120s` 抖动 + 每 15 分钟检查，每月 1 日 `MONTHLY_SUMMARY_HOUR:00` 推送、1–3 日停机补发、0 局记 `skipped_empty`、按月隔离重试上限 3 次；`stop()` 清除定时器并等待在途月报完成杜绝热重载并发双发）；
-  - 新增 `MONTHLY_SUMMARY_ENABLED`（默认 `true`）、`MONTHLY_SUMMARY_HOUR`（仅宿主机 `.env`，默认 `10`），支持 `data/channels.json` 与私信 `!pubg config` 切换频道级 `monthlySummaryEnabled`；
-  - Mode B 群频道指令扩展至 14 条，新增 `!pubg month [YYYY-MM]`（全员可用，支持上月/保留历史月/当月实时进度，走 `high` 队列且不污染 `monthly_summary_sent`），同步更新 `!pubg help` 与 `!pubg status`（展示月度战报开关与上月推送状态，绝不暴露数据保留期配置）。
+- **每日战报「连续两局同玩车队组」引擎与水位线防重发（`daily-squad-grouper`）**：
+  - 新增纯函数 `clusterDailySquadGroups`（以 `RosterMatchUnit` 为节点的同会话并查集，间隔 `> 60m` 切会话，要求 `>= 2` 名共享追踪队员连续相邻且间隔 `<= 120m`，`< 2` 局分量丢弃并按出场 `>= 2` 局成员生成稳定 12 位 `groupKey`；彻底消除单人桥接误合并，单排/散排仅响应本人 `!pubg today` 不自动群推）；
+  - `DailySummaryService` 升级按车队组独立 26 分钟停局触发、跨 `06:00` 游戏日双日补扫、`> 6h` 陈旧局跳过与 `(gamingDate, groupKey)` 内存单飞互斥锁；修复手动 `!pubg today` 写入 `daily_summary_pushes` 集合水位线以防停局定时器重复烧 LLM Token，并支持 10 分钟内 `uploaded_asset_url` 复发（0 LLM / 0 Playwright / 0 上传）；
+  - `daily-card-html.ts` 新增可选 `groupLabel` 渲染多车队/个人战况标签。
+- **以「绑定游戏 ID ↔ KOOK ID」为核心的命令体系重构与频道规模联动**：
+  - 新增全局 `user_bindings` 表与 `UserBindingStore`（跨频道免重绑，频道内 `channel_players` 可覆写备注/小号）；`channel_players` 增量 `auto_watch` 与 `temp_watch_expires_at_ms` 解耦身份绑定与常驻轮询；
+  - 新增 `src/kook/mention-parser.ts`：严格将 `(met)(\d+)(met)` 与 `extra.mention` 交集校验并过滤 Bot 自身 `botUserId`（防伪造 `@`），`sanitizeDisplayName` 拦截/剥离 URL、`(met)/(chn)/(rol)` 与控制字符并限制 24 字符；
+  - 重构 `!pubg bind <PUBG_ID> [@用户|KOOK_ID] [备注]`（支持管理员代绑、普通人禁代绑）、`!pubg unbind [@用户|KOOK_ID] [--global]`、`!pubg watch <add|remove|list>`（保留 `add`/`remove`/`list` 等价别名，三分区展示）、`!pubg start`（大频道临时激活 10 人池，26m 后自动释放）、`!pubg last [@用户|PUBG_ID]`、`!pubg today [@用户|PUBG_ID|all]` 与私信 `!pubg claim <guild_id>`；
+  - `!pubg setup` 新增频道规模步（`small <= 10` 默认开日报与自动 `auto_watch=1`，`large > 10` 默认关日报与仅自查）；`!pubg config` 修改规模绝不静默覆盖既有手动配置。
+- **双部署模式（`DEPLOYMENT_PROFILE=private|public`）、交互初始化 CLI 与无损迁库**：
+  - 新增 `DEPLOYMENT_PROFILE`（默认 `'private'`）、`KOOK_APP_ID`、`RENDER_CONCURRENCY`、`ARCHIVE_DIR`、`ADMIN_API_CONFIG_PATH`、`BOT_PID_FILE_PATH`；`public` 模式强制要求 `CONFIG_MASTER_KEY`、以 SQLite 为唯一真源、彻底忽略 `data/channels.json` 与旧 `.env` 单频道（残余文件打印警告）、`reload-channels` 返 `409 CONFLICT`；`.env` 仅作动态 `system_settings` 缺省初值（写 DB 后以 DB 为准），4 项保留期始终仅读 `.env`；
+  - 新增 `src/cli.ts`、`src/cli/init-wizard.ts`、`src/cli/migrate-to-public.ts` 与 `package.json` 脚本 `npm run cli` / `npm run init` / `npm run admin-api`（支持 `VACUUM INTO` `0600` 冷备、加密迁库保留 `allow_private_llm_url`、可选导入首把共享 Key 并重命名归档 `channels.json.migrated.<ts>`）。
+- **共享 PUBG Key 池、KOOK 配额三级熔断、生命周期准入与 30 天休眠**：
+  - `PrioritySlidingWindowRateLimiter` 升级三档优先级（`interactive > byok_or_boost > shared_background`，按 `channelId` Round-Robin 防饥饿，暴露 `interactiveQueueDepth` / `boostQueueDepth` / `backgroundQueueDepth`）；新增 `SharedPubgKeyManager` 支持负载均衡分配、401/403 自动摘除热切换与一键暂停共享池；
+  - 新增 `KookQuotaGuard`（UTC+8 12:00 重置窗口、折扣回复系数 `0.2`、`warn_80`/`degraded_90`/`halted_98` 三级熔断、单频道 `daily_msg_cap` 与 15s 重型出图指令冷却）；`KookRestClient` 新增 `getCurrentUser` / `getGuildList` / `leaveGuild` 及 `sendChannelImage(..., { replyMsgId })`；`KookWsClient` 新增 `getMetrics()` 暴露 `lastHeartbeatLatencyMs` 与 24h `reconnectCount24h`；
+  - 新增 `GuildLifecycleService` 实现三层入服准入（黑名单 / `join_policy` 秒退）、重拉清 `exited_at`/`purge_after_at` 防 7 天宽限期误擦、双模式发码（`auto_dm_code` / `manual_group_guide` / `silent`）与 5 道防刷护栏（DM 拒收严禁公屏发码，默认频道限 1 次无码 `!pubg claim` 提醒）、`self_exited_guild` 与 `deleted_channel`（读 `extra.body.id`）幂等停频道及每日对账；
+  - `ChannelManager` 新增 7 天 2 倍降频、30 天无活动自动休眠释放名额与群内任意 `!pubg` 指令毫秒级热唤醒，统一 `ChannelListItem.status` 推导优先级（`exited > hibernated > runtime > paused`）。
+- **香港 4C 8G 双并发渲染、10m 图片 URL 缓存与双盘冷备归档**：
+  - `PlaywrightCardRenderer` 重构为支持 `RENDER_CONCURRENCY`（`1..4`，4C 8G 推荐 `2`）、冷启动共享 Promise 防孤儿进程、按 Browser 引用计数排空回收、非崩溃只关 Context + 断连波及单次重试、`highQueue` 按频道 Round-Robin 及单频道 `high <= 4` / `total <= 8` 限流；
+  - 新增 `AssetUrlCache`（10 分钟 TTL / 300 条 / Single-Flight）；新增 `ArchiveBackupService`（配置 `ARCHIVE_DIR` 时每日低峰 `.sqlite.gz` 原子冷备并按 30 天 / 12 个月轮转）与 180 天 `admin_audit_logs` NDJSON.gz 归档清理；`DataRetentionService.runOnce()` 增加并发互斥锁（在途返 `409 CONFLICT`）、7 天退服宽限期擦除与 90 天广播清理。
+- **原生 `node:http` Admin API v1 与宿主机独占热控 CLI（零新增重型依赖）**：
+  - 新增 `src/admin/admin-config.ts` 与 `src/cli/admin-api-cli.ts`（`enable`/`disable`/`rotate-prefix`/`rotate-secret`/`set-bind`/`set-cors`/`status`），`./data/admin-api.json`（`0600` 原子写）、`scrypt` 密码、16–24 位随机路径前缀、`2000ms` `fs.stat` 轮询为主 + `./data/bot.pid` `SIGHUP` 为辅（兼容 Docker `init: true`）；
+  - 新增 `AdminHttpServer`、`IdempotencyCache`（10m / 1000 条 LRU）、`AuthRateLimiter`（`maxTrackedIps = 2000` 防 OOM）、`BroadcastService`（限速投递 / `dryRun` / 试发 / 中止 / `msg_id` 撤回）与 `AdminApiRouter` 完整实现 9 大模块 37 个 REST 端点（隐身无特征空 `404`、CORS + PNA 预检、`256 KiB` 请求体截断、全量密钥零回吐、全量审计与宿主机独占边界保护）。
+- **主进程全量装配与双模式 `SIGHUP` 共存（`src/index.ts`）**：
+  - 全量装配 v4 全部 8 个新 Store 与 6 大服务；`pino` 扩展脱敏 `secret`/`secretHash`/`secretSalt`/`adminSecret`/`apiKeyEnc`/`pathPrefix`；`onSigHup` 在 `private` 模式同时重载 `channels.json` 与 `admin-api.json`，在 `public` 模式仅重载 `admin-api.json`；严格按序优雅停机（`watcher → httpServer → ws → broadcast → maintenance → updateChecker → channelManager → archiveBackup → dataRetention → pool/llm/renderer → sqlite → bot.pid`）；更新 `docker-compose.yml`（`127.0.0.1:8787:8787`、`shm_size: 512m`、`mem_limit: 6g`、`/app/archive` 注释）与 `.env.example`。
+- **服务端数据保存期限配置与定时清理（原 Unreleased · SCHEMA v3）**：
+  - 4 项宿主机独占保留期环境变量（`MATCH_CACHE_RETENTION_DAYS`、`PROCESSED_MATCH_RETENTION_DAYS`、`DAILY_STATS_RETENTION_MONTHS`、`DATA_CLEANUP_HOUR`）、`match_report_cache` 轻量缓存表与 `MatchReportCacheStore`、分批短事务 `DataRetentionService`（统一使用 `rowid IN (... LIMIT 1000)` 兼容 Node 22 `node:sqlite`，新空库前置 `PRAGMA auto_vacuum = INCREMENTAL`）。
+- **每月初「月度战报」高清长图（风格 A · 战术指挥室，原 Unreleased · SCHEMA v3）**：
+  - `daily_match_stats` 扩充 21 列与 `channels.monthly_summary_enabled`、`classifyVehicleDamageSubtype` / `M79` / 4 类拾取合并、`aggregateMonthlyRecords` 纯聚合器、三维度双引擎锐评、`src/render/monthly-card-html.ts`、`MonthlySummaryService`、`!pubg month [YYYY-MM]` 与 `MONTHLY_SUMMARY_ENABLED` / `MONTHLY_SUMMARY_HOUR`。
+
+### Changed
+
+- `package.json` 与 `package-lock.json` 版本号更新为 `1.1.0`，新增 `cli`、`init`、`admin-api` npm 脚本；未新增任何第三方 npm 依赖。
+- `MAX_ACTIVE_CHANNELS` 配置上限由 `100` 放宽至 `500`。
+- `ChannelStore.deleteChannel` 无论 `purgeData` 真假均在删行前先覆写清空 `pubg_api_key_enc` 与 `llm_api_key_enc`，`purgeData: true` 级联清空 6 张业务表（含 `daily_summary_pushes`）。
+- `update-checker.test.ts` 与 `bootstrap.test.ts` 同步更新版本断言至 `1.1.0` / `v1.1.0`。
 
 ## [1.0.3] - 2026-12-24
 
@@ -123,7 +148,8 @@
 - **个人复盘建议引擎与可扩展 LLM 接口**：内置零外部成本的规则复盘引擎（`ADVICE_MODE=rules`），结合战斗统计与遥测信号生成个人风格标签与客观中文技战术建议；支持 `ADVICE_MODE=off` 关闭该板块，并预留标准 `AdviceProvider` 接口与 `ADVICE_MODE=llm` 占位回退机制（v1.0.0 不发起外部 LLM 请求，配置为 `llm` 时自动安全回退至规则引擎）。
 - **定向网络代理与自托管部署支持**：支持通过 `PUBG_HTTP_PROXY`（或备选 `HTTPS_PROXY`）仅对 PUBG API 与 Telemetry 流量走代理，保持 KOOK 接口直连；提供内置 `Noto Sans CJK` 中文字体与非 root 运行的 `Dockerfile`、带 `init: true` 与数据卷持久化的 `docker-compose.yml`、配置模板（`.env.example`、`data/players.example.json`）、项目文档（`README.md`）、MIT 开源协议（`LICENSE`）以及基于 TypeScript 与 Vitest 的自动化测试套件。
 
-[Unreleased]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/Lord2333/KookPUBGBot/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/Lord2333/KookPUBGBot/compare/v1.0.0...v1.0.1

@@ -22,6 +22,7 @@ export interface KookEventPayload {
     guild_id?: string;
     channel_name?: string;
     code?: string;
+    mention?: string[];
     author?: KookEventAuthor;
     body?: Record<string, unknown>;
   };
@@ -44,6 +45,22 @@ export interface KookButtonClickEvent {
   guildId?: string;
   channelType: string;
 }
+
+export type KookGuildLifecycleEvent =
+  | {
+      type: 'self_joined_guild';
+      guildId: string;
+      state?: string;
+    }
+  | {
+      type: 'self_exited_guild';
+      guildId: string;
+    }
+  | {
+      type: 'deleted_channel';
+      guildId: string;
+      channelId: string;
+    };
 
 /**
  * Extracts a normalized button click payload from a KOOK system event.
@@ -77,6 +94,65 @@ export function extractButtonClickEvent(event: KookEventPayload): KookButtonClic
     ...(guildId !== undefined ? { guildId } : {}),
     channelType: event.channel_type,
   };
+}
+
+/**
+ * Extracts normalized guild/channel lifecycle system events from KOOK:
+ * - `self_joined_guild`: `guildId = extra.body.guild_id`, optional `state = extra.body.state`
+ * - `self_exited_guild`: `guildId = extra.body.guild_id`
+ * - `deleted_channel`: `guildId = target_id`, `channelId = extra.body.id`
+ */
+export function extractGuildLifecycleEvent(event: KookEventPayload): KookGuildLifecycleEvent | null {
+  if (event.type !== 255) {
+    return null;
+  }
+  const eventType = event.extra?.type;
+  const body = asRecord(event.extra?.body);
+  if (!body) {
+    return null;
+  }
+
+  if (eventType === 'self_joined_guild') {
+    const guildId = typeof body.guild_id === 'string' ? body.guild_id.trim() : '';
+    if (guildId.length === 0) {
+      return null;
+    }
+    const state =
+      typeof body.state === 'string' && body.state.trim().length > 0
+        ? body.state.trim()
+        : undefined;
+    return {
+      type: 'self_joined_guild',
+      guildId,
+      ...(state !== undefined ? { state } : {}),
+    };
+  }
+
+  if (eventType === 'self_exited_guild') {
+    const guildId = typeof body.guild_id === 'string' ? body.guild_id.trim() : '';
+    if (guildId.length === 0) {
+      return null;
+    }
+    return {
+      type: 'self_exited_guild',
+      guildId,
+    };
+  }
+
+  if (eventType === 'deleted_channel') {
+    const guildId = typeof event.target_id === 'string' ? event.target_id.trim() : '';
+    const channelId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (guildId.length === 0 || channelId.length === 0) {
+      return null;
+    }
+    return {
+      type: 'deleted_channel',
+      guildId,
+      channelId,
+    };
+  }
+
+  return null;
 }
 
 export type WsRawData = string | Buffer | ArrayBuffer | Buffer[] | Uint8Array;
@@ -119,6 +195,7 @@ export interface TimerOverrides {
 }
 
 export const DEFAULT_MAX_EVENT_BUFFER_SIZE = 256;
+const RECONNECT_METRICS_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export interface KookWsClientOptions {
   restClient: Pick<KookRestClient, 'getGatewayUrl'>;
@@ -127,12 +204,19 @@ export interface KookWsClientOptions {
   createWebSocket?: (url: string) => WsLike;
   timers?: TimerOverrides;
   maxEventBufferSize?: number;
+  nowMs?: () => number;
 }
 
 export interface KookWsState {
   connected: boolean;
   sessionId: string | null;
   lastSn: number;
+}
+
+export interface KookWsMetrics {
+  connected: boolean;
+  lastHeartbeatLatencyMs: number | null;
+  reconnectCount24h: number;
 }
 
 interface ResolvedTimers {
@@ -237,6 +321,7 @@ export class KookWsClient {
   private readonly createWebSocket: (url: string) => WsLike;
   private readonly timers: ResolvedTimers;
   private readonly maxEventBufferSize: number;
+  private readonly nowMs: () => number;
 
   private activeSocket: WsLike | null = null;
   private isResuming = false;
@@ -251,6 +336,9 @@ export class KookWsClient {
   private pingRetryCount = 0;
   private resumeAttempt = 0;
   private freshBackoffAttempt = 0;
+  private lastPingSentAtMs: number | null = null;
+  private lastHeartbeatLatencyMs: number | null = null;
+  private readonly reconnectTimestampsMs: number[] = [];
 
   private readonly eventBuffer = new Map<number, KookEventPayload>();
 
@@ -273,6 +361,7 @@ export class KookWsClient {
     this.logger = options.logger;
     this.createWebSocket = options.createWebSocket ?? defaultCreateWebSocket;
     this.maxEventBufferSize = maxEventBufferSize;
+    this.nowMs = options.nowMs ?? (() => Date.now());
     this.timers = {
       helloTimeoutMs: options.timers?.helloTimeoutMs ?? DEFAULT_TIMERS.helloTimeoutMs,
       pingIntervalMs: options.timers?.pingIntervalMs ?? DEFAULT_TIMERS.pingIntervalMs,
@@ -316,6 +405,7 @@ export class KookWsClient {
     this.pingRetryCount = 0;
     this.resumeAttempt = 0;
     this.freshBackoffAttempt = 0;
+    this.lastPingSentAtMs = null;
   }
 
   getState(): KookWsState {
@@ -324,6 +414,28 @@ export class KookWsClient {
       sessionId: this.sessionId,
       lastSn: this.lastSn,
     };
+  }
+
+  getMetrics(): KookWsMetrics {
+    this.pruneReconnectTimestamps(this.nowMs());
+    return {
+      connected: this.connected,
+      lastHeartbeatLatencyMs: this.lastHeartbeatLatencyMs,
+      reconnectCount24h: this.reconnectTimestampsMs.length,
+    };
+  }
+
+  private recordReconnect(): void {
+    const now = this.nowMs();
+    this.reconnectTimestampsMs.push(now);
+    this.pruneReconnectTimestamps(now);
+  }
+
+  private pruneReconnectTimestamps(now: number): void {
+    const cutoff = now - RECONNECT_METRICS_WINDOW_MS;
+    while (this.reconnectTimestampsMs.length > 0 && this.reconnectTimestampsMs[0]! <= cutoff) {
+      this.reconnectTimestampsMs.shift();
+    }
   }
 
   private resetSessionState(): void {
@@ -650,9 +762,16 @@ export class KookWsClient {
     if (!this.connected) {
       return;
     }
+    if (this.lastPingSentAtMs !== null) {
+      this.lastHeartbeatLatencyMs = Math.max(0, this.nowMs() - this.lastPingSentAtMs);
+      this.lastPingSentAtMs = null;
+    }
     this.clearHeartbeatTimers();
     this.pingRetryCount = 0;
-    this.logger.debug({ lastSn: this.lastSn }, 'KOOK WebSocket PONG received');
+    this.logger.debug(
+      { lastSn: this.lastSn, latencyMs: this.lastHeartbeatLatencyMs },
+      'KOOK WebSocket PONG received',
+    );
     this.scheduleNextPing();
   }
 
@@ -666,6 +785,7 @@ export class KookWsClient {
     this.clearReconnectTimer();
     this.closeActiveSocket(1000, 'KOOK server RECONNECT');
     if (!this.stopped) {
+      this.recordReconnect();
       void this.connectFresh();
     }
   }
@@ -715,7 +835,9 @@ export class KookWsClient {
     const payload = JSON.stringify({ s: 2, sn: this.lastSn });
     try {
       this.activeSocket.send(payload);
+      this.lastPingSentAtMs = this.nowMs();
     } catch (err) {
+      this.lastPingSentAtMs = null;
       this.logger.warn({ err }, 'Failed to send KOOK WebSocket PING; scheduling resume');
       this.terminateActiveSocket('PING send failed');
       this.scheduleResumeOrFresh();
@@ -778,6 +900,7 @@ export class KookWsClient {
     if (canResume) {
       const delayMs = this.timers.resumeRetryDelaysMs[this.resumeAttempt]!;
       this.resumeAttempt += 1;
+      this.recordReconnect();
       this.logger.info(
         {
           attempt: this.resumeAttempt,
@@ -810,6 +933,7 @@ export class KookWsClient {
       this.timers.freshReconnectMaxDelayMs,
     );
     this.freshBackoffAttempt += 1;
+    this.recordReconnect();
 
     this.logger.info(
       { attempt: this.freshBackoffAttempt, delayMs },
@@ -826,6 +950,7 @@ export class KookWsClient {
     this.activeSocket = null;
     this.isResuming = false;
     this.connected = false;
+    this.lastPingSentAtMs = null;
     this.clearHelloTimer();
     this.clearHeartbeatTimers();
     if (!ws) {
@@ -848,6 +973,7 @@ export class KookWsClient {
     this.activeSocket = null;
     this.isResuming = false;
     this.connected = false;
+    this.lastPingSentAtMs = null;
     this.clearHelloTimer();
     this.clearHeartbeatTimers();
     if (!ws) {

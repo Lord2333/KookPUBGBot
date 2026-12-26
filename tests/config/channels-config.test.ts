@@ -495,5 +495,132 @@ describe('loadFileChannelsConfig', () => {
     expect(loaded.warnings).toHaveLength(1);
     expect(loaded.warnings[0]).toMatch(/maxMatchAgeMinutes \(21600\).*ch-warn/);
   });
+
+  it('supports public-bot optional fields with backward-compatible defaults and validates bounds', () => {
+    const cwd = makeTempDir();
+    mkdirSync(join(cwd, 'data'), { recursive: true });
+    const filePath = join(cwd, 'data', 'channels.json');
+    const env: NodeJS.ProcessEnv = { KOOK_BOT_TOKEN: 'tok', PUBG_KEY: 'ok-pubg' };
+
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        defaults: {
+          tier: 'byok_standard',
+          sizeTier: 'small',
+          useSharedPubgPool: false,
+          dailyMsgCap: 350,
+        },
+        channels: [
+          {
+            channelId: 'ch-default',
+            pubgApiKey: 'env:PUBG_KEY',
+          },
+          {
+            channelId: 'ch-trial',
+            pubgApiKey: 'env:PUBG_KEY',
+            tier: 'shared_trial',
+            sizeTier: 'large',
+            useSharedPubgPool: true,
+            sharedPubgKeyId: 'sk_01',
+            dailyMsgCap: 150,
+          },
+          {
+            channelId: 'ch-vip',
+            pubgApiKey: 'env:PUBG_KEY',
+            tier: 'vip',
+            maxAutoWatch: 50,
+            sharedPubgKeyId: null,
+            dailyMsgCap: 5000,
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const loaded = loadFileChannelsConfig(loadConfig(env, cwd), env, cwd);
+    expect(loaded.defaults).toMatchObject({
+      tier: 'byok_standard',
+      sizeTier: 'small',
+      maxAutoWatch: 20,
+      useSharedPubgPool: false,
+      sharedPubgKeyId: null,
+      dailyMsgCap: 350,
+    });
+    expect(loaded.channels[0]).toMatchObject({
+      channelId: 'ch-default',
+      tier: 'byok_standard',
+      sizeTier: 'small',
+      maxAutoWatch: 20,
+      useSharedPubgPool: false,
+      sharedPubgKeyId: null,
+      dailyMsgCap: 350,
+    });
+    expect(loaded.channels[1]).toMatchObject({
+      channelId: 'ch-trial',
+      tier: 'shared_trial',
+      sizeTier: 'large',
+      maxAutoWatch: 10,
+      useSharedPubgPool: true,
+      sharedPubgKeyId: 'sk_01',
+      dailyMsgCap: 150,
+    });
+    expect(loaded.channels[2]).toMatchObject({
+      channelId: 'ch-vip',
+      tier: 'vip',
+      sizeTier: 'small',
+      maxAutoWatch: 50,
+      useSharedPubgPool: false,
+      sharedPubgKeyId: null,
+      dailyMsgCap: 5000,
+    });
+
+    // Legacy env channel populates safe backward-compatible defaults
+    const legacyCwd = makeTempDir();
+    const legacyEnv: NodeJS.ProcessEnv = {
+      KOOK_BOT_TOKEN: 'tok',
+      KOOK_CHANNEL_ID: 'legacy-1',
+      PUBG_API_KEY: 'ok-pubg',
+    };
+    const legacyLoaded = loadFileChannelsConfig(
+      loadConfig(legacyEnv, legacyCwd),
+      legacyEnv,
+      legacyCwd,
+    );
+    expect(legacyLoaded.channels[0]).toMatchObject({
+      tier: 'byok_standard',
+      sizeTier: 'small',
+      maxAutoWatch: 20,
+      useSharedPubgPool: false,
+      sharedPubgKeyId: null,
+      dailyMsgCap: 400,
+    });
+
+    // Validation bounds
+    const invalidEntries: Array<Record<string, unknown>> = [
+      { tier: 'enterprise' },
+      { sizeTier: 'huge' },
+      { maxAutoWatch: 0 },
+      { maxAutoWatch: 101 },
+      { maxAutoWatch: 1.5 },
+      { useSharedPubgPool: 'yes' },
+      { sharedPubgKeyId: '   ' },
+      { dailyMsgCap: 9 },
+      { dailyMsgCap: 5001 },
+    ];
+    for (const bad of invalidEntries) {
+      writeFileSync(
+        filePath,
+        JSON.stringify({
+          version: 1,
+          channels: [{ channelId: 'ch-bad', pubgApiKey: 'env:PUBG_KEY', ...bad }],
+        }),
+      );
+      expect(() => loadFileChannelsConfig(loadConfig(env, cwd), env, cwd)).toThrow(
+        /schema validation failed/i,
+      );
+    }
+  });
 });
 

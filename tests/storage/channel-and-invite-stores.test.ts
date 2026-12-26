@@ -398,5 +398,200 @@ describe('ChannelStore & InviteCodeStore (RF-1 / RF-4 / RF-6)', () => {
       // List returns all codes
       expect(invites.listCodes()).toHaveLength(3);
     });
+
+    it('supports v4 columns, bound_guild_id consumption, batchCreate, listFiltered, and auto-code rate limit queries', () => {
+      let nowMs = Date.parse('2026-12-26T00:00:00.000Z');
+      const db = createDb();
+      const invites = new InviteCodeStore(db, () => new Date(nowMs).toISOString());
+
+      const auto1 = invites.createCode({
+        tier: 'shared_trial',
+        source: 'auto_guild_join',
+        boundGuildId: 'g-100',
+        issuedForOwnerId: 'owner-1',
+        expiresInHours: 72,
+        createdBy: 'system',
+        note: 'auto join',
+      });
+      expect(auto1.tier).toBe('shared_trial');
+      expect(auto1.source).toBe('auto_guild_join');
+      expect(auto1.boundGuildId).toBe('g-100');
+      expect(auto1.issuedForOwnerId).toBe('owner-1');
+
+      expect(invites.findUnusedAutoCodeForGuild('g-100')?.code).toBe(auto1.code);
+      expect(invites.hasUsedAutoCodeForGuild('g-100')).toBe(false);
+      expect(invites.countAutoIssuedForOwnerSince('owner-1', '2026-11-26T00:00:00.000Z')).toBe(1);
+      expect(invites.countAutoIssuedSince('2026-12-25T12:00:00.000Z')).toBe(1);
+
+      // bound_guild_id mismatch / missing must fail consumption
+      expect(invites.consume(auto1.code, 'ch-wrong')).toBe(false);
+      expect(invites.consume(auto1.code, 'ch-wrong', { guildId: 'g-999' })).toBe(false);
+      expect(invites.validateCode(auto1.code, { guildId: 'g-999' })).toMatchObject({
+        valid: false,
+        reason: 'guild_mismatch',
+      });
+      expect(invites.consume(auto1.code, 'ch-right', { guildId: 'g-100' })).toBe(true);
+      expect(invites.findUnusedAutoCodeForGuild('g-100')).toBeNull();
+      expect(invites.hasUsedAutoCodeForGuild('g-100')).toBe(true);
+      expect(invites.listByGuildId('g-100').map((c) => c.code)).toEqual([auto1.code]);
+
+      // batchCreate validations
+      expect(() =>
+        invites.batchCreate({ count: 0, createdBy: 'admin_api' }),
+      ).toThrow();
+      expect(() =>
+        invites.batchCreate({ count: 101, createdBy: 'admin_api' }),
+      ).toThrow();
+      expect(() =>
+        invites.batchCreate({ count: 2, boundGuildId: 'g-100', createdBy: 'admin_api' }),
+      ).toThrow();
+
+      const batch = invites.batchCreate({
+        count: 3,
+        tier: 'vip',
+        maxUses: 2,
+        expireHours: 48,
+        createdBy: 'admin_api',
+        note: 'vip promo',
+      });
+      expect(batch).toHaveLength(3);
+      expect(batch.every((c) => c.tier === 'vip' && c.source === 'manual' && c.maxUses === 2)).toBe(true);
+
+      // listFiltered
+      expect(invites.listFiltered({ status: 'used_up' }).items.map((c) => c.code)).toEqual([auto1.code]);
+      expect(invites.listFiltered({ tier: 'vip', source: 'manual', page: 1, pageSize: 2 })).toMatchObject({
+        total: 3,
+        page: 1,
+        pageSize: 2,
+        pageTotal: 2,
+      });
+      expect(invites.listFiltered({ search: 'g-100' }).items.map((c) => c.code)).toEqual([auto1.code]);
+      expect(invites.listFiltered({ search: 'vip promo' }).total).toBe(3);
+
+      nowMs += 49 * 3_600_000;
+      expect(invites.listFiltered({ status: 'expired' }).total).toBe(3);
+    });
+  });
+
+  describe('ChannelStore v4 columns, key zeroing on delete, 6-table cascade, and helpers', () => {
+    it('supports all 10 new columns, wipes enc keys even when purgeData=false, cascades daily_summary_pushes, and exposes helper queries', () => {
+      const db = createDb();
+      const box = makeSecretBox();
+      const store = new ChannelStore(db, box, () => '2026-12-26T00:00:00.000Z');
+
+      const ch = store.insertChannel({
+        channelId: 'ch-v4-1',
+        guildId: 'g-v4',
+        ownerKookId: 'owner-1',
+        pubgApiKey: 'pubg-secret-key-to-wipe',
+        llmApiKey: 'llm-secret-key-to-wipe',
+        tier: 'byok_standard',
+        sizeTier: 'large',
+        maxAutoWatch: 20,
+        useSharedPubgPool: false,
+        sharedPubgKeyId: null,
+        allowPrivateLlmUrl: true,
+        dailyMsgCap: 500,
+        inviteCodeUsed: 'pubg-vip-0001',
+      });
+      expect(ch).toMatchObject({
+        tier: 'byok_standard',
+        sizeTier: 'large',
+        maxAutoWatch: 20,
+        useSharedPubgPool: false,
+        sharedPubgKeyId: null,
+        allowPrivateLlmUrl: true,
+        dailyMsgCap: 500,
+        hibernatedAt: null,
+        lastMatchAt: null,
+        lastCommandAt: null,
+        inviteCodeUsed: 'PUBG-VIP-0001',
+      });
+
+      const shared1 = store.insertChannel({
+        channelId: 'ch-shared-1',
+        guildId: 'g-v4',
+        ownerKookId: 'owner-2',
+        tier: 'shared_trial',
+        useSharedPubgPool: true,
+        sharedPubgKeyId: 'sk_1',
+        dailyMsgCap: 150,
+      });
+      expect(shared1.useSharedPubgPool).toBe(true);
+      expect(shared1.sharedPubgKeyId).toBe('sk_1');
+
+      // Conflicting useSharedPubgPool + pubgApiKey must throw
+      expect(() =>
+        store.insertChannel({
+          channelId: 'ch-bad-shared',
+          guildId: 'g-v4',
+          ownerKookId: 'owner-3',
+          useSharedPubgPool: true,
+          pubgApiKey: 'forbidden-key',
+        }),
+      ).toThrow(/useSharedPubgPool/);
+
+      // Activity timestamps, hibernation, guild/shared-key/invite-code queries
+      expect(
+        store.updateActivityTimestamps('ch-v4-1', {
+          lastMatchAt: '2026-12-26T01:00:00.000Z',
+          lastCommandAt: '2026-12-26T02:00:00.000Z',
+        }),
+      ).toBe(true);
+      expect(store.setHibernated('ch-v4-1', '2026-12-26T03:00:00.000Z')).toBe(true);
+      expect(store.findByChannelId('ch-v4-1')).toMatchObject({
+        lastMatchAt: '2026-12-26T01:00:00.000Z',
+        lastCommandAt: '2026-12-26T02:00:00.000Z',
+        hibernatedAt: '2026-12-26T03:00:00.000Z',
+      });
+      expect(store.setHibernated('ch-v4-1', null)).toBe(true);
+      expect(store.findByChannelId('ch-v4-1')?.hibernatedAt).toBeNull();
+
+      expect(store.listByGuildId('g-v4').map((c) => c.channelId)).toEqual(['ch-shared-1', 'ch-v4-1']);
+      expect(store.listUsingSharedKey('sk_1').map((c) => c.channelId)).toEqual(['ch-shared-1']);
+      expect(store.reassignSharedKey('sk_1', 'sk_2')).toBe(1);
+      expect(store.listUsingSharedKey('sk_1')).toHaveLength(0);
+      expect(store.listUsingSharedKey('sk_2').map((c) => c.channelId)).toEqual(['ch-shared-1']);
+      expect(store.listByInviteCode('pubg-vip-0001').map((c) => c.channelId)).toEqual(['ch-v4-1']);
+
+      // Verify daily_summary_pushes is cascaded on purgeData: true
+      db.prepare(
+        `INSERT INTO daily_summary_pushes (
+          channel_id, gaming_date, scope, group_key, covered_match_ids_json,
+          latest_finished_at_ms, uploaded_asset_url, trigger_type, pushed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run('ch-v4-1', '2026-12-26', 'group', 'g1', '["m1"]', 1000, null, 'auto_idle', '2026-12-26T00:00:00.000Z');
+
+      // Verify UPDATE nulls encrypted columns BEFORE DELETE even when purgeData: false
+      const zeroedBeforeDelete: Array<{ pubg: string | null; llm: string | null }> = [];
+      db.exec(`
+        CREATE TABLE _delete_audit (pubg TEXT, llm TEXT);
+        CREATE TRIGGER _trg_check_zeroed BEFORE DELETE ON channels
+        BEGIN
+          INSERT INTO _delete_audit (pubg, llm) VALUES (OLD.pubg_api_key_enc, OLD.llm_api_key_enc);
+        END;
+      `);
+
+      expect(store.deleteChannel('ch-v4-1', { purgeData: false })).toBe(true);
+      const auditRows = db.prepare('SELECT pubg, llm FROM _delete_audit').all() as Array<{
+        pubg: string | null;
+        llm: string | null;
+      }>;
+      zeroedBeforeDelete.push(...auditRows);
+      expect(zeroedBeforeDelete).toEqual([{ pubg: null, llm: null }]);
+
+      // Re-insert and delete with purgeData: true => clears daily_summary_pushes too
+      store.insertChannel({
+        channelId: 'ch-v4-1',
+        guildId: 'g-v4',
+        ownerKookId: 'owner-1',
+        useDefaultPubgKey: true,
+      });
+      expect(store.deleteChannel('ch-v4-1', { purgeData: true })).toBe(true);
+      const pushCount = db
+        .prepare("SELECT COUNT(*) AS cnt FROM daily_summary_pushes WHERE channel_id = 'ch-v4-1'")
+        .get() as { cnt: number };
+      expect(pushCount.cnt).toBe(0);
+    });
   });
 });

@@ -181,4 +181,210 @@ describe('PubgKeyPool (RF-2)', () => {
     h.release();
     await pool.closeAll();
   });
+
+  it('tracks bucket metadata, boundChannelCount across hot-reloads, 24h 429/authError counters, and PubgBucketMetric contract fields', async () => {
+    let now = 5_000_000;
+    const pool = new PubgKeyPool({
+      nowMs: () => now,
+      fetchImpl: async () =>
+        new Response('unauthorized', { status: 401 }),
+    });
+
+    const sharedKey = 'sk-shared-bucket-test-key-0001';
+    const byokKey = 'sk-byok-bucket-test-key-0002';
+
+    const h1 = pool.acquireClient({
+      apiKey: sharedKey,
+      rateLimitRpm: 15,
+      label: 'Shared Key #1',
+      isSharedPool: true,
+      healthStatus: 'healthy',
+      channelId: 'ch-1',
+      defaultPriority: 'shared_background',
+    });
+    // Re-acquiring same channelId during hot-reload keeps boundChannelCount === 1
+    const h1Reload = pool.acquireClient({
+      apiKey: sharedKey,
+      channelId: 'ch-1',
+    });
+    const h2 = pool.acquireClient({
+      apiKey: sharedKey,
+      channelId: 'ch-2',
+    });
+    const hByok = pool.acquireClient({
+      apiKey: byokKey,
+      rateLimitRpm: 10,
+      label: 'BYOK Alpha',
+      isSharedPool: false,
+      channelId: 'ch-3',
+      defaultPriority: 'byok_or_boost',
+    });
+
+    // Trigger a real 401 via PubgClient (should increment authErrorCount24h automatically)
+    await expect(h1.client.fetchPlayersByNames('steam', ['Alice'])).rejects.toThrow(/401/);
+
+    pool.record429(h1.fingerprint);
+    pool.record429(h1.fingerprint);
+    pool.recordAuthError(hByok.fingerprint);
+    // Unknown fingerprint is safely ignored
+    pool.record429('000000000000');
+    pool.recordAuthError('000000000000');
+
+    let metrics = pool.getBucketMetrics();
+    const sharedMetric = metrics.find((m) => m.fingerprint === h1.fingerprint)!;
+    expect(sharedMetric).toEqual({
+      fingerprint: fingerprintSecret(sharedKey),
+      label: 'Shared Key #1',
+      isSharedPool: true,
+      rpmLimit: 15,
+      recent1mRequests: 1,
+      interactiveQueueDepth: 0,
+      boostQueueDepth: 0,
+      backgroundQueueDepth: 0,
+      rateLimit429Count24h: 2,
+      authErrorCount24h: 1,
+      healthStatus: 'healthy',
+      boundChannelCount: 2,
+    });
+    expect(sharedMetric.fingerprint).toMatch(/^[0-9a-f]{12}$/);
+
+    // Release one of ch-1's two handles -> count remains 2
+    h1.release();
+    expect(pool.getBucketMetrics().find((m) => m.fingerprint === h1.fingerprint)!.boundChannelCount).toBe(2);
+
+    // Release second handle for ch-1 -> drops to 1
+    h1Reload.release();
+    expect(pool.getBucketMetrics().find((m) => m.fingerprint === h1.fingerprint)!.boundChannelCount).toBe(1);
+
+    // Advance > 24h -> rolling counters decay to 0
+    now += 86_400_000 + 1;
+    metrics = pool.getBucketMetrics();
+    const decayedShared = metrics.find((m) => m.fingerprint === h1.fingerprint)!;
+    expect(decayedShared.recent1mRequests).toBe(0);
+    expect(decayedShared.rateLimit429Count24h).toBe(0);
+    expect(decayedShared.authErrorCount24h).toBe(0);
+
+    // Update bucket metadata explicitly
+    pool.updateBucketMeta(h1.fingerprint, { healthStatus: 'auth_error', rateLimitRpm: 20 });
+    const updated = pool.getBucketMetrics().find((m) => m.fingerprint === h1.fingerprint)!;
+    expect(updated.healthStatus).toBe('auth_error');
+    expect(updated.rpmLimit).toBe(20);
+
+    h2.release();
+    hByok.release();
+    await pool.closeAll();
+  });
+
+  it('records 429 retries in rateLimit429Count24h on the pooled limiter bucket', async () => {
+    let calls = 0;
+    const now = 10_000;
+    const pool = new PubgKeyPool({
+      nowMs: () => now,
+      sleep: async () => {},
+      fetchImpl: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response('rate limited', {
+            status: 429,
+            headers: { 'Retry-After': '0' },
+          });
+        }
+        return playerOkResponse();
+      },
+    });
+
+    const handle = pool.acquireClient({
+      apiKey: 'sk-429-test-key',
+      rateLimitRpm: 10,
+      channelId: 'ch-429',
+    });
+    await handle.client.fetchPlayersByNames('steam', ['Alice']);
+
+    const bucket = pool.getBucketMetrics().find((m) => m.fingerprint === handle.fingerprint)!;
+    expect(bucket.rateLimit429Count24h).toBe(1);
+    expect(bucket.authErrorCount24h).toBe(0);
+
+    handle.release();
+    await pool.closeAll();
+  });
+});
+
+describe('PrioritySlidingWindowRateLimiter (Phase 5 3-tier & Round-Robin, RF-5)', () => {
+  it('enforces strict priority interactive > byok_or_boost > shared_background (mapping legacy background), Round-Robin per channel, and reports queue depths', async () => {
+    const { PrioritySlidingWindowRateLimiter } = await import('../../src/pubg/client.js');
+
+    let now = 1_000;
+    const pendingSleeps: Array<() => void> = [];
+    const limiter = new PrioritySlidingWindowRateLimiter(
+      1,
+      60_000,
+      () => now,
+      () =>
+        new Promise<void>((resolve) => {
+          pendingSleeps.push(resolve);
+        }),
+    );
+
+    const granted: string[] = [];
+
+    // Consume initial slot immediately
+    await limiter.acquire('shared_background', 'seed');
+
+    // Enqueue waiters across all 3 tiers + legacy 'background' alias
+    const tasks = [
+      limiter.acquire('shared_background', 'bgA').then(() => granted.push('bgA-1')),
+      limiter.acquire('shared_background', 'bgA').then(() => granted.push('bgA-2')),
+      limiter.acquire('background', 'bgB').then(() => granted.push('bgB-1')),
+      limiter.acquire('byok_or_boost', 'boostA').then(() => granted.push('boostA-1')),
+      limiter.acquire('byok_or_boost', 'boostA').then(() => granted.push('boostA-2')),
+      limiter.acquire('byok_or_boost', 'boostB').then(() => granted.push('boostB-1')),
+      limiter.acquire('interactive', 'intA').then(() => granted.push('intA-1')),
+      limiter.acquire('interactive', 'intB').then(() => granted.push('intB-1')),
+      limiter.acquire('interactive', 'intA').then(() => granted.push('intA-2')),
+    ];
+
+    // Let pump start and block on sleep
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(limiter.getMetrics()).toEqual({
+      rpmLimit: 1,
+      recent1mRequests: 1,
+      interactiveQueueDepth: 3,
+      boostQueueDepth: 3,
+      backgroundQueueDepth: 3,
+      rateLimit429Count24h: 0,
+      authErrorCount24h: 0,
+    });
+
+    // Release one slot at a time
+    while (granted.length < tasks.length) {
+      expect(pendingSleeps.length).toBeGreaterThan(0);
+      now += 60_000;
+      const wake = pendingSleeps.shift()!;
+      wake();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    await Promise.all(tasks);
+
+    // Strict lane precedence + per-channel Round-Robin within every lane
+    expect(granted).toEqual([
+      'intA-1',
+      'intB-1',
+      'intA-2',
+      'boostA-1',
+      'boostB-1',
+      'boostA-2',
+      'bgA-1',
+      'bgB-1',
+      'bgA-2',
+    ]);
+
+    expect(limiter.getMetrics().interactiveQueueDepth).toBe(0);
+    expect(limiter.getMetrics().boostQueueDepth).toBe(0);
+    expect(limiter.getMetrics().backgroundQueueDepth).toBe(0);
+  });
 });

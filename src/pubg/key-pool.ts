@@ -4,10 +4,28 @@ import {
   PrioritySlidingWindowRateLimiter,
   PubgClient,
   type PubgFetchImpl,
+  type PubgRequestPriority,
 } from './client.js';
 
 const DEFAULT_RATE_LIMIT_RPM = 10;
 const PLAYERS_RATE_LIMIT_WINDOW_MS = 60_000;
+
+export type SharedKeyHealthStatus = 'healthy' | 'rate_limited' | 'auth_error' | 'disabled';
+
+export interface PubgBucketMetric {
+  fingerprint: string;
+  label: string;
+  isSharedPool: boolean;
+  rpmLimit: number;
+  recent1mRequests: number;
+  interactiveQueueDepth: number;
+  boostQueueDepth: number;
+  backgroundQueueDepth: number;
+  rateLimit429Count24h: number;
+  authErrorCount24h: number;
+  healthStatus: SharedKeyHealthStatus;
+  boundChannelCount: number;
+}
 
 export interface PubgKeyPoolOptions {
   fetchImpl?: PubgFetchImpl;
@@ -25,6 +43,18 @@ export interface AcquirePubgClientParams {
   apiKey: string;
   proxyUrl?: string;
   rateLimitRpm?: number;
+  label?: string;
+  isSharedPool?: boolean;
+  healthStatus?: SharedKeyHealthStatus;
+  channelId?: string;
+  defaultPriority?: PubgRequestPriority;
+}
+
+export interface BucketMetaPatch {
+  label?: string;
+  isSharedPool?: boolean;
+  healthStatus?: SharedKeyHealthStatus;
+  rateLimitRpm?: number;
 }
 
 export interface PooledPubgClientHandle {
@@ -37,6 +67,15 @@ interface PooledDispatcherEntry {
   key: string;
   dispatcher: Dispatcher;
   refCount: number;
+}
+
+interface BucketMetaEntry {
+  fingerprint: string;
+  label: string;
+  isSharedPool: boolean;
+  healthStatus: SharedKeyHealthStatus;
+  boundChannelRefs: Map<string, number>;
+  anonymousRefs: number;
 }
 
 function normalizeProxyUrl(proxyUrl?: string): string | undefined {
@@ -63,6 +102,7 @@ export class PubgKeyPool {
   private readonly defaultRateLimitRpm: number;
   private readonly createProxyAgent: (proxyUrl: string) => Dispatcher;
   private readonly limiters = new Map<string, PrioritySlidingWindowRateLimiter>();
+  private readonly bucketMetas = new Map<string, BucketMetaEntry>();
   private readonly dispatchers = new Map<string, PooledDispatcherEntry>();
   private readonly pendingCloses = new Set<Promise<void>>();
 
@@ -101,6 +141,29 @@ export class PubgKeyPool {
       this.limiters.set(fingerprint, limiter);
     }
 
+    let meta = this.bucketMetas.get(fingerprint);
+    if (!meta) {
+      meta = {
+        fingerprint,
+        label: params.label?.trim() || `Key ${fingerprint.slice(0, 6)}`,
+        isSharedPool: params.isSharedPool ?? false,
+        healthStatus: params.healthStatus ?? 'healthy',
+        boundChannelRefs: new Map(),
+        anonymousRefs: 0,
+      };
+      this.bucketMetas.set(fingerprint, meta);
+    } else {
+      if (params.label?.trim()) {
+        meta.label = params.label.trim();
+      }
+      if (params.isSharedPool !== undefined) {
+        meta.isSharedPool = params.isSharedPool;
+      }
+      if (params.healthStatus !== undefined) {
+        meta.healthStatus = params.healthStatus;
+      }
+    }
+
     const normalizedProxyUrl = normalizeProxyUrl(params.proxyUrl);
     let dispatcherEntry: PooledDispatcherEntry | undefined;
     let createdNewEntry = false;
@@ -118,6 +181,7 @@ export class PubgKeyPool {
       }
     }
 
+    const channelId = params.channelId?.trim() || undefined;
     const sleepFn = this.options.sleep ?? this.options.sleepMs;
     let client: PubgClient;
     try {
@@ -125,6 +189,8 @@ export class PubgKeyPool {
         apiKey: trimmedKey,
         rateLimitRpm,
         playersRateLimiter: limiter,
+        ...(channelId ? { defaultChannelId: channelId } : {}),
+        ...(params.defaultPriority ? { defaultPriority: params.defaultPriority } : {}),
         ...(dispatcherEntry ? { dispatcher: dispatcherEntry.dispatcher } : {}),
         ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
         ...(this.options.nowMs ? { nowMs: this.options.nowMs } : {}),
@@ -146,6 +212,12 @@ export class PubgKeyPool {
       throw err;
     }
 
+    if (channelId) {
+      meta.boundChannelRefs.set(channelId, (meta.boundChannelRefs.get(channelId) ?? 0) + 1);
+    } else {
+      meta.anonymousRefs += 1;
+    }
+
     if (dispatcherEntry) {
       if (createdNewEntry) {
         this.dispatchers.set(dispatcherEntry.key, dispatcherEntry);
@@ -159,6 +231,18 @@ export class PubgKeyPool {
         return;
       }
       released = true;
+
+      if (channelId) {
+        const nextCount = (meta.boundChannelRefs.get(channelId) ?? 0) - 1;
+        if (nextCount <= 0) {
+          meta.boundChannelRefs.delete(channelId);
+        } else {
+          meta.boundChannelRefs.set(channelId, nextCount);
+        }
+      } else {
+        meta.anonymousRefs = Math.max(0, meta.anonymousRefs - 1);
+      }
+
       if (!dispatcherEntry) {
         return;
       }
@@ -177,6 +261,66 @@ export class PubgKeyPool {
       fingerprint,
       release,
     };
+  }
+
+  record429(fingerprint: string): void {
+    this.limiters.get(fingerprint)?.record429();
+  }
+
+  recordAuthError(fingerprint: string): void {
+    this.limiters.get(fingerprint)?.recordAuthError();
+  }
+
+  updateBucketMeta(fingerprint: string, patch: BucketMetaPatch): void {
+    const meta = this.bucketMetas.get(fingerprint);
+    if (meta) {
+      if (patch.label !== undefined && patch.label.trim().length > 0) {
+        meta.label = patch.label.trim();
+      }
+      if (patch.isSharedPool !== undefined) {
+        meta.isSharedPool = patch.isSharedPool;
+      }
+      if (patch.healthStatus !== undefined) {
+        meta.healthStatus = patch.healthStatus;
+      }
+    }
+    if (patch.rateLimitRpm !== undefined && Number.isFinite(patch.rateLimitRpm) && patch.rateLimitRpm >= 1) {
+      this.limiters.get(fingerprint)?.setMaxRequestsPerWindow(patch.rateLimitRpm);
+    }
+  }
+
+  getBucketMetric(fingerprint: string): PubgBucketMetric | null {
+    const limiter = this.limiters.get(fingerprint);
+    const meta = this.bucketMetas.get(fingerprint);
+    if (!limiter || !meta) {
+      return null;
+    }
+    const stats = limiter.getMetrics();
+    return {
+      fingerprint: meta.fingerprint,
+      label: meta.label,
+      isSharedPool: meta.isSharedPool,
+      rpmLimit: stats.rpmLimit,
+      recent1mRequests: stats.recent1mRequests,
+      interactiveQueueDepth: stats.interactiveQueueDepth,
+      boostQueueDepth: stats.boostQueueDepth,
+      backgroundQueueDepth: stats.backgroundQueueDepth,
+      rateLimit429Count24h: stats.rateLimit429Count24h,
+      authErrorCount24h: stats.authErrorCount24h,
+      healthStatus: meta.healthStatus,
+      boundChannelCount: meta.boundChannelRefs.size + meta.anonymousRefs,
+    };
+  }
+
+  getBucketMetrics(): PubgBucketMetric[] {
+    const metrics: PubgBucketMetric[] = [];
+    for (const fingerprint of this.limiters.keys()) {
+      const metric = this.getBucketMetric(fingerprint);
+      if (metric) {
+        metrics.push(metric);
+      }
+    }
+    return metrics;
   }
 
   async closeAll(): Promise<void> {

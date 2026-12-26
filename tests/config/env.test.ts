@@ -88,6 +88,10 @@ describe('loadConfig', () => {
       },
       monthlySummaryEnabled: true,
       monthlySummaryHour: 10,
+      deploymentProfile: 'private',
+      renderConcurrency: 1,
+      adminApiConfigPath: './data/admin-api.json',
+      botPidFilePath: './data/bot.pid',
     });
   });
 
@@ -804,7 +808,7 @@ describe('loadConfig', () => {
 
     // Bounds validation
     expect(() => loadConfig({ ...BASE_ENV, MAX_ACTIVE_CHANNELS: '0' }, cwd)).toThrow(/MAX_ACTIVE_CHANNELS/);
-    expect(() => loadConfig({ ...BASE_ENV, MAX_ACTIVE_CHANNELS: '101' }, cwd)).toThrow(/MAX_ACTIVE_CHANNELS/);
+    expect(() => loadConfig({ ...BASE_ENV, MAX_ACTIVE_CHANNELS: '501' }, cwd)).toThrow(/MAX_ACTIVE_CHANNELS/);
     expect(() => loadConfig({ ...BASE_ENV, MIN_POLL_INTERVAL_SEC: '14' }, cwd)).toThrow(/MIN_POLL_INTERVAL_SEC/);
     expect(() => loadConfig({ ...BASE_ENV, MIN_POLL_INTERVAL_SEC: '3601' }, cwd)).toThrow(/MIN_POLL_INTERVAL_SEC/);
     expect(() => loadConfig({ ...BASE_ENV, TELEMETRY_CONCURRENCY: '9' }, cwd)).toThrow(/TELEMETRY_CONCURRENCY/);
@@ -964,5 +968,119 @@ describe('loadConfig', () => {
     expect(checkMaxMatchAgeAgainstRetention(21599, 15, 'ch-1')).toBeNull();
     expect(checkMaxMatchAgeAgainstRetention(21600, 15, 'ch-1')).toMatch(/maxMatchAgeMinutes \(21600\).*ch-1/);
     expect(checkMaxMatchAgeAgainstRetention(30000, 15)).toMatch(/maxMatchAgeMinutes \(30000\).*global config/);
+  });
+
+  it('supports DEPLOYMENT_PROFILE=private|public, new 4C 8G/Admin env vars, and enforces public mode invariants (RF-4)', () => {
+    const cwd = makeTempDir();
+    const rawKey = randomBytes(32);
+    const hexKey = rawKey.toString('hex');
+
+    // Default profile is private; new fields accept valid overrides
+    const priv = loadConfig(
+      {
+        ...BASE_ENV,
+        MAX_ACTIVE_CHANNELS: '500',
+        RENDER_CONCURRENCY: '4',
+        KOOK_APP_ID: ' 12345678 ',
+        ARCHIVE_DIR: ' /app/archive ',
+        ADMIN_API_CONFIG_PATH: ' ./custom/admin-api.json ',
+        BOT_PID_FILE_PATH: ' ./custom/bot.pid ',
+      },
+      cwd,
+    );
+    expect(priv.deploymentProfile).toBe('private');
+    expect(priv.maxActiveChannels).toBe(500);
+    expect(priv.renderConcurrency).toBe(4);
+    expect(priv.kookAppId).toBe('12345678');
+    expect(priv.archiveDir).toBe('/app/archive');
+    expect(priv.adminApiConfigPath).toBe('./custom/admin-api.json');
+    expect(priv.botPidFilePath).toBe('./custom/bot.pid');
+
+    // Empty ARCHIVE_DIR and KOOK_APP_ID normalize to undefined (omitted)
+    const blankOptional = loadConfig(
+      { ...BASE_ENV, ARCHIVE_DIR: '   ', KOOK_APP_ID: '' },
+      cwd,
+    );
+    expect(blankOptional.archiveDir).toBeUndefined();
+    expect(blankOptional.kookAppId).toBeUndefined();
+
+    // Public mode requires valid CONFIG_MASTER_KEY
+    expect(() =>
+      loadConfig({ KOOK_BOT_TOKEN: 'tok', DEPLOYMENT_PROFILE: 'public' }, cwd),
+    ).toThrow(/CONFIG_MASTER_KEY/);
+
+    const badMasterKey = 'do-not-leak-public-master-key';
+    let badKeyErr: Error | undefined;
+    try {
+      loadConfig(
+        {
+          KOOK_BOT_TOKEN: 'tok',
+          DEPLOYMENT_PROFILE: 'public',
+          CONFIG_MASTER_KEY: badMasterKey,
+        },
+        cwd,
+      );
+    } catch (err) {
+      badKeyErr = err as Error;
+    }
+    expect(badKeyErr?.message).toMatch(/CONFIG_MASTER_KEY/);
+    expect(badKeyErr?.message).not.toContain(badMasterKey);
+
+    // Public mode starts with only KOOK_BOT_TOKEN + CONFIG_MASTER_KEY, ignores legacy KOOK_CHANNEL_ID/PUBG_API_KEY, and defaults onboarding true
+    const pub = loadConfig(
+      {
+        KOOK_BOT_TOKEN: 'tok',
+        DEPLOYMENT_PROFILE: 'public',
+        CONFIG_MASTER_KEY: hexKey,
+        KOOK_CHANNEL_ID: 'ignored-legacy-ch',
+        PUBG_API_KEY: 'ignored-legacy-key',
+        INTERACTION_MODE: 'push_only',
+        RENDER_CONCURRENCY: '2',
+        MAX_ACTIVE_CHANNELS: '150',
+        RENDER_MAX_QUEUE_SIZE: '120',
+        BROWSER_MAX_RENDERS_BEFORE_RECYCLE: '150',
+      },
+      cwd,
+    );
+    expect(pub.deploymentProfile).toBe('public');
+    expect(pub.configMasterKey).toEqual(rawKey);
+    expect(pub.kookChannelId).toBeUndefined();
+    expect(pub.pubgApiKey).toBeUndefined();
+    expect(pub.systemNotifyChannelId).toBeUndefined();
+    expect(pub.selfServeOnboardingEnabled).toBe(true);
+    expect(pub.selfServeOnboardingExplicit).toBe(false);
+    expect(pub.renderConcurrency).toBe(2);
+    expect(pub.maxActiveChannels).toBe(150);
+    expect(pub.renderMaxQueueSize).toBe(120);
+    expect(pub.browserMaxRendersBeforeRecycle).toBe(150);
+
+    // Explicit SELF_SERVE_ONBOARDING_ENABLED=false still allowed in public mode (Admin API managed)
+    const pubNoSelfServe = loadConfig(
+      {
+        KOOK_BOT_TOKEN: 'tok',
+        DEPLOYMENT_PROFILE: 'public',
+        CONFIG_MASTER_KEY: hexKey,
+        SELF_SERVE_ONBOARDING_ENABLED: 'false',
+        SYSTEM_NOTIFY_CHANNEL_ID: 'ops-1',
+      },
+      cwd,
+    );
+    expect(pubNoSelfServe.selfServeOnboardingEnabled).toBe(false);
+    expect(pubNoSelfServe.selfServeOnboardingExplicit).toBe(true);
+    expect(pubNoSelfServe.systemNotifyChannelId).toBe('ops-1');
+
+    // Validation bounds
+    expect(() =>
+      loadConfig({ ...BASE_ENV, DEPLOYMENT_PROFILE: 'hybrid' }, cwd),
+    ).toThrow(/DEPLOYMENT_PROFILE/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, RENDER_CONCURRENCY: '0' }, cwd),
+    ).toThrow(/RENDER_CONCURRENCY/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, RENDER_CONCURRENCY: '5' }, cwd),
+    ).toThrow(/RENDER_CONCURRENCY/);
+    expect(() =>
+      loadConfig({ ...BASE_ENV, RENDER_CONCURRENCY: '1.5' }, cwd),
+    ).toThrow(/RENDER_CONCURRENCY/);
   });
 });

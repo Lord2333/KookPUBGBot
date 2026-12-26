@@ -1,5 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { RetentionConfig } from '../config/env.js';
+import { AuditLogStore } from './audit-log-store.js';
+import { BroadcastStore } from './broadcast-store.js';
+import { ChannelStore } from './channel-store.js';
+import { DailySummaryPushStore } from './daily-summary-push-store.js';
 import {
   DEFAULT_GAMING_DAY_RESET_HOUR,
   deleteChannelMonthBatchGlobal,
@@ -11,6 +15,7 @@ import {
   listDistinctDailyMetaChannelMonthsGlobal,
   listDistinctMonthlySentChannelsGlobal,
 } from './daily-stats-store.js';
+import { GuildStore } from './guild-store.js';
 import { MatchReportCacheStore } from './match-report-cache-store.js';
 import { clearOldTerminalErrorsGlobal, purgeOldTerminalMatchesGlobal } from './match-store.js';
 
@@ -20,10 +25,21 @@ const MAX_SCHEDULE_STEPS = 48 * 4; // 48 hours in 15-min steps
 const DEFAULT_INITIAL_DELAY_MS = 60_000;
 const DEFAULT_BATCH_SIZE = 1000;
 const MONTHLY_SENT_RETENTION_MONTHS = 24;
+const DEFAULT_AUDIT_LOG_RETENTION_DAYS = 180;
+const DEFAULT_BROADCAST_RETENTION_DAYS = 90;
 const INCREMENTAL_VACUUM_FREELIST_THRESHOLD = 100;
 const INCREMENTAL_VACUUM_PAGES = 200;
 
 const YEAR_MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
+
+export class RetentionAlreadyRunningError extends Error {
+  readonly code = 'CONFLICT';
+
+  constructor(message = 'Data retention cleanup is already running') {
+    super(message);
+    this.name = 'RetentionAlreadyRunningError';
+  }
+}
 
 export interface DataRetentionLogger {
   info?: (obj: Record<string, unknown>, msg?: string) => void;
@@ -61,6 +77,9 @@ export interface DataRetentionServiceOptions {
   retention: RetentionConfig;
   globalTimezone: string;
   getChannelPolicy: (channelId: string) => ChannelRetentionPolicy | undefined;
+  archiveDir?: string;
+  auditLogRetentionDays?: number;
+  broadcastRetentionDays?: number;
   logger?: DataRetentionLogger;
   nowMs?: () => number;
   initialDelayMs?: number;
@@ -70,6 +89,17 @@ export interface DataRetentionServiceOptions {
 }
 
 export interface RetentionRunReport {
+  // Contract v1 fields (Admin API POST /system/actions/run-retention)
+  ranAtUtc: string;
+  deletedMatchCache: number;
+  deletedProcessedMatches: number;
+  deletedDailyStats: number;
+  deletedDailySummaryPushes: number;
+  purgedExitedGuilds: number;
+  prunedAuditLogs: number;
+  prunedBroadcastJobs: number;
+
+  // Existing legacy fields preserved for backward compatibility
   executedAtIso: string;
   matchReportCacheDeleted: number;
   terminalErrorsCleared: number;
@@ -156,7 +186,7 @@ export function shiftYearMonth(yearMonth: string, deltaMonths: number): string {
   const month = Number.parseInt(match[2]!, 10);
   const total = year * 12 + (month - 1) + Math.trunc(deltaMonths);
   const nextYear = Math.floor(total / 12);
-  const nextMonth = ((total % 12) + 12) % 12 + 1;
+  const nextMonth = (((total % 12) + 12) % 12) + 1;
   return `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}`;
 }
 
@@ -212,13 +242,17 @@ function readPragmaNumber(db: DatabaseSync, pragma: string, column: string): num
 
 /**
  * Low-memory server-side retention scheduler aligned to 06:00 gaming months,
- * enforcing the monthly report safety lock and safe SQLite space reclamation.
+ * enforcing the monthly report safety lock, 7-day exited guild grace period erasure,
+ * 180-day audit archival/pruning, 90-day broadcast pruning, and safe SQLite space reclamation.
  */
 export class DataRetentionService {
   private readonly db: DatabaseSync;
   private readonly retention: RetentionConfig;
   private readonly globalTimezone: string;
   private readonly getChannelPolicy: (channelId: string) => ChannelRetentionPolicy | undefined;
+  private readonly archiveDir?: string;
+  private readonly auditLogRetentionDays: number;
+  private readonly broadcastRetentionDays: number;
   private readonly logger?: DataRetentionLogger;
   private readonly nowMs: () => number;
   private readonly initialDelayMs: number;
@@ -228,6 +262,8 @@ export class DataRetentionService {
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<void> | null = null;
+  private runningPromise: Promise<RetentionRunReport | void> | null = null;
+  private lastRunAtUtc: string | null = null;
   private stopped = false;
   private started = false;
   private lastCleanupLocalDate: string | null = null;
@@ -237,12 +273,25 @@ export class DataRetentionService {
     this.retention = options.retention;
     this.globalTimezone = options.globalTimezone;
     this.getChannelPolicy = options.getChannelPolicy;
+    this.archiveDir = options.archiveDir?.trim() || undefined;
+    this.auditLogRetentionDays = Math.max(
+      1,
+      Math.floor(options.auditLogRetentionDays ?? DEFAULT_AUDIT_LOG_RETENTION_DAYS),
+    );
+    this.broadcastRetentionDays = Math.max(
+      1,
+      Math.floor(options.broadcastRetentionDays ?? DEFAULT_BROADCAST_RETENTION_DAYS),
+    );
     this.logger = options.logger;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.initialDelayMs = Math.max(0, Math.floor(options.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS));
     this.batchSize = Math.max(1, Math.floor(options.batchSize ?? DEFAULT_BATCH_SIZE));
     this.setTimeoutFn = options.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimeoutFn = options.clearTimeoutFn ?? ((handle) => clearTimeout(handle));
+  }
+
+  getLastRunAtUtc(): string | null {
+    return this.lastRunAtUtc;
   }
 
   start(): void {
@@ -264,9 +313,38 @@ export class DataRetentionService {
     if (this.inFlight !== null) {
       await this.inFlight;
     }
+    if (this.runningPromise !== null) {
+      await this.runningPromise;
+    }
   }
 
-  runOnce(): RetentionRunReport {
+  runOnce(options?: { throwIfRunning?: boolean }): RetentionRunReport {
+    if (this.runningPromise !== null) {
+      if (options?.throwIfRunning !== false) {
+        throw new RetentionAlreadyRunningError();
+      }
+      throw new RetentionAlreadyRunningError();
+    }
+
+    let resolveRun!: (report: RetentionRunReport) => void;
+    this.runningPromise = new Promise<RetentionRunReport>((resolve) => {
+      resolveRun = resolve;
+    });
+
+    try {
+      const report = this.executeRunOnce();
+      resolveRun(report);
+      return report;
+    } catch (error) {
+      // Resolve mutex promise cleanly so stop() does not hang on unhandled rejection.
+      resolveRun(undefined as unknown as RetentionRunReport);
+      throw error;
+    } finally {
+      this.runningPromise = null;
+    }
+  }
+
+  private executeRunOnce(): RetentionRunReport {
     const startWall = this.nowMs();
     const startPerf = Date.now();
     const executedAtIso = new Date(startWall).toISOString();
@@ -290,24 +368,26 @@ export class DataRetentionService {
     const channelMonthsMap = new Map<string, Set<string>>();
     const allChannels = new Set<string>();
 
-    for (const entry of listDistinctChannelMonthsGlobal(this.db)) {
-      allChannels.add(entry.channelId);
-      let months = channelMonthsMap.get(entry.channelId);
+    const addChannelMonth = (channelId: string, yearMonth: string) => {
+      allChannels.add(channelId);
+      let months = channelMonthsMap.get(channelId);
       if (!months) {
         months = new Set<string>();
-        channelMonthsMap.set(entry.channelId, months);
+        channelMonthsMap.set(channelId, months);
       }
-      months.add(entry.yearMonth);
+      months.add(yearMonth);
+    };
+
+    for (const entry of listDistinctChannelMonthsGlobal(this.db)) {
+      addChannelMonth(entry.channelId, entry.yearMonth);
     }
 
     for (const entry of listDistinctDailyMetaChannelMonthsGlobal(this.db)) {
-      allChannels.add(entry.channelId);
-      let months = channelMonthsMap.get(entry.channelId);
-      if (!months) {
-        months = new Set<string>();
-        channelMonthsMap.set(entry.channelId, months);
-      }
-      months.add(entry.yearMonth);
+      addChannelMonth(entry.channelId, entry.yearMonth);
+    }
+
+    for (const entry of DailySummaryPushStore.listDistinctChannelMonthsGlobal(this.db)) {
+      addChannelMonth(entry.channelId, entry.yearMonth);
     }
 
     for (const channelId of listDistinctMonthlySentChannelsGlobal(this.db)) {
@@ -316,6 +396,7 @@ export class DataRetentionService {
 
     let dailyStatsDeleted = 0;
     let dailySummaryMetaDeleted = 0;
+    let deletedDailySummaryPushes = 0;
     let monthlySentMetaDeleted = 0;
     const purgedChannelMonths: RetentionRunReport['purgedChannelMonths'] = [];
     const skippedChannelMonths: RetentionRunReport['skippedChannelMonths'] = [];
@@ -365,6 +446,19 @@ export class DataRetentionService {
             break;
           }
         }
+        while (true) {
+          const pushChanges = DailySummaryPushStore.deleteChannelMonthBatchGlobal(
+            this.db,
+            channelId,
+            yearMonth,
+            this.batchSize,
+          );
+          deletedDailySummaryPushes += pushChanges;
+          if (pushChanges < this.batchSize) {
+            break;
+          }
+        }
+
         const metaDeleted = deleteDailySummaryMetaByMonthGlobal(this.db, channelId, yearMonth);
         dailyStatsDeleted += deletedForMonth;
         dailySummaryMetaDeleted += metaDeleted;
@@ -379,12 +473,69 @@ export class DataRetentionService {
       );
     }
 
+    // Purge exited guilds whose 7-day grace period has elapsed (zeroing encrypted keys without needing SecretBox).
+    let purgedExitedGuilds = 0;
+    const guildStore = new GuildStore(this.db, () => executedAtIso);
+    const channelStore = new ChannelStore(this.db, null, () => executedAtIso);
+    const auditLogStore = new AuditLogStore(this.db, () => executedAtIso);
+    const expiredGuilds = guildStore.listExpiredExitedGuilds(executedAtIso);
+    const selectGuildChannelIdsStmt = this.db.prepare(
+      'SELECT channel_id FROM channels WHERE guild_id = ?',
+    );
+
+    for (const guild of expiredGuilds) {
+      const channelRows = selectGuildChannelIdsStmt.all(guild.guildId) as Array<{
+        channel_id: string;
+      }>;
+      for (const row of channelRows) {
+        channelStore.deleteChannel(row.channel_id, { purgeData: true });
+      }
+      guildStore.clearPurgeAfter(guild.guildId);
+      auditLogStore.append({
+        source: 'system_security',
+        actor: 'system',
+        action: 'guild.grace_period_purged',
+        targetType: 'guild',
+        targetId: guild.guildId,
+        payloadSummary: {
+          deletedChannelCount: channelRows.length,
+          exitedAt: guild.exitedAt,
+          purgeAfterAt: guild.purgeAfterAt,
+        },
+        result: 'ok',
+      });
+      purgedExitedGuilds += 1;
+    }
+
+    // Archive (when ARCHIVE_DIR configured) and prune audit logs older than 180 days.
+    const auditCutoffIso = new Date(startWall - this.auditLogRetentionDays * MS_PER_DAY).toISOString();
+    const auditPurgeResult = AuditLogStore.exportAndPurgeOlderThanGlobal(this.db, auditCutoffIso, {
+      archiveDir: this.archiveDir,
+      batchSize: this.batchSize,
+    });
+    const prunedAuditLogs = auditPurgeResult.deleted;
+
+    // Prune completed/cancelled/failed broadcast jobs & deliveries older than 90 days.
+    const broadcastCutoffIso = new Date(
+      startWall - this.broadcastRetentionDays * MS_PER_DAY,
+    ).toISOString();
+    const broadcastPurgeResult = BroadcastStore.purgeOldJobsGlobal(
+      this.db,
+      broadcastCutoffIso,
+      this.batchSize,
+    );
+    const prunedBroadcastJobs = broadcastPurgeResult.deletedJobs;
+
     const totalDeletedRows =
       matchReportCacheDeleted +
       processedMatchesDeleted +
       dailyStatsDeleted +
       dailySummaryMetaDeleted +
-      monthlySentMetaDeleted;
+      deletedDailySummaryPushes +
+      monthlySentMetaDeleted +
+      prunedAuditLogs +
+      prunedBroadcastJobs +
+      broadcastPurgeResult.deletedDeliveries;
 
     let walCheckpointed = false;
     try {
@@ -429,8 +580,17 @@ export class DataRetentionService {
     }
 
     this.lastCleanupLocalDate = getLocalDateTimeParts(startWall, this.globalTimezone).localDate;
+    this.lastRunAtUtc = executedAtIso;
 
     const report: RetentionRunReport = {
+      ranAtUtc: executedAtIso,
+      deletedMatchCache: matchReportCacheDeleted,
+      deletedProcessedMatches: processedMatchesDeleted,
+      deletedDailyStats: dailyStatsDeleted,
+      deletedDailySummaryPushes,
+      purgedExitedGuilds,
+      prunedAuditLogs,
+      prunedBroadcastJobs,
       executedAtIso,
       matchReportCacheDeleted,
       terminalErrorsCleared,
@@ -456,7 +616,11 @@ export class DataRetentionService {
         processedMatchesDeleted,
         dailyStatsDeleted,
         dailySummaryMetaDeleted,
+        deletedDailySummaryPushes,
         monthlySentMetaDeleted,
+        purgedExitedGuilds,
+        prunedAuditLogs,
+        prunedBroadcastJobs,
         totalDeletedRows,
         autoVacuumMode,
         freelistCountBeforeVacuum,
@@ -489,6 +653,13 @@ export class DataRetentionService {
     if (this.stopped) {
       return;
     }
+    if (this.runningPromise !== null) {
+      this.logger?.debug?.(
+        {},
+        'Skipping scheduled data retention run because another run is in flight',
+      );
+      return;
+    }
     const runPromise = Promise.resolve().then(() => {
       try {
         const localDate = getLocalDateTimeParts(this.nowMs(), this.globalTimezone).localDate;
@@ -499,8 +670,22 @@ export class DataRetentionService {
           );
           return;
         }
+        if (this.runningPromise !== null) {
+          this.logger?.debug?.(
+            {},
+            'Skipping scheduled data retention run because another run is in flight',
+          );
+          return;
+        }
         this.runOnce();
       } catch (err) {
+        if (err instanceof RetentionAlreadyRunningError) {
+          this.logger?.debug?.(
+            {},
+            'Skipping scheduled data retention run because another run is in flight',
+          );
+          return;
+        }
         this.logger?.error?.(
           { err: err instanceof Error ? err.message : String(err) },
           'Data retention cleanup run failed',

@@ -692,10 +692,13 @@ describe('OnboardingWizard', () => {
         { priority: 'interactive' },
       );
 
+      // Step 3 (sz): pick small channel (<= 10) -> enables dailySummaryEnabled by default
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:sz:small`));
+
       // Not persisted yet before final commit
       expect(h.channelStore.findByChannelId(CHANNEL_ID)).toBeNull();
 
-      // Step 3: reject too-small custom interval, then pick smart schedule
+      // Step 4 (s3): reject too-small custom interval, then pick smart schedule
       await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, '10'));
       expect(h.lastDmContent()).toContain('30');
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s3:smart`));
@@ -749,6 +752,10 @@ describe('OnboardingWizard', () => {
       expect(stored.adviceMode).toBe('llm');
       expect(stored.llmModel).toBe('gpt-4o-mini');
       expect(stored.llmStyle).toBe('roast');
+      expect(stored.allowPrivateLlmUrl).toBe(false);
+      expect(stored.llmExtraPrompt).toBeNull();
+      expect(stored.sizeTier).toBe('small');
+      expect(stored.dailySummaryEnabled).toBe(true);
       expect(stored.adminKookIds).toEqual([OWNER_ID]);
 
       // Players inserted & historical matches baselined
@@ -790,6 +797,7 @@ describe('OnboardingWizard', () => {
 
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s1:default`));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s2:skip`));
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:sz:small`));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s3:120`));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s4:default`));
 
@@ -812,8 +820,16 @@ describe('OnboardingWizard', () => {
 
     it('preserves Step 1-4 state on invite code race during commit and succeeds with a new valid code without wasting prior code', async () => {
       const h = createHarness({ config: { inviteCodeRequired: true } });
-      const code1 = h.inviteCodeStore.createCode({ maxUses: 1, createdBy: SUPER_ADMIN_ID });
-      const code2 = h.inviteCodeStore.createCode({ maxUses: 1, createdBy: SUPER_ADMIN_ID });
+      const code1 = h.inviteCodeStore.createCode({
+        maxUses: 1,
+        tier: 'byok_standard',
+        createdBy: SUPER_ADMIN_ID,
+      });
+      const code2 = h.inviteCodeStore.createCode({
+        maxUses: 1,
+        tier: 'byok_standard',
+        createdBy: SUPER_ADMIN_ID,
+      });
 
       await h.wizard.handleSetupCommand(makeSetupEvent({ author_id: OWNER_ID }));
       const sid8 = extractButtonValues(h.lastDmContent())[0]!.split(':')[1]!;
@@ -822,10 +838,11 @@ describe('OnboardingWizard', () => {
       await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, `  ${code1.code.toLowerCase()}  `));
       expect(h.inviteCodeStore.listCodes().find((c) => c.code === code1.code)?.usedCount).toBe(0);
 
-      // Step 1-3
+      // Step 1-4
       await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, TEST_PUBG_KEY));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s2:kakao`));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s2:skip`));
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:sz:small`));
       await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, '240'));
 
       // Simulate concurrent race exhausting code1 right before Step 4 commit!
@@ -857,6 +874,7 @@ describe('OnboardingWizard', () => {
       await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, code.code));
       await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, TEST_PUBG_KEY));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s2:skip`));
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:sz:small`));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s3:120`));
 
       // Another actor inserts the channel right before commit
@@ -1035,6 +1053,7 @@ describe('OnboardingWizard', () => {
       const sid8 = extractButtonValues(h.lastDmContent())[0]!.split(':')[1]!;
       await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, TEST_PUBG_KEY));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s2:skip`));
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:sz:small`));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s3:120`));
       await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s4:rules`));
 
@@ -1078,6 +1097,254 @@ describe('OnboardingWizard', () => {
       await h.wizard.handleAdminCommand(makeDmEvent(SUPER_ADMIN_ID, '!pubg admin reload'));
       expect(h.onReloadFileChannels).toHaveBeenCalledTimes(1);
       expect(h.lastDmContent()).toContain('chan-new');
+    });
+  });
+
+  describe('RF-3 & RF-6: sizeTier linkage, bound_guild_id redemption, shared_trial boundaries & !pubg claim', () => {
+    it('maps numeric input on sz step to small/large, sets default dailySummaryEnabled=false for large, and never overwrites dailySummaryEnabled or auto_watch when changing sizeTier in !pubg config', async () => {
+      const h = createHarness();
+      await h.wizard.handleSetupCommand(makeSetupEvent({ author_id: OWNER_ID }));
+      const sid8 = extractButtonValues(h.lastDmContent())[0]!.split(':')[1]!;
+
+      await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, TEST_PUBG_KEY));
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s2:skip`));
+      // Numeric input 25 > 10 -> maps to 'large' with dailySummaryEnabled=false
+      await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, '25'));
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s3:120`));
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s4:rules`));
+
+      const created = h.channelStore.findByChannelId(CHANNEL_ID)!;
+      expect(created.sizeTier).toBe('large');
+      expect(created.dailySummaryEnabled).toBe(false);
+
+      // Seed an existing player with autoWatch=true and manually enable dailySummaryEnabled=true
+      h.channelStore.updateChannel(CHANNEL_ID, { dailySummaryEnabled: true });
+      const roster = new RosterStore(h.db, CHANNEL_ID);
+      roster.upsertPlayer({ accountId: 'acc-keep', pubgName: 'KeepMe', autoWatch: true });
+
+      // Modify sizeTier via !pubg config -> MUST NOT overwrite dailySummaryEnabled or auto_watch!
+      await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, `!pubg config ${CHANNEL_ID}`));
+      const cfgSid = extractButtonValues(h.lastDmContent())[0]!.split(':')[1]!;
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${cfgSid}:cm:size`));
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${cfgSid}:sz:small`));
+      expect(h.channelStore.findByChannelId(CHANNEL_ID)?.sizeTier).toBe('small');
+      expect(h.channelStore.findByChannelId(CHANNEL_ID)?.dailySummaryEnabled).toBe(true);
+      expect(roster.findByAccountId('acc-keep')?.autoWatch).toBe(true);
+      expect(h.lastDmContent()).toContain('保持原状');
+
+      // Explicit button opt-in changes dailySummaryEnabled
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${cfgSid}:sd:daily_off`));
+      expect(h.channelStore.findByChannelId(CHANNEL_ID)?.dailySummaryEnabled).toBe(false);
+    });
+
+    it('rejects invite code bound to another guild and enforces shared_trial boundaries (poll>=300, maxAutoWatch<=10, rules default, shared pool, allowPrivateLlmUrl=false, llmExtraPrompt=null)', async () => {
+      const h = createHarness({
+        hasMasterKey: false,
+        config: {
+          inviteCodeRequired: true,
+          sharedPubgPoolAvailable: true,
+          dynamicAllowDefaultLlm: true,
+          defaultLlm: {
+            baseUrl: 'https://relay.example.com/v1',
+            apiKey: TEST_LLM_KEY,
+            model: 'gpt-4o-mini',
+          },
+        },
+      });
+      const wrongGuildCode = h.inviteCodeStore.createCode({
+        tier: 'shared_trial',
+        boundGuildId: 'other-guild',
+        createdBy: SUPER_ADMIN_ID,
+      });
+      const rightGuildCode = h.inviteCodeStore.createCode({
+        tier: 'shared_trial',
+        boundGuildId: GUILD_ID,
+        createdBy: SUPER_ADMIN_ID,
+      });
+
+      await h.wizard.handleSetupCommand(makeSetupEvent({ author_id: OWNER_ID }));
+      const sid8 = extractButtonValues(h.lastDmContent())[0]!.split(':')[1]!;
+
+      // Reject mismatched bound_guild_id
+      await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, wrongGuildCode.code));
+      expect(h.lastDmContent()).toContain('其他服务器');
+
+      // Accept matching bound_guild_id code -> inherits shared_trial
+      await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, rightGuildCode.code));
+      const s1Buttons = extractButtonValues(h.lastDmContent());
+      expect(s1Buttons.some((v) => v.endsWith(':s1:shared_pool'))).toBe(true);
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s1:shared_pool`));
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s2:skip`));
+      await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, '8')); // <= 10 -> small
+
+      // Poll step must NOT offer 120s and must reject custom < 300s
+      const s3Buttons = extractButtonValues(h.lastDmContent());
+      expect(s3Buttons.some((v) => v.endsWith(':s3:120'))).toBe(false);
+      await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, '120'));
+      expect(h.lastDmContent()).toContain('300');
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s3:300`));
+
+      // LLM step for shared_trial must NOT offer host default LLM
+      const s4Buttons = extractButtonValues(h.lastDmContent());
+      expect(s4Buttons.some((v) => v.endsWith(':s4:default'))).toBe(false);
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${sid8}:s4:rules`));
+
+      const saved = h.channelStore.findByChannelId(CHANNEL_ID)!;
+      expect(saved.tier).toBe('shared_trial');
+      expect(saved.useSharedPubgPool).toBe(true);
+      expect(saved.useDefaultPubgKey).toBe(false);
+      expect(saved.pollIntervalSec).toBe(300);
+      expect(saved.maxAutoWatch).toBeLessThanOrEqual(10);
+      expect(saved.adviceMode).toBe('rules');
+      expect(saved.useDefaultLlm).toBe(false);
+      expect(saved.allowPrivateLlmUrl).toBe(false);
+      expect(saved.llmExtraPrompt).toBeNull();
+      expect(h.inviteCodeStore.getCode(rightGuildCode.code)?.usedCount).toBe(1);
+    });
+
+    it('routes DM !pubg claim <guild_id> through handleClaimDm / guildLifecycleService', async () => {
+      const h = createHarness();
+      const handleClaimDm = vi.fn(async (uid: string, gid: string) => ({
+        ok: true,
+        message: `issued for ${uid} / ${gid}`,
+      }));
+      const wizardWithClaim = new OnboardingWizard({
+        db: h.db,
+        restClient: h.restClient,
+        channelStore: h.channelStore,
+        inviteCodeStore: h.inviteCodeStore,
+        channelManager: h.channelManager,
+        config: {
+          selfServeOnboardingEnabled: true,
+          inviteCodeRequired: true,
+          hasMasterKey: true,
+          superAdminKookIds: [SUPER_ADMIN_ID],
+          dynamicAllowDefaultPubgKey: false,
+          dynamicAllowDefaultLlm: false,
+          defaults: {
+            pubgPlatform: 'steam',
+            interactionMode: 'interactive',
+            pubgRateLimitRpm: 10,
+            pollIntervalSec: 120,
+            pollSchedule: [],
+            pollActiveIdleMinutes: 26,
+            maxMatchAgeMinutes: 60,
+            includeIbr: true,
+            includeArcade: false,
+            includeCustom: false,
+            dailySummaryEnabled: true,
+            timezone: 'Asia/Shanghai',
+          },
+          minPollIntervalSec: 30,
+        },
+        handleClaimDm,
+        nowMs: h.nowMs,
+        logger: h.logger,
+      });
+
+      await wizardWithClaim.handleDirectMessage(makeDmEvent(OWNER_ID, '!pubg claim guild-777', 'dm-claim'));
+      expect(handleClaimDm).toHaveBeenCalledWith(OWNER_ID, 'guild-777');
+      expect(h.restClient.sendDirectMessage).toHaveBeenCalledWith(
+        'dm-claim',
+        'issued for user-owner / guild-777',
+        { type: 9 },
+      );
+    });
+
+    it('hydrates existing shared_trial/large record on !pubg setup update, cleanly switches from shared pool to BYOK key, and honors dynamic isInviteCodeRequired callback', async () => {
+      const h = createHarness({
+        config: { sharedPubgPoolAvailable: true },
+      });
+      h.channelStore.insertChannel({
+        channelId: CHANNEL_ID,
+        guildId: GUILD_ID,
+        channelName: '体验大群',
+        ownerKookId: OWNER_ID,
+        adminKookIds: [OWNER_ID],
+        tier: 'shared_trial',
+        sizeTier: 'large',
+        dailySummaryEnabled: false,
+        useSharedPubgPool: true,
+        sharedPubgKeyId: 'sk-pool-1',
+        useDefaultPubgKey: false,
+        pubgApiKey: null,
+        pollIntervalSec: 300,
+      });
+
+      // Open update menu via !pubg setup (not !pubg config) to verify hydration
+      await h.wizard.handleSetupCommand(makeSetupEvent({ author_id: OWNER_ID }));
+      const cmSid = extractButtonValues(h.lastDmContent())[0]!.split(':')[1]!;
+
+      // Switch PUBG key step -> must show shared_pool button for hydrated shared_trial channel
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${cmSid}:cm:pubg`));
+      const s1Buttons = extractButtonValues(h.lastDmContent());
+      expect(s1Buttons.some((v) => v.endsWith(':s1:shared_pool'))).toBe(true);
+
+      // Provide a BYOK PUBG key -> must clear useSharedPubgPool & sharedPubgKeyId without throwing
+      await h.wizard.handleDirectMessage(makeDmEvent(OWNER_ID, TEST_PUBG_KEY));
+      const updated = h.channelStore.findByChannelId(CHANNEL_ID)!;
+      expect(updated.useSharedPubgPool).toBe(false);
+      expect(updated.sharedPubgKeyId).toBeNull();
+      expect(updated.pubgApiKey).toBe(TEST_PUBG_KEY);
+
+      // Re-open !pubg setup and open size step -> must reflect hydrated 'large'
+      await h.wizard.handleSetupCommand(makeSetupEvent({ author_id: OWNER_ID }));
+      const cmSid2 = extractButtonValues(h.lastDmContent())[0]!.split(':')[1]!;
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${cmSid2}:cm:size`));
+      expect(h.lastDmContent()).toContain('large');
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${cmSid2}:sz:cancel`));
+
+      // Poll step via !pubg setup must hydrate shared_trial (hide 120s button)
+      await h.wizard.handleSetupCommand(makeSetupEvent({ author_id: OWNER_ID }));
+      const cmSid3 = extractButtonValues(h.lastDmContent())[0]!.split(':')[1]!;
+      await h.wizard.handleButtonClick(makeButtonClickEvent(OWNER_ID, `w:${cmSid3}:cm:poll`));
+      expect(extractButtonValues(h.lastDmContent()).some((v) => v.endsWith(':s3:120'))).toBe(false);
+
+      // Dynamic isInviteCodeRequired overrides static config.inviteCodeRequired
+      let requiredFlag = false;
+      const dynH = createHarness({ config: { inviteCodeRequired: true } });
+      const dynWizard = new OnboardingWizard({
+        db: dynH.db,
+        restClient: dynH.restClient,
+        channelStore: dynH.channelStore,
+        inviteCodeStore: dynH.inviteCodeStore,
+        channelManager: dynH.channelManager,
+        config: {
+          selfServeOnboardingEnabled: true,
+          inviteCodeRequired: true,
+          hasMasterKey: true,
+          superAdminKookIds: [SUPER_ADMIN_ID],
+          dynamicAllowDefaultPubgKey: false,
+          dynamicAllowDefaultLlm: false,
+          defaults: {
+            pubgPlatform: 'steam',
+            interactionMode: 'interactive',
+            pubgRateLimitRpm: 10,
+            pollIntervalSec: 120,
+            pollSchedule: [],
+            pollActiveIdleMinutes: 26,
+            maxMatchAgeMinutes: 60,
+            includeIbr: true,
+            includeArcade: false,
+            includeCustom: false,
+            dailySummaryEnabled: true,
+            timezone: 'Asia/Shanghai',
+          },
+          minPollIntervalSec: 30,
+        },
+        isInviteCodeRequired: () => requiredFlag,
+        nowMs: dynH.nowMs,
+        logger: dynH.logger,
+      });
+
+      // Flag=false skips step s0 straight to s1
+      await dynWizard.handleSetupCommand(makeSetupEvent({ author_id: OWNER_ID }));
+      expect(extractButtonValues(dynH.lastDmContent())[0]).toContain(':s1:');
+
+      // Flag toggled to true requires step s0
+      requiredFlag = true;
+      await dynWizard.handleSetupCommand(makeSetupEvent({ author_id: OWNER_ID }));
+      expect(extractButtonValues(dynH.lastDmContent())[0]).toContain(':s0:');
     });
   });
 });

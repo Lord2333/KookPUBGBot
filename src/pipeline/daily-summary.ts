@@ -9,22 +9,69 @@ import type { KookRestClient } from '../kook/rest-client.js';
 import type { DailySummaryCardViewModel } from '../render/daily-card-html.js';
 import type { PlaywrightCardRenderer } from '../render/card-renderer.js';
 import {
+  DEFAULT_GAMING_DAY_RESET_HOUR,
   getGamingDateKey,
   type DailyMatchPlayerRecord,
   type DailyStatsStore,
 } from '../storage/daily-stats-store.js';
+import type {
+  DailySummaryPushRecord,
+  DailySummaryPushScope,
+  DailySummaryPushStore,
+  DailySummaryPushTriggerType,
+} from '../storage/daily-summary-push-store.js';
+import {
+  clusterDailySquadGroups,
+  formatPlayerShortName,
+  type DailySquadGroup,
+} from './daily-squad-grouper.js';
 import type { PipelineLogger } from './match-processor.js';
+
+export const DEFAULT_POLL_ACTIVE_IDLE_MINUTES = 26;
+export const DEFAULT_STALE_GROUP_MAX_AGE_MS = 6 * 3_600_000;
+export const DEFAULT_RECENT_URL_REUSE_MS = 10 * 60_000;
+
+export type DailySummaryRequestedScope = DailySummaryPushScope | 'auto';
+
+export type PushDailySummaryStatus =
+  | 'sent'
+  | 'no_matches'
+  | 'already_summarized'
+  | 'ambiguous_groups'
+  | 'skipped_disabled'
+  | 'skipped_paused'
+  | 'skipped_quota'
+  | 'skipped_stale';
+
+export interface DailySquadGroupOption {
+  groupKey: string;
+  label: string;
+  matchCount: number;
+  coreAccountIds: string[];
+  allAccountIds: string[];
+  lastMatchFinishedAtMs: number;
+}
 
 export interface DailySummaryServiceOptions {
   dailyStatsStore: Pick<
     DailyStatsStore,
     'listByGamingDate' | 'hasUnsummarizedMatches' | 'markDailySummarySent'
   >;
+  dailySummaryPushStore?: Pick<
+    DailySummaryPushStore,
+    'recordPush' | 'listByGamingDate' | 'findRecentMatchingUrl'
+  >;
   reviewProvider: DailySummaryReviewProvider;
   cardRenderer: Pick<PlaywrightCardRenderer, 'renderDailySummary'>;
   kookClient: Pick<KookRestClient, 'uploadAsset' | 'sendChannelImage'>;
   kookChannelId: string;
   timezone: string;
+  pollActiveIdleMinutes?: number;
+  staleGroupMaxAgeMs?: number;
+  recentUrlReuseMs?: number;
+  matchStore?: { isAutoPushPaused(): boolean };
+  dailySummaryEnabled?: boolean | (() => boolean);
+  canAutoPush?: () => boolean;
   logger?: PipelineLogger;
   nowMs?: () => number;
 }
@@ -36,14 +83,49 @@ export interface PushDailySummaryOptions {
   gamingDate?: string;
   /** Bypass unsummarized watermark deduplication (used by manual `!pubg today`). */
   force?: boolean;
+  /** Target scope. `'auto'` resolves squad/solo from `targetAccountId` or single-group day. */
+  scope?: DailySummaryRequestedScope;
+  /** Target player accountId (used by `scope: 'auto'`, `'group'`, or `'solo'`). */
+  targetAccountId?: string;
+  /** Explicit groupKey when targeting a specific squad group. */
+  groupKey?: string;
+  /** Trigger source recorded in `daily_summary_pushes`. */
+  triggerType?: DailySummaryPushTriggerType;
+  /** KOOK message id to reply to (enables KOOK 5-minute reply discount). */
+  replyMsgId?: string;
+  /** Explicit render queue priority override. */
+  priority?: 'high' | 'normal';
 }
 
 export interface PushDailySummaryResult {
   sent: boolean;
+  status: PushDailySummaryStatus;
   gamingDate: string;
   matchCount: number;
   playerCount: number;
-  skippedReason?: 'no_matches' | 'already_summarized';
+  scope?: DailySummaryPushScope;
+  groupKey?: string;
+  groupLabel?: string;
+  reusedAssetUrl?: boolean;
+  groups?: DailySquadGroupOption[];
+  skippedReason?:
+    | 'no_matches'
+    | 'already_summarized'
+    | 'ambiguous_groups'
+    | 'disabled'
+    | 'paused'
+    | 'quota'
+    | 'stale';
+}
+
+export interface CheckIdleGroupsResult {
+  checkedDates: string[];
+  pushedGroups: Array<{ gamingDate: string; groupKey: string; matchCount: number }>;
+  skippedGroups: Array<{
+    gamingDate: string;
+    groupKey: string;
+    reason: 'not_idle' | 'stale' | 'already_covered' | 'disabled' | 'paused' | 'quota';
+  }>;
 }
 
 export interface AggregatedDailyData {
@@ -71,6 +153,90 @@ function round1(value: number): number {
 
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
+}
+
+function normalizeMatchIds(ids: readonly string[]): string[] {
+  const unique = new Set<string>();
+  for (const id of ids) {
+    if (id.length > 0) {
+      unique.add(id);
+    }
+  }
+  return Array.from(unique).sort();
+}
+
+function collectMatchIds(records: readonly DailyMatchPlayerRecord[]): string[] {
+  return normalizeMatchIds(records.map((r) => r.matchId));
+}
+
+function countUniquePlayers(records: readonly DailyMatchPlayerRecord[]): number {
+  return new Set(records.map((r) => r.accountId)).size;
+}
+
+function isMatchIdSubset(subset: readonly string[], superset: readonly string[]): boolean {
+  if (subset.length === 0) {
+    return false;
+  }
+  const set = new Set(superset);
+  for (const id of subset) {
+    if (!set.has(id)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Checks whether a valid squad group's matchIds are already completely covered by prior pushes.
+ * A `scope === 'all'` push only suppresses a squad group when the day has exactly 1 valid squad
+ * group, so multi-group overviews never silence an individual squad's dedicated report.
+ */
+export function isSquadGroupCoveredByPushes(
+  group: Pick<DailySquadGroup, 'groupKey' | 'matchIds'>,
+  totalValidSquadGroups: number,
+  pushes: readonly DailySummaryPushRecord[],
+): boolean {
+  for (const pushed of pushes) {
+    if (pushed.scope === 'group' && pushed.groupKey === group.groupKey) {
+      if (isMatchIdSubset(group.matchIds, pushed.coveredMatchIds)) {
+        return true;
+      }
+    } else if (pushed.scope === 'all' && totalValidSquadGroups === 1) {
+      if (isMatchIdSubset(group.matchIds, pushed.coveredMatchIds)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function toGroupOptions(groups: readonly DailySquadGroup[]): DailySquadGroupOption[] {
+  return groups.map((g) => ({
+    groupKey: g.groupKey,
+    label: g.label,
+    matchCount: g.matchIds.length,
+    coreAccountIds: g.coreAccountIds,
+    allAccountIds: g.allAccountIds,
+    lastMatchFinishedAtMs: g.lastMatchFinishedAtMs,
+  }));
+}
+
+function pickLatestGroup(groups: readonly DailySquadGroup[]): DailySquadGroup | null {
+  if (groups.length === 0) {
+    return null;
+  }
+  let best = groups[0]!;
+  for (let i = 1; i < groups.length; i += 1) {
+    const candidate = groups[i]!;
+    if (
+      candidate.lastMatchFinishedAtMs > best.lastMatchFinishedAtMs ||
+      (candidate.lastMatchFinishedAtMs === best.lastMatchFinishedAtMs &&
+        candidate.groupKey.localeCompare(best.groupKey) < 0)
+    ) {
+      best = candidate;
+    }
+  }
+  return best;
 }
 
 function extractLocalClockParts(
@@ -194,7 +360,6 @@ export function aggregateDailyRecords(
       anyTelemetryDegraded = true;
     }
 
-    // Match digest
     const existingMatch = matchesById.get(r.matchId);
     if (!existingMatch) {
       matchesById.set(r.matchId, {
@@ -223,7 +388,6 @@ export function aggregateDailyRecords(
       existingMatch.telemetryDegraded = existingMatch.telemetryDegraded || r.telemetryDegraded;
     }
 
-    // Player stats
     let player = playersById.get(r.accountId);
     if (!player) {
       player = {
@@ -261,7 +425,6 @@ export function aggregateDailyRecords(
       };
       playersById.set(r.accountId, player);
     } else {
-      // Records arrive sorted oldest -> newest so latest names/aliases win
       if (r.pubgName) {
         player.pubgName = r.pubgName;
       }
@@ -417,37 +580,240 @@ export function aggregateDailyRecords(
   };
 }
 
+interface InFlightFlight {
+  coveredKey: string;
+  promise: Promise<PushDailySummaryResult>;
+}
+
+interface ResolvedPushTarget {
+  scope: DailySummaryPushScope;
+  groupKey: string;
+  groupLabel?: string;
+  targetRecords: DailyMatchPlayerRecord[];
+  totalValidSquadGroups: number;
+  allowLegacyWatermarkWrite: boolean;
+}
+
 export class DailySummaryService {
   private readonly dailyStatsStore: DailySummaryServiceOptions['dailyStatsStore'];
+  private readonly dailySummaryPushStore?: DailySummaryServiceOptions['dailySummaryPushStore'];
   private readonly reviewProvider: DailySummaryReviewProvider;
   private readonly cardRenderer: DailySummaryServiceOptions['cardRenderer'];
   private readonly kookClient: DailySummaryServiceOptions['kookClient'];
   private readonly kookChannelId: string;
   private readonly timezone: string;
+  private readonly pollActiveIdleMinutes: number;
+  private readonly staleGroupMaxAgeMs: number;
+  private readonly recentUrlReuseMs: number;
+  private readonly matchStore?: { isAutoPushPaused(): boolean };
+  private readonly dailySummaryEnabled: boolean | (() => boolean);
+  private readonly canAutoPush?: () => boolean;
   private readonly logger: PipelineLogger;
   private readonly nowMs: () => number;
 
+  private readonly inFlightByGroup = new Map<string, InFlightFlight>();
+
   constructor(options: DailySummaryServiceOptions) {
     this.dailyStatsStore = options.dailyStatsStore;
+    this.dailySummaryPushStore = options.dailySummaryPushStore;
     this.reviewProvider = options.reviewProvider;
     this.cardRenderer = options.cardRenderer;
     this.kookClient = options.kookClient;
     this.kookChannelId = options.kookChannelId;
     this.timezone = options.timezone;
+    this.pollActiveIdleMinutes =
+      options.pollActiveIdleMinutes !== undefined &&
+      Number.isFinite(options.pollActiveIdleMinutes) &&
+      options.pollActiveIdleMinutes > 0
+        ? options.pollActiveIdleMinutes
+        : DEFAULT_POLL_ACTIVE_IDLE_MINUTES;
+    this.staleGroupMaxAgeMs =
+      options.staleGroupMaxAgeMs !== undefined &&
+      Number.isFinite(options.staleGroupMaxAgeMs) &&
+      options.staleGroupMaxAgeMs > 0
+        ? options.staleGroupMaxAgeMs
+        : DEFAULT_STALE_GROUP_MAX_AGE_MS;
+    this.recentUrlReuseMs =
+      options.recentUrlReuseMs !== undefined &&
+      Number.isFinite(options.recentUrlReuseMs) &&
+      options.recentUrlReuseMs >= 0
+        ? options.recentUrlReuseMs
+        : DEFAULT_RECENT_URL_REUSE_MS;
+    this.matchStore = options.matchStore;
+    this.dailySummaryEnabled = options.dailySummaryEnabled ?? true;
+    this.canAutoPush = options.canAutoPush;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  private isDailySummaryEnabled(): boolean {
+    return typeof this.dailySummaryEnabled === 'function'
+      ? this.dailySummaryEnabled()
+      : this.dailySummaryEnabled;
+  }
+
+  private getCandidateGamingDates(nowMs: number): string[] {
+    const idleMs = this.pollActiveIdleMinutes * 60_000;
+    const prevDate = getGamingDateKey(nowMs - idleMs, this.timezone, DEFAULT_GAMING_DAY_RESET_HOUR);
+    const currDate = getGamingDateKey(nowMs, this.timezone, DEFAULT_GAMING_DAY_RESET_HOUR);
+    return prevDate === currDate ? [currDate] : [prevDate, currDate];
+  }
+
+  /**
+   * Returns the count of non-stale valid squad groups across the active gaming-day window.
+   */
+  getActiveGroupCount(nowMsOverride?: number): number {
+    const nowMs = nowMsOverride ?? this.nowMs();
+    const candidateDates = this.getCandidateGamingDates(nowMs);
+    const activeKeys = new Set<string>();
+
+    for (const gamingDate of candidateDates) {
+      const records = this.dailyStatsStore.listByGamingDate(gamingDate);
+      if (records.length === 0) {
+        continue;
+      }
+      const { squadGroups } = clusterDailySquadGroups(records);
+      for (const group of squadGroups) {
+        if (nowMs - group.lastMatchFinishedAtMs <= this.staleGroupMaxAgeMs) {
+          activeKeys.add(`${gamingDate}:${group.groupKey}`);
+        }
+      }
+    }
+
+    return activeKeys.size;
+  }
+
+  /**
+   * Scans candidate gaming dates (crossing 06:00 rollover when needed) and independently
+   * triggers idle daily summary cards for each valid squad group that has been idle for
+   * at least `pollActiveIdleMinutes` and is not stale (> `staleGroupMaxAgeMs`).
+   */
+  async checkIdleGroupsAndPush(nowMsOverride?: number): Promise<CheckIdleGroupsResult> {
+    const nowMs = nowMsOverride ?? this.nowMs();
+    const idleMs = this.pollActiveIdleMinutes * 60_000;
+    const checkedDates = this.getCandidateGamingDates(nowMs);
+
+    const result: CheckIdleGroupsResult = {
+      checkedDates,
+      pushedGroups: [],
+      skippedGroups: [],
+    };
+
+    for (const gamingDate of checkedDates) {
+      const records = this.dailyStatsStore.listByGamingDate(gamingDate);
+      if (records.length === 0) {
+        continue;
+      }
+
+      const { squadGroups } = clusterDailySquadGroups(records);
+      const totalValidSquadGroups = squadGroups.length;
+      if (totalValidSquadGroups === 0) {
+        continue;
+      }
+
+      for (const group of squadGroups) {
+        const ageMs = nowMs - group.lastMatchFinishedAtMs;
+        if (ageMs > this.staleGroupMaxAgeMs) {
+          result.skippedGroups.push({ gamingDate, groupKey: group.groupKey, reason: 'stale' });
+          continue;
+        }
+        if (ageMs < idleMs) {
+          result.skippedGroups.push({ gamingDate, groupKey: group.groupKey, reason: 'not_idle' });
+          continue;
+        }
+
+        // Watermark pre-check before touching gates / LLM / renderer
+        if (this.dailySummaryPushStore) {
+          const pushed = this.dailySummaryPushStore.listByGamingDate(
+            this.kookChannelId,
+            gamingDate,
+          );
+          if (isSquadGroupCoveredByPushes(group, totalValidSquadGroups, pushed)) {
+            result.skippedGroups.push({
+              gamingDate,
+              groupKey: group.groupKey,
+              reason: 'already_covered',
+            });
+            continue;
+          }
+        } else if (!this.dailyStatsStore.hasUnsummarizedMatches(gamingDate)) {
+          result.skippedGroups.push({
+            gamingDate,
+            groupKey: group.groupKey,
+            reason: 'already_covered',
+          });
+          continue;
+        }
+
+        if (!this.isDailySummaryEnabled()) {
+          result.skippedGroups.push({ gamingDate, groupKey: group.groupKey, reason: 'disabled' });
+          continue;
+        }
+        if (this.matchStore?.isAutoPushPaused()) {
+          result.skippedGroups.push({ gamingDate, groupKey: group.groupKey, reason: 'paused' });
+          continue;
+        }
+        if (this.canAutoPush && !this.canAutoPush()) {
+          result.skippedGroups.push({ gamingDate, groupKey: group.groupKey, reason: 'quota' });
+          continue;
+        }
+
+        try {
+          const pushRes = await this.pushResolvedTarget({
+            gamingDate,
+            target: {
+              scope: 'group',
+              groupKey: group.groupKey,
+              groupLabel: group.label,
+              targetRecords: group.records,
+              totalValidSquadGroups,
+              allowLegacyWatermarkWrite: false,
+            },
+            force: false,
+            triggerType: 'auto_idle',
+            priority: 'normal',
+            matchIdsOverride: group.matchIds,
+          });
+          if (pushRes.sent) {
+            result.pushedGroups.push({
+              gamingDate,
+              groupKey: group.groupKey,
+              matchCount: pushRes.matchCount,
+            });
+          } else if (pushRes.skippedReason === 'already_summarized') {
+            result.skippedGroups.push({
+              gamingDate,
+              groupKey: group.groupKey,
+              reason: 'already_covered',
+            });
+          }
+        } catch (err) {
+          this.logger.error(
+            { gamingDate, groupKey: group.groupKey, err: formatError(err) },
+            'Failed to push idle squad group daily summary',
+          );
+        }
+      }
+    }
+
+    return result;
   }
 
   async pushDailySummary(options?: PushDailySummaryOptions): Promise<PushDailySummaryResult> {
     const force = options?.force === true;
     const gamingDate =
       options?.gamingDate ??
-      getGamingDateKey(options?.referenceMs ?? this.nowMs(), this.timezone);
+      getGamingDateKey(
+        options?.referenceMs ?? this.nowMs(),
+        this.timezone,
+        DEFAULT_GAMING_DAY_RESET_HOUR,
+      );
 
     const records = this.dailyStatsStore.listByGamingDate(gamingDate);
     if (records.length === 0) {
       return {
         sent: false,
+        status: 'no_matches',
         gamingDate,
         matchCount: 0,
         playerCount: 0,
@@ -455,21 +821,399 @@ export class DailySummaryService {
       };
     }
 
-    if (!force && !this.dailyStatsStore.hasUnsummarizedMatches(gamingDate)) {
-      this.logger.debug(
-        { gamingDate },
-        'Daily battle summary already sent for latest match; skipping duplicate',
-      );
-      return {
-        sent: false,
-        gamingDate,
-        matchCount: 0,
-        playerCount: 0,
-        skippedReason: 'already_summarized',
+    const requestedScope: DailySummaryRequestedScope =
+      options?.scope ??
+      (this.dailySummaryPushStore && options?.targetAccountId ? 'auto' : 'all');
+
+    let resolved: ResolvedPushTarget;
+    if (requestedScope === 'all') {
+      resolved = {
+        scope: 'all',
+        groupKey: 'all',
+        ...(options?.scope === 'all' ? { groupLabel: '全频道今日总览' } : {}),
+        targetRecords: records,
+        totalValidSquadGroups: 0,
+        allowLegacyWatermarkWrite: true,
       };
+    } else {
+      const grouping = clusterDailySquadGroups(records);
+      const totalValidSquadGroups = grouping.squadGroups.length;
+
+      if (requestedScope === 'solo') {
+        const targetAccountId = options?.targetAccountId;
+        if (!targetAccountId) {
+          return {
+            sent: false,
+            status: 'no_matches',
+            gamingDate,
+            matchCount: 0,
+            playerCount: 0,
+            skippedReason: 'no_matches',
+          };
+        }
+        const playerRecords = records.filter((r) => r.accountId === targetAccountId);
+        if (playerRecords.length === 0) {
+          return {
+            sent: false,
+            status: 'no_matches',
+            gamingDate,
+            matchCount: 0,
+            playerCount: 0,
+            skippedReason: 'no_matches',
+          };
+        }
+        const latestRec = playerRecords[playerRecords.length - 1]!;
+        resolved = {
+          scope: 'solo',
+          groupKey: `solo:${targetAccountId}`,
+          groupLabel: `个人今日战况 · ${formatPlayerShortName(latestRec)}`,
+          targetRecords: playerRecords,
+          totalValidSquadGroups,
+          allowLegacyWatermarkWrite: false,
+        };
+      } else if (requestedScope === 'group') {
+        let group: DailySquadGroup | null = null;
+        if (options?.groupKey) {
+          group = pickLatestGroup(
+            grouping.squadGroups.filter((g) => g.groupKey === options.groupKey),
+          );
+        } else if (options?.targetAccountId) {
+          group = pickLatestGroup(
+            grouping.squadGroups.filter((g) => g.allAccountIds.includes(options.targetAccountId!)),
+          );
+        } else if (grouping.squadGroups.length === 1) {
+          group = grouping.squadGroups[0]!;
+        } else if (grouping.squadGroups.length >= 2) {
+          return {
+            sent: false,
+            status: 'ambiguous_groups',
+            gamingDate,
+            matchCount: 0,
+            playerCount: 0,
+            groups: toGroupOptions(grouping.squadGroups),
+            skippedReason: 'ambiguous_groups',
+          };
+        }
+
+        if (!group) {
+          return {
+            sent: false,
+            status: 'no_matches',
+            gamingDate,
+            matchCount: 0,
+            playerCount: 0,
+            skippedReason: 'no_matches',
+          };
+        }
+
+        resolved = {
+          scope: 'group',
+          groupKey: group.groupKey,
+          groupLabel: group.label,
+          targetRecords: group.records,
+          totalValidSquadGroups,
+          allowLegacyWatermarkWrite: false,
+        };
+      } else {
+        // requestedScope === 'auto'
+        const targetAccountId = options?.targetAccountId;
+        if (targetAccountId) {
+          const matchedGroup = pickLatestGroup(
+            grouping.squadGroups.filter((g) => g.allAccountIds.includes(targetAccountId)),
+          );
+          if (matchedGroup) {
+            resolved = {
+              scope: 'group',
+              groupKey: matchedGroup.groupKey,
+              groupLabel: matchedGroup.label,
+              targetRecords: matchedGroup.records,
+              totalValidSquadGroups,
+              allowLegacyWatermarkWrite: false,
+            };
+          } else {
+            const matchedSolo = grouping.soloPlayers.find((s) => s.accountId === targetAccountId);
+            if (matchedSolo) {
+              const latestRec = matchedSolo.records[matchedSolo.records.length - 1]!;
+              resolved = {
+                scope: 'solo',
+                groupKey: `solo:${matchedSolo.accountId}`,
+                groupLabel: `个人今日战况 · ${formatPlayerShortName(latestRec)}`,
+                targetRecords: matchedSolo.records,
+                totalValidSquadGroups,
+                allowLegacyWatermarkWrite: false,
+              };
+            } else {
+              // Target did not play today: fall back to channel's single group or ambiguous list
+              const fallback = this.resolveChannelDefaultTarget(grouping, records, gamingDate);
+              if (!fallback.ok) {
+                return fallback.result;
+              }
+              resolved = fallback.target;
+            }
+          }
+        } else {
+          const fallback = this.resolveChannelDefaultTarget(grouping, records, gamingDate);
+          if (!fallback.ok) {
+            return fallback.result;
+          }
+          resolved = fallback.target;
+        }
+      }
     }
 
-    const aggregated = aggregateDailyRecords(records, gamingDate, this.timezone);
+    const triggerType: DailySummaryPushTriggerType =
+      options?.triggerType ?? (force ? 'manual_today' : 'auto_idle');
+    const priority: 'high' | 'normal' = options?.priority ?? (force ? 'high' : 'normal');
+
+    return this.pushResolvedTarget({
+      gamingDate,
+      target: resolved,
+      force,
+      triggerType,
+      priority,
+      ...(options?.replyMsgId ? { replyMsgId: options.replyMsgId } : {}),
+    });
+  }
+
+  private resolveChannelDefaultTarget(
+    grouping: ReturnType<typeof clusterDailySquadGroups>,
+    allRecords: readonly DailyMatchPlayerRecord[],
+    gamingDate: string,
+  ):
+    | { ok: true; target: ResolvedPushTarget }
+    | { ok: false; result: PushDailySummaryResult } {
+    if (grouping.squadGroups.length === 1) {
+      const only = grouping.squadGroups[0]!;
+      return {
+        ok: true,
+        target: {
+          scope: 'group',
+          groupKey: only.groupKey,
+          groupLabel: only.label,
+          targetRecords: only.records,
+          totalValidSquadGroups: 1,
+          allowLegacyWatermarkWrite: false,
+        },
+      };
+    }
+    if (grouping.squadGroups.length >= 2) {
+      return {
+        ok: false,
+        result: {
+          sent: false,
+          status: 'ambiguous_groups',
+          gamingDate,
+          matchCount: 0,
+          playerCount: 0,
+          groups: toGroupOptions(grouping.squadGroups),
+          skippedReason: 'ambiguous_groups',
+        },
+      };
+    }
+    if (grouping.soloPlayers.length === 1) {
+      const solo = grouping.soloPlayers[0]!;
+      const latestRec = solo.records[solo.records.length - 1]!;
+      return {
+        ok: true,
+        target: {
+          scope: 'solo',
+          groupKey: `solo:${solo.accountId}`,
+          groupLabel: `个人今日战况 · ${formatPlayerShortName(latestRec)}`,
+          targetRecords: solo.records,
+          totalValidSquadGroups: 0,
+          allowLegacyWatermarkWrite: false,
+        },
+      };
+    }
+    return {
+      ok: true,
+      target: {
+        scope: 'all',
+        groupKey: 'all',
+        groupLabel: '全频道今日总览',
+        targetRecords: [...allRecords],
+        totalValidSquadGroups: 0,
+        allowLegacyWatermarkWrite: true,
+      },
+    };
+  }
+
+  private async sendImage(assetUrl: string, replyMsgId?: string): Promise<void> {
+    if (replyMsgId) {
+      await this.kookClient.sendChannelImage(this.kookChannelId, assetUrl, { replyMsgId });
+      return;
+    }
+    await this.kookClient.sendChannelImage(this.kookChannelId, assetUrl);
+  }
+
+  private async pushResolvedTarget(params: {
+    gamingDate: string;
+    target: ResolvedPushTarget;
+    force: boolean;
+    triggerType: DailySummaryPushTriggerType;
+    priority: 'high' | 'normal';
+    replyMsgId?: string;
+    matchIdsOverride?: readonly string[];
+  }): Promise<PushDailySummaryResult> {
+    const { gamingDate, target, force, triggerType, priority, replyMsgId } = params;
+    const coveredMatchIds = params.matchIdsOverride
+      ? normalizeMatchIds(params.matchIdsOverride)
+      : collectMatchIds(target.targetRecords);
+    const coveredKey = coveredMatchIds.join(',');
+    const lockKey = `${gamingDate}:${target.groupKey}`;
+
+    while (true) {
+      const existing = this.inFlightByGroup.get(lockKey);
+      if (!existing) {
+        break;
+      }
+
+      if (existing.coveredKey === coveredKey) {
+        const outcome = await existing.promise.then(
+          (res) => ({ ok: true as const, res }),
+          (err: unknown) => ({ ok: false as const, err }),
+        );
+        if (!outcome.ok) {
+          throw outcome.err;
+        }
+        if (force) {
+          if (outcome.res.sent) {
+            return outcome.res;
+          }
+          continue;
+        }
+        if (outcome.res.sent) {
+          return {
+            sent: false,
+            status: 'already_summarized',
+            gamingDate,
+            matchCount: coveredMatchIds.length,
+            playerCount: countUniquePlayers(target.targetRecords),
+            scope: target.scope,
+            groupKey: target.groupKey,
+            ...(target.groupLabel ? { groupLabel: target.groupLabel } : {}),
+            skippedReason: 'already_summarized',
+          };
+        }
+        return outcome.res;
+      }
+
+      // Different matchIds in flight for the same groupKey: wait for it to finish, then proceed
+      await existing.promise.catch(() => undefined);
+    }
+
+    const rawPromise = this.executeLockedPush({
+      gamingDate,
+      target,
+      coveredMatchIds,
+      force,
+      triggerType,
+      priority,
+      ...(replyMsgId ? { replyMsgId } : {}),
+    });
+    const runPromise = rawPromise.finally(() => {
+      if (this.inFlightByGroup.get(lockKey)?.promise === runPromise) {
+        this.inFlightByGroup.delete(lockKey);
+      }
+    });
+
+    this.inFlightByGroup.set(lockKey, { coveredKey, promise: runPromise });
+    return await runPromise;
+  }
+
+  private async executeLockedPush(params: {
+    gamingDate: string;
+    target: ResolvedPushTarget;
+    coveredMatchIds: string[];
+    force: boolean;
+    triggerType: DailySummaryPushTriggerType;
+    priority: 'high' | 'normal';
+    replyMsgId?: string;
+  }): Promise<PushDailySummaryResult> {
+    const { gamingDate, target, coveredMatchIds, force, triggerType, priority, replyMsgId } =
+      params;
+
+    // Watermark deduplication (for non-force auto pushes)
+    if (!force) {
+      if (target.scope === 'group' && this.dailySummaryPushStore) {
+        const pushes = this.dailySummaryPushStore.listByGamingDate(this.kookChannelId, gamingDate);
+        if (
+          isSquadGroupCoveredByPushes(
+            { groupKey: target.groupKey, matchIds: coveredMatchIds },
+            target.totalValidSquadGroups,
+            pushes,
+          )
+        ) {
+          this.logger.debug(
+            { gamingDate, groupKey: target.groupKey },
+            'Squad group daily summary already covered by prior push; skipping duplicate',
+          );
+          return {
+            sent: false,
+            status: 'already_summarized',
+            gamingDate,
+            matchCount: 0,
+            playerCount: 0,
+            scope: target.scope,
+            groupKey: target.groupKey,
+            ...(target.groupLabel ? { groupLabel: target.groupLabel } : {}),
+            skippedReason: 'already_summarized',
+          };
+        }
+      } else if (!this.dailyStatsStore.hasUnsummarizedMatches(gamingDate)) {
+        this.logger.debug(
+          { gamingDate },
+          'Daily battle summary already sent for latest match; skipping duplicate',
+        );
+        return {
+          sent: false,
+          status: 'already_summarized',
+          gamingDate,
+          matchCount: 0,
+          playerCount: 0,
+          skippedReason: 'already_summarized',
+        };
+      }
+    }
+
+    // 10-minute KOOK asset URL reuse on forced/manual requests for identical match set
+    if (force && this.dailySummaryPushStore && this.recentUrlReuseMs > 0) {
+      const cachedUrl = this.dailySummaryPushStore.findRecentMatchingUrl(
+        this.kookChannelId,
+        gamingDate,
+        target.scope,
+        target.groupKey,
+        coveredMatchIds,
+        this.recentUrlReuseMs,
+        this.nowMs(),
+      );
+      if (cachedUrl) {
+        await this.sendImage(cachedUrl, replyMsgId);
+        this.logger.info(
+          {
+            gamingDate,
+            scope: target.scope,
+            groupKey: target.groupKey,
+            matchCount: coveredMatchIds.length,
+            reusedAssetUrl: true,
+          },
+          'Reused recent KOOK asset URL for daily summary',
+        );
+        return {
+          sent: true,
+          status: 'sent',
+          gamingDate,
+          matchCount: coveredMatchIds.length,
+          playerCount: countUniquePlayers(target.targetRecords),
+          scope: target.scope,
+          groupKey: target.groupKey,
+          ...(target.groupLabel ? { groupLabel: target.groupLabel } : {}),
+          reusedAssetUrl: true,
+        };
+      }
+    }
+
+    const aggregated = aggregateDailyRecords(target.targetRecords, gamingDate, this.timezone);
     const { context, sessionRangeText, latestFinishedAtMs } = aggregated;
 
     let reviewResult: DailySummaryReviewResult = {
@@ -499,35 +1243,68 @@ export class DailySummaryService {
       overallHeadline: reviewResult.overallHeadline,
       reviews: reviewResult.playerReviews,
       anyTelemetryDegraded: context.anyTelemetryDegraded,
+      ...(target.groupLabel ? { groupLabel: target.groupLabel } : {}),
     };
 
     const png = await this.cardRenderer.renderDailySummary(viewModel, {
-      priority: force ? 'high' : 'normal',
+      priority,
       channelId: this.kookChannelId,
     });
     const safeDate = gamingDate.replace(/[^0-9-]/g, '');
     const filename = `pubg-daily-summary-${safeDate || 'today'}.png`;
     const assetUrl = await this.kookClient.uploadAsset(png, filename);
-    await this.kookClient.sendChannelImage(this.kookChannelId, assetUrl);
+    await this.sendImage(assetUrl, replyMsgId);
 
-    if (!force && latestFinishedAtMs > 0) {
+    // Record group-level push watermark for both auto and manual triggers so 26m idle never double-pushes
+    if (this.dailySummaryPushStore) {
+      this.dailySummaryPushStore.recordPush({
+        channelId: this.kookChannelId,
+        gamingDate,
+        scope: target.scope,
+        groupKey: target.groupKey,
+        coveredMatchIds,
+        latestFinishedAtMs,
+        uploadedAssetUrl: assetUrl,
+        triggerType,
+      });
+    }
+
+    // Preserve legacy whole-channel watermark for callers without DailySummaryPushStore or `scope === 'all'`
+    if (target.allowLegacyWatermarkWrite && latestFinishedAtMs > 0) {
       this.dailyStatsStore.markDailySummarySent(gamingDate, latestFinishedAtMs);
     }
 
     this.logger.info(
       {
         gamingDate,
+        scope: target.scope,
+        groupKey: target.groupKey,
         matchCount: context.totalMatches,
         playerCount: context.players.length,
         totalWins: context.totalWins,
         reviewProvider: reviewResult.provider,
+        triggerType,
         force,
       },
       'Pushed daily battle summary image to KOOK channel',
     );
 
+    if (this.dailySummaryPushStore || target.groupLabel) {
+      return {
+        sent: true,
+        status: 'sent',
+        gamingDate,
+        matchCount: context.totalMatches,
+        playerCount: context.players.length,
+        scope: target.scope,
+        groupKey: target.groupKey,
+        ...(target.groupLabel ? { groupLabel: target.groupLabel } : {}),
+      };
+    }
+
     return {
       sent: true,
+      status: 'sent',
       gamingDate,
       matchCount: context.totalMatches,
       playerCount: context.players.length,

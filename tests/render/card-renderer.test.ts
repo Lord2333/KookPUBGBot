@@ -1291,6 +1291,605 @@ describe('PlaywrightCardRenderer (Phase 5 multi-channel queue & hardening)', () 
   });
 });
 
+describe('PlaywrightCardRenderer (Phase 5 4C 8G concurrency & AssetUrlCache, RF-9)', () => {
+  const renderersToClose: PlaywrightCardRenderer[] = [];
+
+  afterEach(async () => {
+    while (renderersToClose.length > 0) {
+      await renderersToClose.pop()!.close();
+    }
+  });
+
+  function createDeferred<T = void>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function extractJobId(html: string): string {
+    const match = html.match(/JOB_TAG:([A-Za-z0-9_-]+)/);
+    return match?.[1] ?? 'unknown';
+  }
+
+  function makeTaggedVm(tag: string): MatchReportViewModel {
+    return makeViewModel({ matchId: `JOB_TAG:${tag}` });
+  }
+
+  function createConcurrentBrowser(opts?: {
+    id?: string;
+    onSetContent?: (html: string, jobId: string, browserId: string) => Promise<void> | void;
+    onContextClose?: (jobId: string) => Promise<void> | void;
+    onClose?: () => Promise<void>;
+    killSpy?: ReturnType<typeof vi.fn>;
+  }) {
+    const id = opts?.id ?? 'b';
+    let connected = true;
+    const disconnectListeners: Array<() => void> = [];
+    const closeSpy = vi.fn(async () => {
+      connected = false;
+      for (const listener of disconnectListeners) {
+        listener();
+      }
+      await opts?.onClose?.();
+    });
+    const pageCloseSpy = vi.fn(async () => undefined);
+    const contextCloseSpy = vi.fn(async () => undefined);
+    const killSpy = opts?.killSpy ?? vi.fn();
+
+    const browser: BrowserLike = {
+      async newContext(): Promise<BrowserContextLike> {
+        let lastJobId = 'unknown';
+        return {
+          async newPage(): Promise<PageLike> {
+            return {
+              async route() {
+                return undefined;
+              },
+              async setContent(html) {
+                lastJobId = extractJobId(html);
+                await opts?.onSetContent?.(html, lastJobId, id);
+              },
+              async setViewportSize() {
+                return undefined;
+              },
+              async $(selector): Promise<ElementHandleLike | null> {
+                if (selector !== '#card-root') {
+                  return null;
+                }
+                return {
+                  async boundingBox() {
+                    return { x: 0, y: 0, width: 960, height: 800 };
+                  },
+                  async screenshot() {
+                    return Buffer.concat([PNG_SIGNATURE, Buffer.from(`${id}:${lastJobId}`)]);
+                  },
+                };
+              },
+              async screenshot() {
+                return PNG_SIGNATURE;
+              },
+              close: pageCloseSpy,
+            };
+          },
+          async close() {
+            contextCloseSpy();
+            await opts?.onContextClose?.(lastJobId);
+          },
+        };
+      },
+      isConnected: () => connected,
+      on(event, listener) {
+        if (event === 'disconnected') {
+          disconnectListeners.push(listener);
+        }
+      },
+      process: () => ({ kill: killSpy }),
+      close: closeSpy,
+    };
+
+    return {
+      browser,
+      closeSpy,
+      pageCloseSpy,
+      contextCloseSpy,
+      killSpy,
+      triggerDisconnect: () => {
+        connected = false;
+        for (const listener of disconnectListeners) {
+          listener();
+        }
+      },
+    };
+  }
+
+  it('validates concurrency range (1..4)', () => {
+    expect(() => new PlaywrightCardRenderer({ concurrency: 0 })).toThrow(RangeError);
+    expect(() => new PlaywrightCardRenderer({ concurrency: 5 })).toThrow(RangeError);
+  });
+
+  it('shares a single cold-start browserLaunchPromise across 2 concurrent slots and does not kill it when slot 1 times out while slot 2 is still waiting', async () => {
+    const launchGate = createDeferred<BrowserLike>();
+    const inst = createConcurrentBrowser({ id: 'shared' });
+    let launchCalls = 0;
+
+    const renderer = new PlaywrightCardRenderer({
+      concurrency: 2,
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 45,
+      launchBrowser: () => {
+        launchCalls += 1;
+        return launchGate.promise;
+      },
+    });
+    renderersToClose.push(renderer);
+
+    const p1 = renderer.render(makeTaggedVm('SLOW1'), { channelId: 'ch1' });
+    await delay(20);
+    // Slot 2 joins while slot 1 is still awaiting launchGate (and slot 2 has fresh 45ms timeout)
+    const p2 = renderer.render(makeTaggedVm('OK2'), { channelId: 'ch2' });
+
+    await expect(p1).rejects.toBeInstanceOf(RenderTimeoutError);
+    // Resolve launch after slot 1 timed out but BEFORE slot 2 times out
+    launchGate.resolve(inst.browser);
+
+    const buf2 = await p2;
+    expect(buf2.toString()).toContain('shared:OK2');
+    expect(launchCalls).toBe(1);
+    expect(inst.closeSpy).toHaveBeenCalledTimes(0);
+
+    const metrics = renderer.getMetrics();
+    expect(metrics.browserAlive).toBe(true);
+    expect(metrics.concurrency).toBe(2);
+    expect(metrics.timeoutCount24h).toBe(1);
+  });
+
+  it('closes late-resolving orphan when all concurrent cold-start waiters time out', async () => {
+    const orphanLaunch = createDeferred<BrowserLike>();
+    const orphanInst = createConcurrentBrowser({ id: 'orphan' });
+    const healthyInst = createConcurrentBrowser({ id: 'healthy' });
+    let launchCalls = 0;
+
+    const renderer = new PlaywrightCardRenderer({
+      concurrency: 2,
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 35,
+      launchBrowser: () => {
+        launchCalls += 1;
+        return launchCalls === 1 ? orphanLaunch.promise : Promise.resolve(healthyInst.browser);
+      },
+    });
+    renderersToClose.push(renderer);
+
+    const p1 = renderer.render(makeTaggedVm('T1'), { channelId: 'ch1' });
+    const p2 = renderer.render(makeTaggedVm('T2'), { channelId: 'ch2' });
+
+    await expect(p1).rejects.toBeInstanceOf(RenderTimeoutError);
+    await expect(p2).rejects.toBeInstanceOf(RenderTimeoutError);
+
+    // Next render launches healthy browser #2
+    const buf = await renderer.render(makeTaggedVm('OK'), { channelId: 'ch3' });
+    expect(buf.toString()).toContain('healthy:OK');
+
+    // Late orphan resolves -> must be closed immediately without touching healthy browser
+    orphanLaunch.resolve(orphanInst.browser);
+    await delay(20);
+    expect(orphanInst.closeSpy).toHaveBeenCalledTimes(1);
+    expect(healthyInst.closeSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it('drains activeRendersByBrowser before closing recycled browser so parallel slot is never cut off', async () => {
+    let launchCount = 0;
+    const closed: string[] = [];
+    const slot2Gate = createDeferred<void>();
+    const slot1Done = createDeferred<void>();
+    let activeNow = 0;
+    let maxActive = 0;
+
+    const renderer = new PlaywrightCardRenderer({
+      concurrency: 2,
+      idleTimeoutMs: 5_000,
+      maxRendersBeforeRecycle: 1,
+      launchBrowser: async () => {
+        launchCount += 1;
+        const id = `b${launchCount}`;
+        return createConcurrentBrowser({
+          id,
+          onSetContent: async (_html, jobId) => {
+            activeNow += 1;
+            maxActive = Math.max(maxActive, activeNow);
+            try {
+              if (jobId === 'J2') {
+                await slot2Gate.promise;
+              } else if (jobId === 'J3') {
+                await slot1Done.promise;
+              }
+            } finally {
+              activeNow -= 1;
+            }
+          },
+          onClose: async () => {
+            closed.push(id);
+          },
+        }).browser;
+      },
+    });
+    renderersToClose.push(renderer);
+
+    // Both J1 and J2 acquire b1 concurrently
+    const p1 = renderer.render(makeTaggedVm('J1'), { channelId: 'ch1' });
+    const p2 = renderer.render(makeTaggedVm('J2'), { channelId: 'ch2' });
+
+    const buf1 = await p1;
+    expect(buf1.toString()).toContain('b1:J1');
+    // J1 reached maxRendersBeforeRecycle=1, detached b1, but MUST NOT close b1 while J2 is still running
+    expect(closed).toEqual([]);
+
+    // J3 arrives while J2 is still on b1 -> launches fresh b2 immediately
+    const p3 = renderer.render(makeTaggedVm('J3'), { channelId: 'ch3' });
+    await delay(15);
+    expect(launchCount).toBe(2);
+    expect(closed).toEqual([]);
+
+    // Finish J2 -> b1 drains to 0 and closes cleanly!
+    slot2Gate.resolve();
+    const buf2 = await p2;
+    expect(buf2.toString()).toContain('b1:J2');
+    await delay(15);
+    expect(closed).toEqual(['b1']);
+
+    slot1Done.resolve();
+    const buf3 = await p3;
+    expect(buf3.toString()).toContain('b2:J3');
+    expect(maxActive).toBe(2);
+  });
+
+  it('isolates non-crash single-page errors (closes only page/context, keeps browser alive, zero retry)', async () => {
+    let launchCount = 0;
+    let failAttempts = 0;
+    const browserInst = createConcurrentBrowser({
+      id: 'alive',
+      onSetContent: async (_html, jobId) => {
+        if (jobId === 'BAD_HTML') {
+          failAttempts += 1;
+          throw new Error('Rendered card HTML is missing #card-root element');
+        }
+        await delay(20);
+      },
+    });
+
+    const renderer = new PlaywrightCardRenderer({
+      concurrency: 2,
+      idleTimeoutMs: 5_000,
+      launchBrowser: async () => {
+        launchCount += 1;
+        return browserInst.browser;
+      },
+    });
+    renderersToClose.push(renderer);
+
+    const pBad = renderer.render(makeTaggedVm('BAD_HTML'), { channelId: 'ch1' });
+    const pGood = renderer.render(makeTaggedVm('GOOD'), { channelId: 'ch2' });
+
+    await expect(pBad).rejects.toThrow('missing #card-root');
+    const goodBuf = await pGood;
+    expect(goodBuf.toString()).toContain('alive:GOOD');
+    expect(failAttempts).toBe(1);
+    expect(launchCount).toBe(1);
+    expect(browserInst.closeSpy).toHaveBeenCalledTimes(0);
+    expect(browserInst.pageCloseSpy).toHaveBeenCalledTimes(2);
+    expect(browserInst.contextCloseSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('isolates single-context timeout in dual-concurrency mode, escalates only when close hangs, and retries collateral victim once iff remaining budget > 0', async () => {
+    // Subcase A: non-hung context close on timeout does NOT close shared browser
+    const healthyGate = createDeferred<void>();
+    const hangGate = createDeferred<void>();
+    const sharedInst = createConcurrentBrowser({
+      id: 'sharedA',
+      onSetContent: async (_html, jobId) => {
+        if (jobId === 'TIMEOUT_A') {
+          await hangGate.promise;
+        } else if (jobId === 'OK_B') {
+          await healthyGate.promise;
+        }
+      },
+    });
+    const rA = new PlaywrightCardRenderer({
+      concurrency: 2,
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 40,
+      closeTimeoutMs: 100,
+      launchBrowser: async () => sharedInst.browser,
+    });
+    renderersToClose.push(rA);
+
+    const pTimeoutA = rA.render(makeTaggedVm('TIMEOUT_A'), { channelId: 'ch1' });
+    const pOkB = rA.render(makeTaggedVm('OK_B'), { channelId: 'ch2' });
+    await expect(pTimeoutA).rejects.toBeInstanceOf(RenderTimeoutError);
+    expect(sharedInst.closeSpy).toHaveBeenCalledTimes(0);
+    healthyGate.resolve();
+    expect((await pOkB).toString()).toContain('sharedA:OK_B');
+    hangGate.resolve();
+
+    // Subcase B: hung context close escalates to browser close; parallel victim retries ONCE and succeeds
+    const victimEntered = createDeferred<void>();
+    const hungCtxClose = createDeferred<void>();
+    let launches = 0;
+    let victimAttempts = 0;
+    const victimFailOnce = createDeferred<void>();
+
+    const rB = new PlaywrightCardRenderer({
+      concurrency: 2,
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 120,
+      closeTimeoutMs: 30,
+      launchBrowser: async () => {
+        launches += 1;
+        const id = `b${launches}`;
+        return createConcurrentBrowser({
+          id,
+          onSetContent: async (_html, jobId) => {
+            if (jobId === 'STUCK_A') {
+              await createDeferred<void>().promise;
+            }
+            if (jobId === 'VICTIM_B') {
+              victimAttempts += 1;
+              if (victimAttempts === 1) {
+                victimEntered.resolve();
+                await victimFailOnce.promise;
+                throw new Error('Target page, context or browser has been closed');
+              }
+            }
+          },
+          onContextClose: async (jobId) => {
+            if (jobId === 'STUCK_A') {
+              await hungCtxClose.promise;
+            }
+          },
+          onClose: async () => {
+            if (id === 'b1') {
+              victimFailOnce.resolve();
+            }
+          },
+        }).browser;
+      },
+    });
+    renderersToClose.push(rB);
+
+    const pStuck = rB.render(makeTaggedVm('STUCK_A'), { channelId: 'ch1' });
+    await delay(80);
+    // VICTIM_B starts with a fresh 120ms budget right before STUCK_A times out at 120ms
+    const pVictim = rB.render(makeTaggedVm('VICTIM_B'), { channelId: 'ch2' });
+    await victimEntered.promise;
+
+    await expect(pStuck).rejects.toBeInstanceOf(RenderTimeoutError);
+    const victimBuf = await pVictim;
+    expect(victimBuf.toString()).toContain('b2:VICTIM_B');
+    expect(victimAttempts).toBe(2);
+    hungCtxClose.resolve();
+
+    // Subcase C: collateral disconnect does NOT retry when remaining timeout budget <= 0
+    let now = 10_000;
+    let budgetAttempts = 0;
+    const rC = new PlaywrightCardRenderer({
+      concurrency: 2,
+      idleTimeoutMs: 5_000,
+      renderTimeoutMs: 50,
+      nowMs: () => now,
+      launchBrowser: async () =>
+        createConcurrentBrowser({
+          id: 'bc',
+          onSetContent: async () => {
+            budgetAttempts += 1;
+            now += 60; // exhaust timeout budget
+            throw new Error('Target page, context or browser has been closed');
+          },
+        }).browser,
+    });
+    renderersToClose.push(rC);
+
+    await expect(rC.render(makeTaggedVm('EXHAUSTED'))).rejects.toThrow(/closed/i);
+    expect(budgetAttempts).toBe(1);
+  });
+
+  it('schedules highQueue Round-Robin per channelId and enforces per-channel caps (4 high, 8 total)', async () => {
+    const executionOrder: string[] = [];
+    const blocker = createDeferred<void>();
+
+    const renderer = new PlaywrightCardRenderer({
+      concurrency: 1,
+      idleTimeoutMs: 5_000,
+      maxQueueSize: 50,
+      maxPerChannelHighQueue: 4,
+      maxPerChannelTotalQueue: 8,
+      launchBrowser: async () =>
+        createConcurrentBrowser({
+          onSetContent: async (_html, jobId) => {
+            executionOrder.push(jobId);
+            if (jobId === 'BLOCKER') {
+              await blocker.promise;
+            }
+          },
+        }).browser,
+    });
+    renderersToClose.push(renderer);
+
+    const pBlocker = renderer.render(makeTaggedVm('BLOCKER'), { channelId: 'init' });
+    await delay(5);
+
+    const jobs = [
+      renderer.render(makeTaggedVm('AH1'), { priority: 'high', channelId: 'chA' }),
+      renderer.render(makeTaggedVm('AH2'), { priority: 'high', channelId: 'chA' }),
+      renderer.render(makeTaggedVm('AH3'), { priority: 'high', channelId: 'chA' }),
+      renderer.render(makeTaggedVm('AH4'), { priority: 'high', channelId: 'chA' }),
+    ];
+
+    // 5th high job from chA rejected immediately (cap = 4)
+    await expect(
+      renderer.render(makeTaggedVm('AH5'), { priority: 'high', channelId: 'chA' }),
+    ).rejects.toBeInstanceOf(RenderQueueFullError);
+
+    // chA can still queue 4 normal jobs up to total cap = 8
+    jobs.push(
+      renderer.render(makeTaggedVm('AN1'), { priority: 'normal', channelId: 'chA' }),
+      renderer.render(makeTaggedVm('AN2'), { priority: 'normal', channelId: 'chA' }),
+      renderer.render(makeTaggedVm('AN3'), { priority: 'normal', channelId: 'chA' }),
+      renderer.render(makeTaggedVm('AN4'), { priority: 'normal', channelId: 'chA' }),
+    );
+
+    // 9th total job from chA rejected immediately (cap = 8)
+    await expect(
+      renderer.render(makeTaggedVm('AN5'), { priority: 'normal', channelId: 'chA' }),
+    ).rejects.toBeInstanceOf(RenderQueueFullError);
+
+    // chB is unaffected by chA flood
+    jobs.push(
+      renderer.render(makeTaggedVm('BH1'), { priority: 'high', channelId: 'chB' }),
+      renderer.render(makeTaggedVm('BH2'), { priority: 'high', channelId: 'chB' }),
+    );
+
+    expect(renderer.getMetrics().highQueueDepth).toBe(6);
+    expect(renderer.getMetrics().normalQueueDepth).toBe(4);
+    expect(renderer.getMetrics().activeRenders).toBe(1);
+
+    blocker.resolve();
+    await Promise.all([pBlocker, ...jobs]);
+
+    // highQueue executes Round-Robin: chA, chB, chA, chB, chA, chA before normal jobs
+    expect(executionOrder).toEqual([
+      'BLOCKER',
+      'AH1',
+      'BH1',
+      'AH2',
+      'BH2',
+      'AH3',
+      'AH4',
+      'AN1',
+      'AN2',
+      'AN3',
+      'AN4',
+    ]);
+
+    const finalMetrics = renderer.getMetrics();
+    expect(finalMetrics.activeRenders).toBe(0);
+    expect(finalMetrics.highQueueDepth).toBe(0);
+    expect(finalMetrics.normalQueueDepth).toBe(0);
+    expect(finalMetrics.avgRenderMs).not.toBeNull();
+  });
+
+  it('waits for all concurrent activeWorkerPromises on close() and delays idle close until activeRenders === 0 && waitingCount === 0', async () => {
+    const g1 = createDeferred<void>();
+    const g2 = createDeferred<void>();
+    let browserClosed = 0;
+
+    const renderer = new PlaywrightCardRenderer({
+      concurrency: 2,
+      idleTimeoutMs: 30,
+      launchBrowser: async () =>
+        createConcurrentBrowser({
+          onSetContent: async (_html, jobId) => {
+            if (jobId === 'S1') {
+              await g1.promise;
+            } else if (jobId === 'S2') {
+              await g2.promise;
+            }
+          },
+          onClose: async () => {
+            browserClosed += 1;
+          },
+        }).browser,
+    });
+
+    const p1 = renderer.render(makeTaggedVm('S1'), { channelId: 'ch1' });
+    const p2 = renderer.render(makeTaggedVm('S2'), { channelId: 'ch2' });
+    await delay(10);
+
+    // Finish S1 only; S2 is still running -> idle timer must NOT close browser
+    g1.resolve();
+    await p1;
+    await delay(60);
+    expect(browserClosed).toBe(0);
+
+    const closePromise = renderer.close();
+    await delay(10);
+    // Browser must stay open until S2 finishes too
+    expect(browserClosed).toBe(0);
+
+    g2.resolve();
+    await p2;
+    await closePromise;
+    expect(browserClosed).toBe(1);
+  });
+
+  it('AssetUrlCache supports TTL expiry, LRU eviction, Single-Flight getOrUpload without caching errors, and clear/delete invalidation', async () => {
+    const { AssetUrlCache } = await import('../../src/render/asset-url-cache.js');
+
+    let now = 1_000;
+    const cache = new AssetUrlCache({ ttlMs: 100, maxEntries: 2, nowMs: () => now });
+
+    // Single-Flight dedupe
+    const gate = createDeferred<string>();
+    const loader = vi.fn(() => gate.promise);
+    const [u1, u2] = await Promise.all([
+      cache.getOrUpload('k1', loader),
+      cache.getOrUpload('k1', loader),
+    ].map((p) => {
+      gate.resolve('https://img.kookapp.cn/assets/k1.png');
+      return p;
+    }));
+    expect(u1).toBe('https://img.kookapp.cn/assets/k1.png');
+    expect(u2).toBe('https://img.kookapp.cn/assets/k1.png');
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    // Cached hit skips loader
+    expect(await cache.getOrUpload('k1', vi.fn(async () => 'other'))).toBe(
+      'https://img.kookapp.cn/assets/k1.png',
+    );
+
+    // Errors are NOT cached and next call retries
+    const flakyLoader = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('upload failed'))
+      .mockResolvedValueOnce('https://img.kookapp.cn/assets/k2.png');
+    await expect(cache.getOrUpload('k2', flakyLoader)).rejects.toThrow('upload failed');
+    expect(cache.get('k2')).toBeNull();
+    expect(await cache.getOrUpload('k2', flakyLoader)).toBe('https://img.kookapp.cn/assets/k2.png');
+
+    // LRU eviction (touch k1 so k2 is oldest, inserting k3 evicts k2)
+    expect(cache.get('k1')).toBe('https://img.kookapp.cn/assets/k1.png');
+    cache.set('k3', 'https://img.kookapp.cn/assets/k3.png');
+    expect(cache.size()).toBe(2);
+    expect(cache.get('k2')).toBeNull();
+    expect(cache.get('k1')).toBe('https://img.kookapp.cn/assets/k1.png');
+    expect(cache.get('k3')).toBe('https://img.kookapp.cn/assets/k3.png');
+
+    // TTL expiry
+    now += 101;
+    expect(cache.get('k1')).toBeNull();
+    expect(cache.size()).toBe(0);
+
+    // clear() prevents late in-flight loader from repopulating stale entry
+    const lateGate = createDeferred<string>();
+    const latePromise = cache.getOrUpload('k4', () => lateGate.promise);
+    cache.clear();
+    lateGate.resolve('https://img.kookapp.cn/assets/stale.png');
+    await latePromise;
+    expect(cache.get('k4')).toBeNull();
+
+    // delete() removes entry and invalidates in-flight writeback
+    const delGate = createDeferred<string>();
+    const delPromise = cache.getOrUpload('k5', () => delGate.promise);
+    cache.delete('k5');
+    delGate.resolve('https://img.kookapp.cn/assets/deleted.png');
+    await delPromise;
+    expect(cache.get('k5')).toBeNull();
+  });
+});
+
 const chromiumBinaryPath = detectAvailableChromiumPath();
 const describeRealChromium =
   chromiumBinaryPath && existsSync(chromiumBinaryPath) ? describe : describe.skip;

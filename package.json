@@ -1,6 +1,6 @@
 {
   "name": "kook-pubg-bot",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,6 +10,9 @@
     "build": "tsc",
     "start": "node --disable-warning=ExperimentalWarning dist/index.js",
     "dev": "tsx watch --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/index.ts",
+    "cli": "node --disable-warning=ExperimentalWarning dist/cli.js",
+    "init": "node --disable-warning=ExperimentalWarning dist/cli.js init",
+    "admin-api": "node --disable-warning=ExperimentalWarning dist/cli.js admin-api",
     "test": "vitest run",
     "preview:card": "tsx scripts/preview-card.ts"
   },

@@ -4,28 +4,35 @@ services:
     container_name: kook-pubg-bot
     init: true
     restart: unless-stopped
+    # Hong Kong 4C 8G recommended limits (lower to mem_limit: 768m & shm_size: "128m" on 957 MiB VPS)
+    mem_limit: 6g
+    shm_size: "512m"
     env_file:
       - .env
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # Strictly bind Admin API to host loopback only (access via SSH -L or local cloudflared).
+      # NEVER change this to "0.0.0.0:8787:8787".
+      - "127.0.0.1:8787:8787"
     volumes:
-      # Persists SQLite v2 DB (plus automatic v1 backup), players.json, poll-schedule.json,
-      # and optional multi-channel config ./data/channels.json (recommended chmod 600 / env:VAR placeholders).
+      # 40 GB SSD hot tier: SQLite/WAL, players.json, poll-schedule.json, channels.json, admin-api.json, bot.pid.
       # Ensure host ./data is writable by container UID 1000 (node): chown -R 1000:1000 ./data
       - ./data:/app/data
+      # Optional 2 TB HDD cold tier (enable together with ARCHIVE_DIR=/app/archive in .env; chown 1000:1000):
+      # - /mnt/hdd/kook-pubg-archive:/app/archive
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # 957 MiB RAM VPS tuning notes:
-    # - Keep TELEMETRY_CONCURRENCY=1, MAX_ACTIVE_CHANNELS<=8, RENDER_TIMEOUT_MS=20000,
-    #   and BROWSER_MAX_RENDERS_BEFORE_RECYCLE=50 in .env (plus >=1 GiB host swapfile recommended).
-    # - Optionally cap container memory (leave headroom for OS/Docker), e.g.:
-    #   mem_limit: 768m
-    #   shm_size: "128m"
-    # - Hot-reload ./data/channels.json without restart:
-    #   docker kill -s HUP kook-pubg-bot   (or DM !pubg admin reload)
+    # Operational quick reference:
+    # - Interactive init / migrate to public mode:
+    #   docker compose run --rm kook-pubg-bot node dist/cli.js init
+    # - Enable Admin API hot-reloaded without restarting container (container binds 0.0.0.0, compose locks host to 127.0.0.1):
+    #   docker compose exec kook-pubg-bot node dist/cli.js admin-api enable --host 0.0.0.0 --port 8787 --cors https://your-admin.pages.dev
+    # - SIGHUP hot-reload (private: channels.json + admin-api.json; public: admin-api.json only):
+    #   docker kill -s HUP kook-pubg-bot
     logging:
-      # Rotates JSON logs to protect 20 GB VPS disk (max ~30 MB on disk)
+      # Rotates JSON logs (max ~100 MB on disk)
       driver: json-file
       options:
-        max-size: "10m"
-        max-file: "3"
+        max-size: "20m"
+        max-file: "5"

@@ -15,6 +15,7 @@ import type {
 } from '../advice/monthly-summary-types.js';
 import type { KookRestClient } from '../kook/rest-client.js';
 import type { NonGunMatchBreakdown } from '../pubg/types.js';
+import type { AssetUrlCache } from '../render/asset-url-cache.js';
 import type { PlaywrightCardRenderer } from '../render/card-renderer.js';
 import {
   getGamingDateKey,
@@ -62,6 +63,8 @@ export interface MonthlySummaryServiceOptions {
   cardRenderer: Pick<PlaywrightCardRenderer, 'renderMonthlySummary'>;
   kookClient: Pick<KookRestClient, 'uploadAsset' | 'sendChannelImage'>;
   reviewProvider: MonthlySummaryReviewProvider;
+  assetUrlCache?: Pick<AssetUrlCache, 'get' | 'set' | 'getOrUpload'>;
+  canAutoPush?: () => boolean;
   channelId: string;
   channelName: string;
   timezone: string;
@@ -79,6 +82,7 @@ export interface PushMonthlySummaryOptions {
   force?: boolean;
   markAsSent?: boolean;
   priority?: 'high' | 'normal';
+  replyMsgId?: string;
 }
 
 export interface PushMonthlySummaryResult {
@@ -87,7 +91,13 @@ export interface PushMonthlySummaryResult {
   matchCount: number;
   playerCount: number;
   isRealtime: boolean;
-  skippedReason?: 'disabled' | 'invalid_month' | 'future_month' | 'no_matches' | 'already_sent';
+  skippedReason?:
+    | 'disabled'
+    | 'invalid_month'
+    | 'future_month'
+    | 'no_matches'
+    | 'already_sent'
+    | 'quota';
 }
 
 export interface MonthlyLastSentStatus {
@@ -1074,6 +1084,8 @@ export class MonthlySummaryService {
   private readonly cardRenderer: MonthlySummaryServiceOptions['cardRenderer'];
   private readonly kookClient: MonthlySummaryServiceOptions['kookClient'];
   private readonly reviewProvider: MonthlySummaryReviewProvider;
+  private readonly assetUrlCache?: MonthlySummaryServiceOptions['assetUrlCache'];
+  private readonly canAutoPush?: () => boolean;
   private readonly channelId: string;
   private readonly channelName: string;
   private readonly timezone: string;
@@ -1096,6 +1108,8 @@ export class MonthlySummaryService {
     this.cardRenderer = options.cardRenderer;
     this.kookClient = options.kookClient;
     this.reviewProvider = options.reviewProvider;
+    this.assetUrlCache = options.assetUrlCache;
+    this.canAutoPush = options.canAutoPush;
     this.channelId = options.channelId;
     this.channelName = options.channelName;
     this.timezone = options.timezone;
@@ -1154,6 +1168,7 @@ export class MonthlySummaryService {
     const targetYearMonth = options?.yearMonth?.trim() || shiftMonth(currentGamingMonth, -1);
     const markAsSent = options?.markAsSent === true;
     const force = options?.force === true;
+    const replyMsgId = options?.replyMsgId?.trim() || undefined;
     const priority = options?.priority ?? (markAsSent ? 'normal' : 'high');
 
     if (!isValidYearMonth(targetYearMonth)) {
@@ -1179,6 +1194,17 @@ export class MonthlySummaryService {
     }
 
     const isRealtime = targetYearMonth === currentGamingMonth;
+
+    if (!force && this.canAutoPush && !this.canAutoPush()) {
+      return {
+        sent: false,
+        yearMonth: targetYearMonth,
+        matchCount: 0,
+        playerCount: 0,
+        isRealtime,
+        skippedReason: 'quota',
+      };
+    }
 
     if (!force && markAsSent && this.dailyStatsStore.getMonthlySummarySent(targetYearMonth) !== null) {
       return {
@@ -1206,6 +1232,13 @@ export class MonthlySummaryService {
       };
     }
 
+    let latestFinishedAtMs = 0;
+    for (const record of records) {
+      if (Number.isFinite(record.finishedAtMs) && record.finishedAtMs > latestFinishedAtMs) {
+        latestFinishedAtMs = record.finishedAtMs;
+      }
+    }
+
     const activeRosterById = new Map<string, ActiveRosterEntry>();
     for (const member of this.rosterStore.listActive()) {
       activeRosterById.set(member.accountId, {
@@ -1222,41 +1255,63 @@ export class MonthlySummaryService {
       currentGamingDate,
     });
 
-    let review: MonthlySummaryReviewResult;
-    if (this.adviceMode === 'off') {
-      review = { playerReviews: [], source: 'off' };
-    } else {
-      try {
-        review = await this.reviewProvider.generate(summary);
-      } catch (err) {
-        this.logger.warn(
-          {
-            channelId: this.channelId,
-            yearMonth: targetYearMonth,
-            provider: this.reviewProvider.name,
-            err: formatError(err),
-          },
-          'Monthly summary review provider failed; falling back to rule-based reviews',
-        );
-        review = await new RuleBasedMonthlySummaryProvider().generate(summary);
-      }
-    }
+    const filename = `pubg-monthly-summary-${targetYearMonth}.png`;
+    const assetCacheKey = `${this.channelId}:month:${targetYearMonth}:${latestFinishedAtMs}`;
+    let reviewSource: MonthlySummaryReviewResult['source'] = this.adviceMode === 'off' ? 'off' : 'rules';
 
-    const viewModel: MonthlyReportCardViewModel = {
-      summary,
-      review,
-      adviceMode: this.adviceMode,
+    const buildAndUpload = async (): Promise<string> => {
+      let review: MonthlySummaryReviewResult;
+      if (this.adviceMode === 'off') {
+        review = { playerReviews: [], source: 'off' };
+      } else {
+        try {
+          review = await this.reviewProvider.generate(summary);
+        } catch (err) {
+          this.logger.warn(
+            {
+              channelId: this.channelId,
+              yearMonth: targetYearMonth,
+              provider: this.reviewProvider.name,
+              err: formatError(err),
+            },
+            'Monthly summary review provider failed; falling back to rule-based reviews',
+          );
+          review = await new RuleBasedMonthlySummaryProvider().generate(summary);
+        }
+      }
+      reviewSource = review.source;
+
+      const viewModel: MonthlyReportCardViewModel = {
+        summary,
+        review,
+        adviceMode: this.adviceMode,
+      };
+
+      const png = await this.cardRenderer.renderMonthlySummary(viewModel, {
+        priority,
+        channelId: this.channelId,
+      });
+
+      try {
+        return await this.kookClient.uploadAsset(png, filename);
+      } catch (err) {
+        this.onKookError?.(err);
+        throw err;
+      }
     };
 
-    const png = await this.cardRenderer.renderMonthlySummary(viewModel, {
-      priority,
-      channelId: this.channelId,
-    });
+    let reusedAssetUrl = false;
+    let assetUrl: string;
+    if (force && this.assetUrlCache) {
+      reusedAssetUrl = this.assetUrlCache.get(assetCacheKey) !== null;
+      assetUrl = await this.assetUrlCache.getOrUpload(assetCacheKey, buildAndUpload);
+    } else {
+      assetUrl = await buildAndUpload();
+      this.assetUrlCache?.set(assetCacheKey, assetUrl);
+    }
 
-    const filename = `pubg-monthly-summary-${targetYearMonth}.png`;
     try {
-      const assetUrl = await this.kookClient.uploadAsset(png, filename);
-      await this.kookClient.sendChannelImage(this.channelId, assetUrl);
+      await this.sendImage(assetUrl, replyMsgId);
       this.onKookPushSuccess?.();
     } catch (err) {
       this.onKookError?.(err);
@@ -1277,7 +1332,8 @@ export class MonthlySummaryService {
         matchCount: summary.totalMatches,
         playerCount: summary.activePlayerCount,
         totalWins: summary.totalWins,
-        reviewSource: review.source,
+        reviewSource,
+        reusedAssetUrl,
         isRealtime,
         markAsSent,
       },
@@ -1293,8 +1349,19 @@ export class MonthlySummaryService {
     };
   }
 
+  private async sendImage(assetUrl: string, replyMsgId?: string): Promise<void> {
+    if (replyMsgId) {
+      await this.kookClient.sendChannelImage(this.channelId, assetUrl, { replyMsgId });
+    } else {
+      await this.kookClient.sendChannelImage(this.channelId, assetUrl);
+    }
+  }
+
   async checkAndTriggerScheduledPush(): Promise<PushMonthlySummaryResult | null> {
     if (!this.monthlySummaryEnabled || this.matchStore.isAutoPushPaused()) {
+      return null;
+    }
+    if (this.canAutoPush && !this.canAutoPush()) {
       return null;
     }
 

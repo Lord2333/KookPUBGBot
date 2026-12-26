@@ -18,6 +18,7 @@ export interface DailySummaryCardViewModel {
   overallHeadline: string | null;
   reviews: DailyPlayerReview[];
   anyTelemetryDegraded: boolean;
+  groupLabel?: string;
 }
 
 const POSITIVE_DAILY_TAGS = new Set(['火力核心', '战地神医', '道具大师', '稳定发挥']);
@@ -398,6 +399,17 @@ const DAILY_CARD_STYLES = `
     font-size: 12.5px;
     font-weight: 600;
     color: #cbd5e1;
+  }
+
+  .meta-pill-group {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--accent-bright);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
   }
 
   .icon-meta {
@@ -894,6 +906,11 @@ export function buildDailySummaryCardHtml(vm: DailySummaryCardViewModel): string
     ? `<span class="footer-degraded">${ICON_INFO}部分对局遥测暂不可用，治疗量与道具统计仅含完整遥测局</span>`
     : `<span>数据统计口径：${escapeHtml(vm.timezone)} · 完整遥测</span>`;
 
+  const cleanGroupLabel = vm.groupLabel?.trim();
+  const groupLabelHtml = cleanGroupLabel
+    ? `<span class="meta-pill meta-pill-group" data-group-label>${escapeHtml(cleanGroupLabel)}</span>`
+    : '';
+
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -912,6 +929,7 @@ export function buildDailySummaryCardHtml(vm: DailySummaryCardViewModel): string
             <h1 class="hero-title">今日战况</h1>
           </div>
           <div class="hero-meta-row">
+            ${groupLabelHtml}
             <span class="meta-pill">${ICON_CALENDAR}${escapeHtml(vm.gamingDate)}</span>
             <span class="meta-pill">${ICON_CLOCK}${escapeHtml(vm.sessionRangeText)}</span>
           </div>

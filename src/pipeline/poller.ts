@@ -1,4 +1,10 @@
-import { PubgApiError, type PubgClient } from '../pubg/client.js';
+import type { ChannelTier } from '../config/channels-config.js';
+import {
+  PubgApiError,
+  type PubgClient,
+  type PubgPlayersRequestOptions,
+  type PubgRequestPriority,
+} from '../pubg/client.js';
 import type { PubgPlatform, PubgPlayerSummary } from '../pubg/types.js';
 import { redactSecretTokens } from '../security/secret-box.js';
 import type { MatchStore } from '../storage/match-store.js';
@@ -37,7 +43,8 @@ export interface ActivateFastPollingResult {
 }
 
 export interface MatchPollerOptions {
-  rosterStore: Pick<RosterStore, 'listActive' | 'updatePubgName'>;
+  rosterStore: Pick<RosterStore, 'listActive' | 'updatePubgName'> &
+    Partial<Pick<RosterStore, 'listActiveForPolling'>>;
   matchStore: Pick<
     MatchStore,
     'baselineMatches' | 'isAutoPushPaused' | 'isMatchFullyDone' | 'setLastPollAt'
@@ -49,10 +56,14 @@ export interface MatchPollerOptions {
   timezone?: string;
   activeIdleMinutes?: number;
   initialJitterMs?: number;
+  channelId?: string;
+  tier?: ChannelTier;
+  useSharedPubgPool?: boolean;
   beforePollSync?: () => Promise<void>;
   onAuthError?: (err: PubgApiError) => Promise<void> | void;
   onAuthRecovered?: () => void;
   onSessionIdle?: (referenceMatchMs: number) => Promise<void> | void;
+  onPollCycleComplete?: () => Promise<void> | void;
   logger?: PipelineLogger;
   nowMs?: () => number;
   runImmediatelyOnStart?: boolean;
@@ -88,10 +99,14 @@ export class MatchPoller {
   private readonly timezone: string;
   private readonly activeIdleMinutes: number;
   private readonly initialJitterMs: number;
+  private readonly channelId?: string;
+  private readonly tier?: ChannelTier;
+  private readonly useSharedPubgPool?: boolean;
   private readonly beforePollSync?: () => Promise<void>;
   private readonly onAuthError?: (err: PubgApiError) => Promise<void> | void;
   private readonly onAuthRecovered?: () => void;
   private readonly onSessionIdle?: (referenceMatchMs: number) => Promise<void> | void;
+  private readonly onPollCycleComplete?: () => Promise<void> | void;
   private readonly logger: PipelineLogger;
   private readonly nowMs: () => number;
   private readonly runImmediatelyOnStart: boolean;
@@ -132,10 +147,14 @@ export class MatchPoller {
     this.compiledSchedule = compilePollSchedule(options.pollSchedule ?? []);
     this.timezone = options.timezone ?? DEFAULT_TIMEZONE;
     this.activeIdleMinutes = activeIdleMinutes;
+    this.channelId = options.channelId;
+    this.tier = options.tier;
+    this.useSharedPubgPool = options.useSharedPubgPool;
     this.beforePollSync = options.beforePollSync;
     this.onAuthError = options.onAuthError;
     this.onAuthRecovered = options.onAuthRecovered;
     this.onSessionIdle = options.onSessionIdle;
+    this.onPollCycleComplete = options.onPollCycleComplete;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.runImmediatelyOnStart = options.runImmediatelyOnStart ?? true;
@@ -404,6 +423,41 @@ export class MatchPoller {
     }
   }
 
+  private resolvePollRequestOptions(): PubgPlayersRequestOptions {
+    if (
+      this.channelId === undefined &&
+      this.tier === undefined &&
+      this.useSharedPubgPool === undefined
+    ) {
+      return { priority: 'background' };
+    }
+    const isBoosted =
+      this.activeBoostExpiresAtMs !== null && this.nowMs() < this.activeBoostExpiresAtMs;
+    const isSharedPool =
+      this.useSharedPubgPool === true ||
+      (this.useSharedPubgPool === undefined && this.tier === 'shared_trial');
+    const priority: PubgRequestPriority =
+      !isSharedPool || isBoosted ? 'byok_or_boost' : 'shared_background';
+    return {
+      priority,
+      ...(this.channelId ? { channelId: this.channelId } : {}),
+    };
+  }
+
+  private async invokeOnPollCycleComplete(): Promise<void> {
+    if (!this.onPollCycleComplete) {
+      return;
+    }
+    try {
+      await this.onPollCycleComplete();
+    } catch (err) {
+      this.logger.error(
+        { err: redactSecretTokens(formatError(err)) },
+        'Unhandled error in onPollCycleComplete callback',
+      );
+    }
+  }
+
   private async executePollOnce(): Promise<PollOnceResult> {
     if (this.matchStore.isAutoPushPaused()) {
       this.logger.debug('Auto-push is paused; skipping poll cycle');
@@ -437,9 +491,17 @@ export class MatchPoller {
       }
     }
 
-    const activePlayers = this.rosterStore.listActive();
+    const pollNowMs = this.nowMs();
+    const activePlayers = this.rosterStore.listActiveForPolling
+      ? this.rosterStore.listActiveForPolling(pollNowMs)
+      : this.rosterStore.listActive();
     if (activePlayers.length === 0) {
-      this.matchStore.setLastPollAt(new Date(this.nowMs()).toISOString());
+      this.matchStore.setLastPollAt(new Date(pollNowMs).toISOString());
+      if (!this.stopRequested && this.onPollCycleComplete) {
+        this.sessionPendingSummaryExpiresAtMs = null;
+        this.sessionLastMatchAtMs = null;
+        await this.invokeOnPollCycleComplete();
+      }
       return { polledPlayers: 0, candidateMatches: 0, pushedReports: 0 };
     }
 
@@ -460,6 +522,7 @@ export class MatchPoller {
 
     const seenMatchIds = new Set<string>();
     const pendingCandidates: Array<{ platform: PubgPlatform; matchId: string }> = [];
+    const requestOptions = this.resolvePollRequestOptions();
 
     for (const [platform, players] of playersByPlatform) {
       if (this.stopRequested) {
@@ -475,7 +538,7 @@ export class MatchPoller {
         summaries = await this.pubgClient.fetchPlayersByIds(
           platform,
           players.map((player) => player.accountId),
-          { priority: 'background' },
+          requestOptions,
         );
       } catch (err) {
         if (isPubgAuthError(err)) {
@@ -591,7 +654,11 @@ export class MatchPoller {
         }
       }
 
-      if (pushedReports > 0) {
+      if (this.onPollCycleComplete) {
+        this.sessionPendingSummaryExpiresAtMs = null;
+        this.sessionLastMatchAtMs = null;
+        await this.invokeOnPollCycleComplete();
+      } else if (pushedReports > 0) {
         this.sessionLastMatchAtMs = now;
         this.sessionPendingSummaryExpiresAtMs = now + this.activeIdleMinutes * 60_000;
       } else if (

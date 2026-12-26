@@ -4,10 +4,15 @@ import type { LlmProbeConnectionResult } from '../advice/llm-client.js';
 import { OpenAiCompatLlmClient } from '../advice/llm-client.js';
 import type { LlmCircuitBreakerSnapshot, LlmCircuitBreakerState } from '../advice/llm-circuit-breaker.js';
 import {
+  DEFAULT_CHANNEL_SIZE_TIER,
+  DEFAULT_CHANNEL_TIER,
   DEFAULT_SMART_POLL_SCHEDULE,
+  defaultMaxAutoWatchForTier,
   type ChannelConfig,
   type ChannelDefaultsConfig,
+  type ChannelSizeTier,
   type ChannelSource,
+  type ChannelTier,
 } from '../config/channels-config.js';
 import type { AdviceMode, LlmScope, LlmStyle, PollScheduleEntry, PubgPlatform } from '../config/env.js';
 import type { DailySummaryService } from '../pipeline/daily-summary.js';
@@ -42,10 +47,12 @@ import type { InviteCodeStore } from '../storage/invite-code-store.js';
 import type { LlmSettingsStore } from '../storage/llm-settings-store.js';
 import { MatchStore } from '../storage/match-store.js';
 import { RosterStore } from '../storage/roster-store.js';
+import type { GuildLifecycleService } from './guild-lifecycle.js';
 import { verifyChannelSetupPermission } from './permissions.js';
 import type { KookRestClient } from './rest-client.js';
 import {
   extractButtonClickEvent,
+  extractGuildLifecycleEvent,
   type KookEventPayload,
   type LoggerLike,
 } from './ws-client.js';
@@ -61,6 +68,7 @@ export interface ChannelHealthSnapshot {
   adviceMode: AdviceMode;
   llmModel?: string;
   llmCircuitState?: LlmCircuitBreakerState;
+  activeGroupCount?: number;
   lastError: string | null;
 }
 
@@ -68,6 +76,12 @@ export interface ChannelRuntimeLike {
   readonly channelId: string;
   readonly config: ChannelConfig;
   readonly pubgKeyFingerprint: string;
+  readonly tier?: ChannelTier;
+  readonly sizeTier?: ChannelSizeTier;
+  readonly maxAutoWatch?: number;
+  readonly dailyMsgCap?: number;
+  readonly useSharedPubgPool?: boolean;
+  readonly sharedPubgKeyId?: string | null;
   readonly rosterStore: Pick<
     RosterStore,
     | 'listActive'
@@ -79,7 +93,18 @@ export interface ChannelRuntimeLike {
     | 'unbindKookUser'
     | 'deactivateByPubgName'
     | 'updatePubgName'
-  >;
+  > &
+    Partial<
+      Pick<
+        RosterStore,
+        | 'setAutoWatch'
+        | 'activateTempWatch'
+        | 'countAutoWatch'
+        | 'countActiveTempWatch'
+        | 'getByKookUserId'
+        | 'unbindByKookUserId'
+      >
+    >;
   readonly matchStore: Pick<MatchStore, 'isAutoPushPaused' | 'setAutoPushPaused' | 'getStats'>;
   readonly dailyStatsStore: unknown;
   readonly llmSettingsStore?: Pick<
@@ -90,7 +115,8 @@ export interface ChannelRuntimeLike {
     checkApiStatus?: (timeoutMs?: number) => Promise<PubgApiHealthResult>;
   };
   readonly matchProcessor: Pick<MatchProcessor, 'processMatch'>;
-  readonly dailySummaryService?: Pick<DailySummaryService, 'pushDailySummary'>;
+  readonly dailySummaryService?: Pick<DailySummaryService, 'pushDailySummary'> &
+    Partial<Pick<DailySummaryService, 'getActiveGroupCount'>>;
   readonly monthlySummaryService?: Pick<MonthlySummaryService, 'pushMonthlySummary'> &
     Partial<Pick<MonthlySummaryService, 'getLastSentStatus'>>;
   readonly monthlySummaryEnabled?: boolean;
@@ -151,6 +177,7 @@ export interface OnboardingWizardConfig {
   superAdminKookIds: readonly string[];
   dynamicAllowDefaultPubgKey: boolean;
   dynamicAllowDefaultLlm: boolean;
+  sharedPubgPoolAvailable?: boolean;
   defaultPubgApiKey?: string;
   defaultPubgHttpProxy?: string;
   defaultLlm?: {
@@ -179,6 +206,10 @@ export interface OnboardingWizardConfig {
     | 'timezone'
   > & {
     monthlySummaryEnabled?: boolean;
+    tier?: ChannelTier;
+    sizeTier?: ChannelSizeTier;
+    maxAutoWatch?: number;
+    dailyMsgCap?: number;
   };
   minPollIntervalSec: number;
 }
@@ -222,13 +253,15 @@ export interface OnboardingWizardOptions {
   inviteCodeStore: Pick<
     InviteCodeStore,
     'createCode' | 'listCodes' | 'revokeCode' | 'validateCode' | 'consumeCodeAtomically'
-  >;
+  > &
+    Partial<Pick<InviteCodeStore, 'getCode'>>;
   channelManager: ChannelManagerLike;
   config: OnboardingWizardConfig;
   createPubgClient?: (params: {
     apiKey: string;
     proxyUrl?: string;
   }) => OnboardingWizardPubgClientLike;
+  sharedPubgPoolClient?: OnboardingWizardPubgClientLike;
   createLlmClient?: (params: {
     baseUrl: string;
     apiKey: string;
@@ -239,6 +272,9 @@ export interface OnboardingWizardOptions {
   }) => OnboardingWizardLlmClientLike;
   assertPublicLlmUrl?: (rawUrl: string) => Promise<URL>;
   onReloadFileChannels?: () => Promise<ReloadFileChannelsResult>;
+  handleClaimDm?: (authorId: string, guildId: string) => Promise<{ ok: boolean; message: string }>;
+  guildLifecycleService?: Pick<GuildLifecycleService, 'handleSelfJoinedGuild' | 'handleClaimCommand'>;
+  isInviteCodeRequired?: () => boolean;
   sessionTtlMs?: number;
   nowMs?: () => number;
   logger?: LoggerLike;
@@ -248,6 +284,8 @@ type WizardStep =
   | 's0' // AWAIT_INVITE_CODE
   | 's1' // AWAIT_PUBG_KEY
   | 's2' // AWAIT_PLATFORM_AND_PLAYERS
+  | 'sz' // AWAIT_CHANNEL_SIZE_TIER
+  | 'sd' // CONFIG_SIZE_SYNC_DAILY_PROMPT
   | 's3' // AWAIT_POLL_POLICY
   | 's4' // AWAIT_LLM_CONFIG
   | 's4u' // AWAIT_LLM_BASE_URL
@@ -280,6 +318,10 @@ interface WizardSession {
   step: WizardStep;
   expiresAtMs: number;
   inviteCode?: string;
+  tier: ChannelTier;
+  sizeTier: ChannelSizeTier;
+  dailySummaryEnabled: boolean;
+  useSharedPubgPool: boolean;
   useDefaultPubgKey: boolean;
   pubgApiKey?: string;
   pubgRateLimitRpm: number;
@@ -469,9 +511,15 @@ function formatInviteReason(reason: string | undefined): string {
       return '该邀请码已过期';
     case 'exhausted':
       return '该邀请码使用次数已耗尽';
+    case 'guild_mismatch':
+      return '该邀请码已绑定其他服务器，仅限指定服务器核销';
     default:
       return '未找到该邀请码';
   }
+}
+
+function formatSizeTierLabel(sizeTier: ChannelSizeTier): string {
+  return sizeTier === 'large' ? '中大型社区频道 (> 10人)' : '小型熟人频道 (<= 10人)';
 }
 
 function formatLlmStyleLabel(style: LlmStyle): string {
@@ -537,9 +585,13 @@ export class OnboardingWizard {
   private readonly channelManager: ChannelManagerLike;
   private readonly config: OnboardingWizardConfig;
   private readonly createPubgClient: NonNullable<OnboardingWizardOptions['createPubgClient']>;
+  private readonly sharedPubgPoolClient?: OnboardingWizardPubgClientLike;
   private readonly createLlmClient: NonNullable<OnboardingWizardOptions['createLlmClient']>;
   private readonly assertPublicLlmUrl: NonNullable<OnboardingWizardOptions['assertPublicLlmUrl']>;
   private readonly onReloadFileChannels?: OnboardingWizardOptions['onReloadFileChannels'];
+  private readonly handleClaimDm?: OnboardingWizardOptions['handleClaimDm'];
+  private readonly guildLifecycleService?: OnboardingWizardOptions['guildLifecycleService'];
+  private readonly isInviteCodeRequired?: OnboardingWizardOptions['isInviteCodeRequired'];
   private readonly sessionTtlMs: number;
   private readonly nowMs: () => number;
   private readonly logger: LoggerLike;
@@ -561,6 +613,7 @@ export class OnboardingWizard {
           apiKey,
           ...(proxyUrl ? { proxyUrl } : {}),
         }));
+    this.sharedPubgPoolClient = options.sharedPubgPoolClient;
     this.createLlmClient =
       options.createLlmClient ??
       (({ baseUrl, apiKey, model, timeoutMs, maxRetries }) =>
@@ -576,6 +629,9 @@ export class OnboardingWizard {
       options.assertPublicLlmUrl ??
       ((rawUrl: string) => assertSafePublicLlmUrl(rawUrl, { allowPrivateUrl: false }));
     this.onReloadFileChannels = options.onReloadFileChannels;
+    this.handleClaimDm = options.handleClaimDm;
+    this.guildLifecycleService = options.guildLifecycleService;
+    this.isInviteCodeRequired = options.isInviteCodeRequired;
     this.sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.logger = options.logger ?? NOOP_LOGGER;
@@ -614,6 +670,30 @@ export class OnboardingWizard {
   }
 
   async handleGuildJoined(event: KookEventPayload): Promise<void> {
+    if (this.guildLifecycleService) {
+      const lifecycle = extractGuildLifecycleEvent(event);
+      const guildId =
+        lifecycle?.type === 'self_joined_guild'
+          ? lifecycle.guildId
+          : (typeof event.extra?.body?.guild_id === 'string' ? event.extra.body.guild_id.trim() : '') ||
+            (typeof event.extra?.guild_id === 'string' ? event.extra.guild_id.trim() : '');
+      const state =
+        lifecycle?.type === 'self_joined_guild'
+          ? lifecycle.state
+          : typeof event.extra?.body?.state === 'string' && event.extra.body.state.trim().length > 0
+            ? event.extra.body.state.trim()
+            : undefined;
+      if (!guildId) {
+        this.logger.warn({ msgId: event.msg_id }, 'self_joined_guild missing guild_id');
+        return;
+      }
+      await this.guildLifecycleService.handleSelfJoinedGuild({
+        guildId,
+        ...(state !== undefined ? { state } : {}),
+      });
+      return;
+    }
+
     if (!this.config.selfServeOnboardingEnabled) {
       this.logger.info('Self-serve onboarding disabled; ignoring self_joined_guild');
       return;
@@ -861,6 +941,9 @@ export class OnboardingWizard {
             : 's1',
       expiresAtMs,
     });
+    if (mode === 'update' && existingRecord) {
+      this.hydrateSessionFromRecord(session, existingRecord);
+    }
     this.sessions.set(authorId, session);
 
     try {
@@ -1006,6 +1089,29 @@ export class OnboardingWizard {
             '请前往目标服务器文字频道内发送 `!pubg setup` 启动频道配置向导。',
           );
         }
+        return;
+      }
+      if (parsed.subcommand === 'claim') {
+        const chatCode = await this.resolveChatCodeForUser(userId, extraChatCode);
+        if (!chatCode) {
+          return;
+        }
+        const guildId = parsed.argsRaw.trim().split(/\s+/)[0] ?? '';
+        if (!guildId) {
+          await this.sendDmTextSafely(chatCode, '用法：`!pubg claim <guild_id>`（请填写服务器 ID）。');
+          return;
+        }
+        const claimFn =
+          this.handleClaimDm ??
+          (this.guildLifecycleService
+            ? (uid: string, gid: string) => this.guildLifecycleService!.handleClaimCommand(uid, gid)
+            : null);
+        if (!claimFn) {
+          await this.sendDmTextSafely(chatCode, '当前未启用自助领取邀请码功能，请联系管理员获取。');
+          return;
+        }
+        const result = await claimFn(userId, guildId);
+        await this.sendDmTextSafely(chatCode, result.message);
         return;
       }
     }
@@ -1480,14 +1586,7 @@ export class OnboardingWizard {
       step: 'cm',
       expiresAtMs,
     });
-    session.pubgPlatform = record.pubgPlatform;
-    session.pubgRateLimitRpm = record.pubgRateLimitRpm;
-    session.pollIntervalSec = record.pollIntervalSec;
-    session.pollSchedule = record.pollSchedule ?? [];
-    session.adviceMode = record.adviceMode;
-    session.useDefaultPubgKey = record.useDefaultPubgKey;
-    session.useDefaultLlm = record.useDefaultLlm;
-    session.llmStyle = record.llmStyle;
+    this.hydrateSessionFromRecord(session, record);
     this.sessions.set(userId, session);
 
     await this.sendConfigMenuCard(session, record, role);
@@ -1512,16 +1611,43 @@ export class OnboardingWizard {
         return;
       }
       case 's1': {
-        if (action === 'default' && this.hasDefaultPubgKey()) {
+        if (action === 'shared_pool' && session.tier === 'shared_trial' && this.hasSharedPubgPool()) {
+          session.useSharedPubgPool = true;
+          session.useDefaultPubgKey = false;
+          session.pubgApiKey = undefined;
+          session.pubgRateLimitRpm = this.config.defaults.pubgRateLimitRpm;
+          if (session.mode === 'update') {
+            await this.commitUpdate(
+              session,
+              {
+                useSharedPubgPool: true,
+                useDefaultPubgKey: false,
+                pubgApiKey: null,
+              },
+              { resetHealth: true },
+            );
+            return;
+          }
+          session.step = 's2';
+          await this.sendPlatformAndPlayersStepCard(session);
+          return;
+        }
+        if (action === 'default' && this.hasDefaultPubgKey() && session.tier !== 'shared_trial') {
+          session.useSharedPubgPool = false;
           session.useDefaultPubgKey = true;
           session.pubgApiKey = undefined;
           session.pubgRateLimitRpm = this.config.defaults.pubgRateLimitRpm;
           if (session.mode === 'update') {
-            await this.commitUpdate(session, {
-              useDefaultPubgKey: true,
-              pubgApiKey: null,
-              pubgRateLimitRpm: this.config.defaults.pubgRateLimitRpm,
-            }, { resetHealth: true });
+            await this.commitUpdate(
+              session,
+              {
+                useSharedPubgPool: false,
+                useDefaultPubgKey: true,
+                pubgApiKey: null,
+                pubgRateLimitRpm: this.config.defaults.pubgRateLimitRpm,
+              },
+              { resetHealth: true },
+            );
             return;
           }
           session.step = 's2';
@@ -1537,25 +1663,47 @@ export class OnboardingWizard {
         }
         if (action === 'skip') {
           session.initialPlayers = [];
-          session.step = 's3';
-          await this.sendPollPolicyStepCard(session);
+          session.step = 'sz';
+          await this.sendSizeTierStepCard(session);
+        }
+        return;
+      }
+      case 'sz': {
+        if (action === 'small' || action === 'large') {
+          await this.applySizeTierChoice(session, action);
+        }
+        return;
+      }
+      case 'sd': {
+        if (action === 'daily_on') {
+          await this.commitUpdate(session, { dailySummaryEnabled: true });
+          return;
+        }
+        if (action === 'daily_off') {
+          await this.commitUpdate(session, { dailySummaryEnabled: false });
+          return;
+        }
+        if (action === 'keep') {
+          this.clearSessionAndLock(session.userId, session);
+          await this.sendDmTextSafely(
+            session.chatCode,
+            '已保持原有自动日报开关与老玩家常驻关注设置不变。',
+          );
         }
         return;
       }
       case 's3': {
+        const minPoll = this.getEffectiveMinPollSec(session.tier);
         let intervalSec: number;
         let schedule: PollScheduleEntry[];
         if (action === 'smart') {
-          intervalSec = Math.max(
-            this.config.minPollIntervalSec,
-            this.config.defaults.pollIntervalSec,
-          );
-          schedule = this.getDefaultSmartSchedule();
+          intervalSec = Math.max(minPoll, this.config.defaults.pollIntervalSec);
+          schedule = this.getDefaultSmartSchedule(minPoll);
         } else if (action === '120') {
-          intervalSec = Math.max(this.config.minPollIntervalSec, 120);
+          intervalSec = Math.max(minPoll, 120);
           schedule = [];
         } else if (action === '300') {
-          intervalSec = Math.max(this.config.minPollIntervalSec, 300);
+          intervalSec = Math.max(minPoll, 300);
           schedule = [];
         } else {
           return;
@@ -1586,6 +1734,8 @@ export class OnboardingWizard {
                 llmBaseUrl: null,
                 llmApiKey: null,
                 llmModel: null,
+                allowPrivateLlmUrl: false,
+                llmExtraPrompt: null,
               },
               { resetCircuitBreaker: true },
             );
@@ -1594,7 +1744,7 @@ export class OnboardingWizard {
           await this.commitAndActivateNewChannel(session);
           return;
         }
-        if (action === 'default' && this.hasDefaultLlm()) {
+        if (action === 'default' && this.hasDefaultLlm() && session.tier !== 'shared_trial') {
           session.adviceMode = 'llm';
           session.useDefaultLlm = true;
           session.llmBaseUrl = undefined;
@@ -1609,6 +1759,8 @@ export class OnboardingWizard {
                 llmBaseUrl: null,
                 llmApiKey: null,
                 llmModel: null,
+                allowPrivateLlmUrl: false,
+                llmExtraPrompt: null,
               },
               { resetCircuitBreaker: true },
             );
@@ -1651,6 +1803,8 @@ export class OnboardingWizard {
                 llmBaseUrl: null,
                 llmApiKey: null,
                 llmModel: null,
+                allowPrivateLlmUrl: false,
+                llmExtraPrompt: null,
               },
               { resetCircuitBreaker: true },
             );
@@ -1686,6 +1840,8 @@ export class OnboardingWizard {
                 llmApiKey: session.llmApiKey ?? null,
                 llmModel: session.llmModel ?? null,
                 llmStyle: action,
+                allowPrivateLlmUrl: false,
+                llmExtraPrompt: null,
               },
               { resetCircuitBreaker: true },
             );
@@ -1719,6 +1875,10 @@ export class OnboardingWizard {
       case 'pubg':
         session.step = 's1';
         await this.sendPubgKeyStepCard(session);
+        return;
+      case 'size':
+        session.step = 'sz';
+        await this.sendSizeTierStepCard(session);
         return;
       case 'poll':
         session.step = 's3';
@@ -1922,7 +2082,9 @@ export class OnboardingWizard {
     switch (session.step) {
       case 's0': {
         const normalizedCode = text.trim().toUpperCase();
-        const check = this.inviteCodeStore.validateCode(normalizedCode);
+        const check = this.inviteCodeStore.validateCode(normalizedCode, {
+          guildId: session.guildId,
+        });
         if (!check.valid) {
           await this.sendDmTextSafely(
             session.chatCode,
@@ -1931,8 +2093,22 @@ export class OnboardingWizard {
           return;
         }
         session.inviteCode = normalizedCode;
+        const inheritedTier: ChannelTier = check.record?.tier ?? 'shared_trial';
+        session.tier = inheritedTier;
+        if (inheritedTier === 'shared_trial') {
+          const minPoll = this.getEffectiveMinPollSec('shared_trial');
+          session.pollIntervalSec = Math.max(minPoll, session.pollIntervalSec);
+          session.pollSchedule = session.pollSchedule.map((entry) => ({
+            ...entry,
+            intervalSec: Math.max(minPoll, entry.intervalSec),
+          }));
+          if (session.useDefaultLlm) {
+            session.adviceMode = 'rules';
+            session.useDefaultLlm = false;
+          }
+        }
         // If we looped back from an invite-code race during commit, retry commit right away!
-        if (session.useDefaultPubgKey || session.pubgApiKey) {
+        if (session.useSharedPubgPool || session.useDefaultPubgKey || session.pubgApiKey) {
           await this.commitAndActivateNewChannel(session);
           return;
         }
@@ -1946,6 +2122,10 @@ export class OnboardingWizard {
       }
       case 's2': {
         await this.handlePlayersTextInput(session, text);
+        return;
+      }
+      case 'sz': {
+        await this.handleSizeTierTextInput(session, text);
         return;
       }
       case 's3': {
@@ -2020,6 +2200,7 @@ export class OnboardingWizard {
       return;
     }
 
+    session.useSharedPubgPool = false;
     session.useDefaultPubgKey = false;
     session.pubgApiKey = candidateKey;
     session.pubgRateLimitRpm = probe.rateLimitRpm ?? this.config.defaults.pubgRateLimitRpm;
@@ -2034,6 +2215,8 @@ export class OnboardingWizard {
       await this.commitUpdate(
         session,
         {
+          useSharedPubgPool: false,
+          sharedPubgKeyId: null,
           useDefaultPubgKey: false,
           pubgApiKey: candidateKey,
           pubgRateLimitRpm: session.pubgRateLimitRpm,
@@ -2054,16 +2237,32 @@ export class OnboardingWizard {
       return;
     }
 
-    const apiKey = session.useDefaultPubgKey ? this.config.defaultPubgApiKey : session.pubgApiKey;
-    if (!apiKey) {
-      await this.sendDmTextSafely(session.chatCode, '缺少可用 PUBG API Key，请发送 `!pubg cancel` 后重试。');
-      return;
-    }
+    let client: OnboardingWizardPubgClientLike;
+    let shouldCloseClient = true;
+    let redactKey: string | undefined;
 
-    const client = this.createPubgClient({
-      apiKey,
-      ...(this.config.defaultPubgHttpProxy ? { proxyUrl: this.config.defaultPubgHttpProxy } : {}),
-    });
+    if (session.useSharedPubgPool) {
+      if (!this.sharedPubgPoolClient) {
+        await this.sendDmTextSafely(
+          session.chatCode,
+          '共享 PUBG Key 池暂未在初始化向导中挂载查询客户端，请点击「跳过稍后添加」，开通后在频道内使用 `!pubg bind <PUBG_ID>` 绑定即可。',
+        );
+        return;
+      }
+      client = this.sharedPubgPoolClient;
+      shouldCloseClient = false;
+    } else {
+      const apiKey = session.useDefaultPubgKey ? this.config.defaultPubgApiKey : session.pubgApiKey;
+      if (!apiKey) {
+        await this.sendDmTextSafely(session.chatCode, '缺少可用 PUBG API Key，请发送 `!pubg cancel` 后重试。');
+        return;
+      }
+      redactKey = apiKey;
+      client = this.createPubgClient({
+        apiKey,
+        ...(this.config.defaultPubgHttpProxy ? { proxyUrl: this.config.defaultPubgHttpProxy } : {}),
+      });
+    }
 
     const resolved: ResolvedWizardPlayer[] = [];
     const notFound: string[] = [];
@@ -2080,7 +2279,10 @@ export class OnboardingWizard {
             notFound.push(...chunk);
             continue;
           }
-          const safeErr = sanitizeErrorText(err instanceof Error ? err.message : String(err), [apiKey]);
+          const safeErr = sanitizeErrorText(
+            err instanceof Error ? err.message : String(err),
+            redactKey ? [redactKey] : [],
+          );
           await this.sendDmTextSafely(
             session.chatCode,
             `查询 PUBG 玩家失败（${escapeKMarkdown(safeErr)}），请稍后重试或点击「跳过稍后添加」。`,
@@ -2106,7 +2308,9 @@ export class OnboardingWizard {
         }
       }
     } finally {
-      await client.close?.().catch(() => {});
+      if (shouldCloseClient) {
+        await client.close?.().catch(() => {});
+      }
     }
 
     if (resolved.length === 0) {
@@ -2124,23 +2328,80 @@ export class OnboardingWizard {
     }
     await this.sendDmTextSafely(session.chatCode, summaryParts.join('；'));
 
+    session.step = 'sz';
+    await this.sendSizeTierStepCard(session);
+  }
+
+  private async handleSizeTierTextInput(session: WizardSession, text: string): Promise<void> {
+    if (!/^\d+$/.test(text)) {
+      await this.sendDmTextSafely(
+        session.chatCode,
+        '请输入预计常用人数（正整数，如 `6` 或 `30`），或直接点击上方规模按钮。',
+      );
+      return;
+    }
+    const count = Number(text);
+    if (!Number.isInteger(count) || count < 1 || count > 10_000) {
+      await this.sendDmTextSafely(
+        session.chatCode,
+        '预计人数须为 `1` ~ `10000` 之间的正整数。',
+      );
+      return;
+    }
+    const sizeTier: ChannelSizeTier = count <= 10 ? 'small' : 'large';
+    await this.applySizeTierChoice(session, sizeTier);
+  }
+
+  private async applySizeTierChoice(
+    session: WizardSession,
+    sizeTier: ChannelSizeTier,
+  ): Promise<void> {
+    session.sizeTier = sizeTier;
+
+    if (session.mode === 'update') {
+      // Never silently overwrite dailySummaryEnabled or existing players' auto_watch flags.
+      const updated = this.channelStore.updateChannel(session.channelId, { sizeTier });
+      await this.channelManager.upsertDynamicChannel(updated);
+      session.step = 'sd';
+      const suggestedDaily = sizeTier === 'small';
+      const card = buildCardMessageJson(
+        '✅ 频道规模已更新',
+        [
+          `已将频道 \`${session.channelId}\` 规模修改为：**${formatSizeTierLabel(sizeTier)}**（\`${sizeTier}\`）。`,
+          `> 为避免误伤现有配置，当前**自动日报开关（${updated.dailySummaryEnabled ? '已开启' : '已关闭'}）与老玩家常驻关注（auto_watch）均保持原状未改动**。`,
+          '',
+          `是否同步将自动日报切换为「**${suggestedDaily ? '开启' : '关闭'}**」？`,
+        ].join('\n'),
+        [
+          makeButton('同步开启自动日报', buttonValue(session.sessionId, 'sd', 'daily_on'), suggestedDaily ? 'primary' : 'secondary'),
+          makeButton('同步关闭自动日报', buttonValue(session.sessionId, 'sd', 'daily_off'), !suggestedDaily ? 'primary' : 'secondary'),
+          makeButton('保持原状', buttonValue(session.sessionId, 'sd', 'keep'), 'info'),
+          makeButton('取消', buttonValue(session.sessionId, 'sd', 'cancel'), 'danger'),
+        ],
+      );
+      await this.restClient.sendDirectMessage(session.chatCode, card, { type: 10 });
+      return;
+    }
+
+    session.dailySummaryEnabled = sizeTier === 'small';
     session.step = 's3';
     await this.sendPollPolicyStepCard(session);
   }
 
   private async handleCustomPollIntervalInput(session: WizardSession, text: string): Promise<void> {
+    const minPoll = this.getEffectiveMinPollSec(session.tier);
     if (!/^\d+$/.test(text)) {
       await this.sendDmTextSafely(
         session.chatCode,
-        `请输入有效的正整数秒数（>= \`${this.config.minPollIntervalSec}\`），或直接点击上方按钮。`,
+        `请输入有效的正整数秒数（>= \`${minPoll}\`），或直接点击上方按钮。`,
       );
       return;
     }
     const sec = Number(text);
-    if (!Number.isInteger(sec) || sec < this.config.minPollIntervalSec || sec > MAX_CUSTOM_POLL_SEC) {
+    if (!Number.isInteger(sec) || sec < minPoll || sec > MAX_CUSTOM_POLL_SEC) {
       await this.sendDmTextSafely(
         session.chatCode,
-        `自定义轮询间隔须介于 \`${this.config.minPollIntervalSec}\` ~ \`${MAX_CUSTOM_POLL_SEC}\` 秒之间。`,
+        `自定义轮询间隔须介于 \`${minPoll}\` ~ \`${MAX_CUSTOM_POLL_SEC}\` 秒之间。`,
       );
       return;
     }
@@ -2297,7 +2558,8 @@ export class OnboardingWizard {
 
   private async commitAndActivateNewChannel(session: WizardSession): Promise<void> {
     const needInvite = this.needsInviteCode(session.userId, 'create');
-    const pubgKeyPlaintext = session.useDefaultPubgKey ? null : (session.pubgApiKey ?? null);
+    const pubgKeyPlaintext =
+      session.useSharedPubgPool || session.useDefaultPubgKey ? null : (session.pubgApiKey ?? null);
     const llmKeyPlaintext =
       session.adviceMode === 'llm' && !session.useDefaultLlm ? (session.llmApiKey ?? null) : null;
 
@@ -2312,12 +2574,38 @@ export class OnboardingWizard {
           throw new CapacityReachedError();
         }
 
+        let effectiveTier: ChannelTier = session.tier;
         if (needInvite) {
-          const consumed = this.inviteCodeStore.consumeCodeAtomically(session.inviteCode ?? '');
+          const codeStr = session.inviteCode ?? '';
+          const consumed = this.inviteCodeStore.consumeCodeAtomically(codeStr, {
+            guildId: session.guildId,
+          });
           if (!consumed) {
             throw new InviteCodeRaceError();
           }
+          const consumedRecord = this.inviteCodeStore.getCode?.(codeStr);
+          if (consumedRecord) {
+            effectiveTier = consumedRecord.tier;
+          }
         }
+
+        const effectiveMinPoll = this.getEffectiveMinPollSec(effectiveTier);
+        const effectivePollIntervalSec = Math.max(effectiveMinPoll, session.pollIntervalSec);
+        const effectivePollSchedule =
+          effectiveTier === 'shared_trial'
+            ? session.pollSchedule.map((entry) => ({
+                ...entry,
+                intervalSec: Math.max(effectiveMinPoll, entry.intervalSec),
+              }))
+            : session.pollSchedule;
+        const effectiveMaxAutoWatch =
+          effectiveTier === 'shared_trial'
+            ? Math.min(10, this.config.defaults.maxAutoWatch ?? 10)
+            : (this.config.defaults.maxAutoWatch ?? defaultMaxAutoWatchForTier(effectiveTier));
+        const effectiveUseDefaultLlm =
+          effectiveTier === 'shared_trial' ? false : session.useDefaultLlm;
+        const effectiveAdviceMode: AdviceMode =
+          effectiveTier === 'shared_trial' && session.useDefaultLlm ? 'rules' : session.adviceMode;
 
         const record = this.channelStore.insertChannel({
           channelId: session.channelId,
@@ -2326,33 +2614,43 @@ export class OnboardingWizard {
           enabled: true,
           interactionMode: 'interactive',
           pubgPlatform: session.pubgPlatform,
-          useDefaultPubgKey: session.useDefaultPubgKey,
+          useDefaultPubgKey: session.useSharedPubgPool ? false : session.useDefaultPubgKey,
+          useSharedPubgPool: session.useSharedPubgPool,
           pubgApiKey: pubgKeyPlaintext,
           pubgRateLimitRpm: session.pubgRateLimitRpm,
           pubgHttpProxy: null,
-          pollIntervalSec: session.pollIntervalSec,
-          pollSchedule: session.pollSchedule,
+          pollIntervalSec: effectivePollIntervalSec,
+          pollSchedule: effectivePollSchedule,
           pollActiveIdleMinutes: this.config.defaults.pollActiveIdleMinutes,
           maxMatchAgeMinutes: this.config.defaults.maxMatchAgeMinutes,
           includeIbr: this.config.defaults.includeIbr,
           includeArcade: this.config.defaults.includeArcade,
           includeCustom: this.config.defaults.includeCustom,
-          dailySummaryEnabled: this.config.defaults.dailySummaryEnabled,
+          dailySummaryEnabled: session.dailySummaryEnabled,
           monthlySummaryEnabled: this.config.defaults.monthlySummaryEnabled ?? true,
           timezone: this.config.defaults.timezone,
-          adviceMode: session.adviceMode,
-          useDefaultLlm: session.useDefaultLlm,
+          adviceMode: effectiveAdviceMode,
+          useDefaultLlm: effectiveUseDefaultLlm,
           llmBaseUrl:
-            session.adviceMode === 'llm' && !session.useDefaultLlm
+            effectiveAdviceMode === 'llm' && !effectiveUseDefaultLlm
               ? (session.llmBaseUrl ?? null)
               : null,
-          llmApiKey: llmKeyPlaintext,
+          llmApiKey:
+            effectiveAdviceMode === 'llm' && !effectiveUseDefaultLlm ? llmKeyPlaintext : null,
           llmModel:
-            session.adviceMode === 'llm' && !session.useDefaultLlm
+            effectiveAdviceMode === 'llm' && !effectiveUseDefaultLlm
               ? (session.llmModel ?? null)
               : null,
           llmScope: 'both',
           llmStyle: session.llmStyle,
+          llmExtraPrompt: null,
+          allowPrivateLlmUrl: false,
+          tier: effectiveTier,
+          sizeTier: session.sizeTier,
+          maxAutoWatch: effectiveMaxAutoWatch,
+          ...(this.config.defaults.dailyMsgCap !== undefined
+            ? { dailyMsgCap: this.config.defaults.dailyMsgCap }
+            : {}),
           ownerKookId: session.userId,
           adminKookIds: [session.userId],
           inviteCodeUsed: needInvite ? (session.inviteCode ?? null) : null,
@@ -2387,7 +2685,7 @@ export class OnboardingWizard {
         this.touchSession(session);
         await this.sendInviteCodeStepCard(
           session,
-          '⚠️ 刚才的邀请码已被抢用或刚过期/吊销。**你在步骤 1–4 填写的配置已保留**，请重新输入一个新的有效邀请码即可立即完成开通：',
+          '⚠️ 刚才的邀请码已被抢用、不匹配当前服务器或刚过期/吊销。**你在步骤 1–4 填写的配置已保留**，请重新输入一个新的有效邀请码即可立即完成开通：',
         );
         return;
       }
@@ -2413,13 +2711,15 @@ export class OnboardingWizard {
       throw err;
     }
 
-    const keySummary = session.useDefaultPubgKey
-      ? '复用宿主机默认 Key'
-      : pubgKeyPlaintext
-        ? formatMaskedSecretSummary(pubgKeyPlaintext)
-        : '未配置';
+    const keySummary = inserted.useSharedPubgPool
+      ? '共享 PUBG Key 池'
+      : inserted.useDefaultPubgKey
+        ? '复用宿主机默认 Key'
+        : pubgKeyPlaintext
+          ? formatMaskedSecretSummary(pubgKeyPlaintext)
+          : '未配置';
     const llmKeySummary =
-      session.adviceMode === 'llm' && !session.useDefaultLlm && llmKeyPlaintext
+      inserted.adviceMode === 'llm' && !inserted.useDefaultLlm && llmKeyPlaintext
         ? `（Key: \`${formatMaskedSecretSummary(llmKeyPlaintext)}\`）`
         : '';
     const playerCount = session.initialPlayers.length;
@@ -2432,10 +2732,12 @@ export class OnboardingWizard {
       '**✅ 频道开通并激活成功！**',
       `- 频道：\`${inserted.channelId}\`${inserted.channelName ? `（${escapeKMarkdown(inserted.channelName)}）` : ''}`,
       `- 默认管理员：\`${inserted.ownerKookId}\``,
+      `- 频道规模与等级：${formatSizeTierLabel(inserted.sizeTier)} · \`${inserted.tier}\`（自动关注上限 ${inserted.maxAutoWatch}）`,
       `- 平台：\`${inserted.pubgPlatform}\``,
       `- PUBG Key：\`${keySummary}\`（限流 \`${inserted.pubgRateLimitRpm} req/min\`）`,
       `- 初始监控玩家：${playerCount} 人（已基线化 ${baselinedCount} 场历史对局）`,
       `- 轮询策略：${formatPollPolicyLabel(inserted.pollIntervalSec, inserted.pollSchedule ?? [])}`,
+      `- 自动日报：${inserted.dailySummaryEnabled ? '已开启' : '已关闭'}`,
       `- 月度战报：${inserted.monthlySummaryEnabled ? '已开启' : '已关闭'}`,
       `- AI 复盘：${formatAdviceModeSummary(inserted)}${llmKeySummary}`,
       `- 后续管理：随时私信我发送 \`!pubg config ${inserted.channelId}\` 修改配置。`,
@@ -2472,7 +2774,32 @@ export class OnboardingWizard {
     const pubgKeyPlaintext = patch.pubgApiKey ?? undefined;
     const llmKeyPlaintext = patch.llmApiKey ?? undefined;
 
-    const updated = this.channelStore.updateChannel(channelId, patch);
+    const existing = this.channelStore.findByChannelId(channelId);
+    const effectiveTier = existing?.tier ?? session.tier;
+    const minPoll = this.getEffectiveMinPollSec(effectiveTier);
+
+    const safePatch: Parameters<OnboardingWizardOptions['channelStore']['updateChannel']>[1] = {
+      ...patch,
+      ...(patch.pollIntervalSec !== undefined
+        ? { pollIntervalSec: Math.max(minPoll, patch.pollIntervalSec) }
+        : {}),
+      ...(patch.pollSchedule && effectiveTier === 'shared_trial'
+        ? {
+            pollSchedule: patch.pollSchedule.map((entry) => ({
+              ...entry,
+              intervalSec: Math.max(minPoll, entry.intervalSec),
+            })),
+          }
+        : {}),
+      ...(patch.adviceMode !== undefined ||
+      patch.llmBaseUrl !== undefined ||
+      patch.llmApiKey !== undefined ||
+      patch.llmModel !== undefined
+        ? { allowPrivateLlmUrl: false, llmExtraPrompt: null }
+        : {}),
+    };
+
+    const updated = this.channelStore.updateChannel(channelId, safePatch);
     const existingRuntime = this.channelManager.getChannel(channelId);
     if (effects.resetHealth) {
       existingRuntime?.resetHealthError();
@@ -2492,20 +2819,28 @@ export class OnboardingWizard {
 
     const lines = [
       `**✅ 频道 \`${channelId}\` 配置已更新并热生效**`,
-      ...(patch.useDefaultPubgKey
-        ? ['- PUBG Key：`复用宿主机默认 Key`']
-        : pubgKeyPlaintext
-          ? [`- PUBG Key：\`${formatMaskedSecretSummary(pubgKeyPlaintext)}\``]
-          : []),
-      ...(patch.pollIntervalSec !== undefined
+      ...(safePatch.useSharedPubgPool
+        ? ['- PUBG Key：`共享 PUBG Key 池`']
+        : safePatch.useDefaultPubgKey
+          ? ['- PUBG Key：`复用宿主机默认 Key`']
+          : pubgKeyPlaintext
+            ? [`- PUBG Key：\`${formatMaskedSecretSummary(pubgKeyPlaintext)}\``]
+            : []),
+      ...(safePatch.sizeTier !== undefined
+        ? [`- 频道规模：${formatSizeTierLabel(updated.sizeTier)}`]
+        : []),
+      ...(safePatch.dailySummaryEnabled !== undefined
+        ? [`- 自动日报：${updated.dailySummaryEnabled ? '已开启' : '已关闭'}`]
+        : []),
+      ...(safePatch.pollIntervalSec !== undefined
         ? [
             `- 轮询策略：${formatPollPolicyLabel(updated.pollIntervalSec, updated.pollSchedule ?? [])}`,
           ]
         : []),
-      ...(patch.monthlySummaryEnabled !== undefined
+      ...(safePatch.monthlySummaryEnabled !== undefined
         ? [`- 月度战报：${updated.monthlySummaryEnabled ? '已开启' : '已关闭'}`]
         : []),
-      ...(patch.adviceMode !== undefined
+      ...(safePatch.adviceMode !== undefined
         ? [
             `- AI 复盘：${formatAdviceModeSummary(updated)}${llmKeyPlaintext ? `（Key: \`${formatMaskedSecretSummary(llmKeyPlaintext)}\`）` : ''}`,
           ]
@@ -2528,13 +2863,20 @@ export class OnboardingWizard {
   private async sendPubgKeyStepCard(session: WizardSession): Promise<void> {
     const lines = [
       `目标频道：\`${session.channelId}\`${session.channelName ? `（${escapeKMarkdown(session.channelName)}）` : ''}`,
-      '请直接在此私聊窗口发送你的 **PUBG Developer API Key**（仅在内存短暂暂存，探活通过后 AES-256-GCM 加密落盘，绝不回显）。',
+      session.tier === 'shared_trial' && this.hasSharedPubgPool()
+        ? '当前为 `shared_trial` 体验等级：可直接点击「使用共享 PUBG Key 池」，或发送你自己的 **PUBG Developer API Key**（加密落盘，绝不回显）。'
+        : '请直接在此私聊窗口发送你的 **PUBG Developer API Key**（仅在内存短暂暂存，探活通过后 AES-256-GCM 加密落盘，绝不回显）。',
     ];
-    if (!this.config.hasMasterKey) {
+    if (!this.config.hasMasterKey && !(session.tier === 'shared_trial' && this.hasSharedPubgPool())) {
       lines.push('> ⚠️ 提示：宿主机未配置 `CONFIG_MASTER_KEY`，暂不支持录入自定义 Key。');
     }
     const buttons: CardButton[] = [];
-    if (this.hasDefaultPubgKey()) {
+    if (session.tier === 'shared_trial' && this.hasSharedPubgPool()) {
+      buttons.push(
+        makeButton('使用共享 PUBG Key 池', buttonValue(session.sessionId, 's1', 'shared_pool'), 'success'),
+      );
+    }
+    if (this.hasDefaultPubgKey() && session.tier !== 'shared_trial') {
       buttons.push(
         makeButton('复用宿主机默认 Key', buttonValue(session.sessionId, 's1', 'default'), 'primary'),
       );
@@ -2570,19 +2912,55 @@ export class OnboardingWizard {
     await this.restClient.sendDirectMessage(session.chatCode, card, { type: 10 });
   }
 
-  private async sendPollPolicyStepCard(session: WizardSession): Promise<void> {
+  private async sendSizeTierStepCard(session: WizardSession): Promise<void> {
+    const lines =
+      session.mode === 'update'
+        ? [
+            `当前频道规模：**${formatSizeTierLabel(session.sizeTier)}**（\`${session.sizeTier}\`）`,
+            '- **小型熟人频道 (<= 10人)**：新 `!pubg bind` 默认开启自动监控',
+            '- **中大型社区频道 (> 10人)**：新 `!pubg bind` 仅绑定自查，打团靠 `!pubg start` 临时激活',
+            '> 修改规模**不会**悄悄覆盖已有自动日报开关或老玩家的 `auto_watch` 设置。',
+            '请点击下方按钮，或直接回复预计常用人数（正整数，<= 10 归为 small，> 10 归为 large）：',
+          ]
+        : [
+            '请选择本频道的预计规模（也可直接回复正整数人数，`<= 10` 为 small、`> 10` 为 large）：',
+            '- **小型熟人频道 (<= 10人)**：默认开启自动日报；`!pubg bind` 自动开启 `auto_watch`',
+            '- **中大型社区频道 (> 10人)**：默认关闭自动日报（随时可用 `!pubg today` 手动查）；`!pubg bind` 默认仅绑定自查，打团用 `!pubg start` 临时激活',
+          ];
     const buttons: CardButton[] = [
-      makeButton('智能分时段计划表（推荐）', buttonValue(session.sessionId, 's3', 'smart'), 'primary'),
-      makeButton('固定 2 分钟', buttonValue(session.sessionId, 's3', '120'), 'secondary'),
-      makeButton('固定 5 分钟', buttonValue(session.sessionId, 's3', '300'), 'secondary'),
-      makeButton('取消', buttonValue(session.sessionId, 's3', 'cancel'), 'danger'),
+      makeButton('小型熟人频道 (<= 10人)', buttonValue(session.sessionId, 'sz', 'small'), 'primary'),
+      makeButton('中大型社区频道 (> 10人)', buttonValue(session.sessionId, 'sz', 'large'), 'info'),
+      makeButton('取消', buttonValue(session.sessionId, 'sz', 'cancel'), 'danger'),
     ];
     const card = buildCardMessageJson(
-      session.mode === 'update' ? '修改轮询策略' : '步骤 3：选择查询频率',
+      session.mode === 'update' ? '修改频道规模' : '步骤 3：选择频道规模',
+      lines.join('\n'),
+      buttons,
+    );
+    await this.restClient.sendDirectMessage(session.chatCode, card, { type: 10 });
+  }
+
+  private async sendPollPolicyStepCard(session: WizardSession): Promise<void> {
+    const minPoll = this.getEffectiveMinPollSec(session.tier);
+    const buttons: CardButton[] = [
+      makeButton('智能分时段计划表（推荐）', buttonValue(session.sessionId, 's3', 'smart'), 'primary'),
+    ];
+    if (session.tier !== 'shared_trial') {
+      buttons.push(makeButton('固定 2 分钟', buttonValue(session.sessionId, 's3', '120'), 'secondary'));
+    }
+    buttons.push(
+      makeButton('固定 5 分钟', buttonValue(session.sessionId, 's3', '300'), 'secondary'),
+      makeButton('取消', buttonValue(session.sessionId, 's3', 'cancel'), 'danger'),
+    );
+    const card = buildCardMessageJson(
+      session.mode === 'update' ? '修改轮询策略' : '步骤 4：选择查询频率',
       [
         '请选择该频道的自动轮询策略：',
         `- **智能分时段计划表**：高峰高频、深夜低频，节省 API 配额`,
-        `- **固定间隔**：也可直接回复自定义整数秒数（须 >= \`${this.config.minPollIntervalSec}\` 秒，自动关闭计划表）`,
+        `- **固定间隔**：也可直接回复自定义整数秒数（须 >= \`${minPoll}\` 秒，自动关闭计划表）`,
+        ...(session.tier === 'shared_trial'
+          ? ['- `shared_trial` 体验版常态轮询间隔最低 `300` 秒（`!pubg start` 期间临时高频）']
+          : []),
       ].join('\n'),
       buttons,
     );
@@ -2595,7 +2973,7 @@ export class OnboardingWizard {
       makeButton('关闭复盘', buttonValue(session.sessionId, 's4', 'off'), 'secondary'),
       makeButton('配置自定义 OpenAI 兼容中转站', buttonValue(session.sessionId, 's4', 'custom'), 'info'),
     ];
-    if (this.hasDefaultLlm()) {
+    if (this.hasDefaultLlm() && session.tier !== 'shared_trial') {
       buttons.push(
         makeButton('复用宿主机默认 AI', buttonValue(session.sessionId, 's4', 'default'), 'success'),
       );
@@ -2603,8 +2981,8 @@ export class OnboardingWizard {
     buttons.push(makeButton('取消', buttonValue(session.sessionId, 's4', 'cancel'), 'danger'));
 
     const card = buildCardMessageJson(
-      session.mode === 'update' ? '修改 AI 复盘配置' : '步骤 4：配置 AI 复盘模式',
-      '请选择单局与每日战况的复盘点评方式（自定义中转站强制公网 HTTPS 并禁内网 SSRF）：',
+      session.mode === 'update' ? '修改 AI 复盘配置' : '步骤 5：配置 AI 复盘模式',
+      '请选择单局与每日战况的复盘点评方式（自定义中转站强制公网 HTTPS 并禁内网 SSRF，外部频道不支持自定义系统提示词）：',
       buttons,
     );
     await this.restClient.sendDirectMessage(session.chatCode, card, { type: 10 });
@@ -2616,11 +2994,20 @@ export class OnboardingWizard {
     role: ChannelGovernanceRole,
   ): Promise<void> {
     const paused = new MatchStore(this.db, record.channelId, this.nowMs).isAutoPushPaused();
+    const keyDesc = record.useSharedPubgPool
+      ? '`共享 PUBG Key 池`'
+      : record.useDefaultPubgKey
+        ? '`复用宿主机默认 Key`'
+        : record.pubgApiKey
+          ? `\`${formatMaskedSecretSummary(record.pubgApiKey)}\``
+          : '`未配置`';
     const lines = [
       `- 频道：\`${record.channelId}\`${record.channelName ? `（${escapeKMarkdown(record.channelName)}）` : ''}`,
       `- 运行状态：${record.enabled ? (paused ? '已暂停自动推送' : '运行中') : '已停用'}`,
-      `- PUBG Key：${record.useDefaultPubgKey ? '`复用宿主机默认 Key`' : record.pubgApiKey ? `\`${formatMaskedSecretSummary(record.pubgApiKey)}\`` : '`未配置`'}`,
+      `- 规模与等级：${formatSizeTierLabel(record.sizeTier)} · \`${record.tier}\`（自动关注上限 ${record.maxAutoWatch}）`,
+      `- PUBG Key：${keyDesc}`,
       `- 轮询策略：${formatPollPolicyLabel(record.pollIntervalSec, record.pollSchedule ?? [])}`,
+      `- 自动日报：${record.dailySummaryEnabled ? '已开启' : '已关闭'}`,
       `- 月度战报：${record.monthlySummaryEnabled ? '已开启（每月 1 日推送）' : '已关闭'}`,
       `- AI 复盘：${formatAdviceModeSummary(record)}`,
       `- 管理员数：${record.adminKookIds.length} 人（所有者：\`${record.ownerKookId}\`）`,
@@ -2628,6 +3015,7 @@ export class OnboardingWizard {
 
     const buttons: CardButton[] = [
       makeButton('更换 PUBG Key', buttonValue(session.sessionId, 'cm', 'pubg'), 'primary'),
+      makeButton('修改频道规模', buttonValue(session.sessionId, 'cm', 'size'), 'secondary'),
       makeButton('修改轮询策略', buttonValue(session.sessionId, 'cm', 'poll'), 'secondary'),
       makeButton('配置 AI', buttonValue(session.sessionId, 'cm', 'llm'), 'info'),
       makeButton(
@@ -2701,6 +3089,10 @@ export class OnboardingWizard {
     step: WizardStep;
     expiresAtMs: number;
   }): WizardSession {
+    const initialTier: ChannelTier = this.config.defaults.tier ?? DEFAULT_CHANNEL_TIER;
+    const initialSizeTier: ChannelSizeTier =
+      this.config.defaults.sizeTier ?? DEFAULT_CHANNEL_SIZE_TIER;
+    const minPoll = this.getEffectiveMinPollSec(initialTier);
     return {
       sessionId: params.sessionId,
       userId: params.userId,
@@ -2711,26 +3103,41 @@ export class OnboardingWizard {
       ...(params.channelName !== undefined ? { channelName: params.channelName } : {}),
       step: params.step,
       expiresAtMs: params.expiresAtMs,
+      tier: initialTier,
+      sizeTier: initialSizeTier,
+      dailySummaryEnabled: initialSizeTier === 'small',
+      useSharedPubgPool: false,
       useDefaultPubgKey: false,
       pubgRateLimitRpm: this.config.defaults.pubgRateLimitRpm,
       pubgPlatform: this.config.defaults.pubgPlatform,
       initialPlayers: [],
-      pollIntervalSec: Math.max(
-        this.config.minPollIntervalSec,
-        this.config.defaults.pollIntervalSec,
-      ),
-      pollSchedule: this.getDefaultSmartSchedule(),
+      pollIntervalSec: Math.max(minPoll, this.config.defaults.pollIntervalSec),
+      pollSchedule: this.getDefaultSmartSchedule(minPoll),
       adviceMode: 'rules',
       useDefaultLlm: false,
       llmStyle: 'balanced',
     };
   }
 
-  private getDefaultSmartSchedule(): PollScheduleEntry[] {
-    if (this.config.defaults.pollSchedule.length > 0) {
-      return this.config.defaults.pollSchedule.map((entry) => ({ ...entry }));
-    }
-    return DEFAULT_SMART_POLL_SCHEDULE.map((entry) => ({ ...entry }));
+  private getEffectiveMinPollSec(tier: ChannelTier): number {
+    return tier === 'shared_trial'
+      ? Math.max(300, this.config.minPollIntervalSec)
+      : this.config.minPollIntervalSec;
+  }
+
+  private getDefaultSmartSchedule(minPollSec = this.config.minPollIntervalSec): PollScheduleEntry[] {
+    const source =
+      this.config.defaults.pollSchedule.length > 0
+        ? this.config.defaults.pollSchedule
+        : DEFAULT_SMART_POLL_SCHEDULE;
+    return source.map((entry) => ({
+      ...entry,
+      intervalSec: Math.max(minPollSec, entry.intervalSec),
+    }));
+  }
+
+  private hasSharedPubgPool(): boolean {
+    return this.config.sharedPubgPoolAvailable === true || this.sharedPubgPoolClient !== undefined;
   }
 
   private hasDefaultPubgKey(): boolean {
@@ -2756,8 +3163,24 @@ export class OnboardingWizard {
     return this.config.superAdminKookIds.includes(userId);
   }
 
+  private hydrateSessionFromRecord(session: WizardSession, record: DynamicChannelRecord): void {
+    session.tier = record.tier;
+    session.sizeTier = record.sizeTier;
+    session.dailySummaryEnabled = record.dailySummaryEnabled;
+    session.useSharedPubgPool = record.useSharedPubgPool;
+    session.pubgPlatform = record.pubgPlatform;
+    session.pubgRateLimitRpm = record.pubgRateLimitRpm;
+    session.pollIntervalSec = record.pollIntervalSec;
+    session.pollSchedule = record.pollSchedule ?? [];
+    session.adviceMode = record.adviceMode;
+    session.useDefaultPubgKey = record.useDefaultPubgKey;
+    session.useDefaultLlm = record.useDefaultLlm;
+    session.llmStyle = record.llmStyle;
+  }
+
   private needsInviteCode(userId: string, mode: 'create' | 'update'): boolean {
-    return mode === 'create' && this.config.inviteCodeRequired && !this.isSuperAdmin(userId);
+    const required = this.isInviteCodeRequired?.() ?? this.config.inviteCodeRequired;
+    return mode === 'create' && required && !this.isSuperAdmin(userId);
   }
 
   private async resolveChannelGovernanceRole(

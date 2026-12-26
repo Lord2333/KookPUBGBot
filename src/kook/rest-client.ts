@@ -1,3 +1,5 @@
+import type { KookQuotaGuardLike } from './quota-guard.js';
+
 const DEFAULT_BASE_URL = 'https://www.kookapp.cn';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_RETRIES = 3;
@@ -15,6 +17,11 @@ export interface KookRestClientOptions {
   maxConcurrentRequests?: number;
   maxRateLimitWaitMs?: number;
   nowMs?: () => number;
+  quotaGuard?: KookQuotaGuardLike;
+}
+
+export interface SendChannelImageOptions {
+  replyMsgId?: string;
 }
 
 export interface SendChannelMessageOptions {
@@ -28,6 +35,33 @@ export interface SendDirectMessageOptions {
   type?: 1 | 9 | 10;
   quoteMsgId?: string;
   replyMsgId?: string;
+}
+
+export interface KookCurrentUser {
+  id: string;
+  username: string;
+  clientId?: string | null;
+}
+
+export interface KookGuildListItem {
+  id: string;
+  name: string;
+  userId: string;
+  icon?: string;
+  topic?: string;
+  region?: string;
+  defaultChannelId?: string;
+  welcomeChannelId?: string;
+}
+
+export interface KookGuildListResponse {
+  items: KookGuildListItem[];
+  meta: {
+    page: number;
+    pageTotal: number;
+    pageSize: number;
+    total: number;
+  };
 }
 
 export interface KookUserChatSession {
@@ -240,6 +274,7 @@ export class KookRestClient {
   private readonly maxConcurrentRequests: number;
   private readonly maxRateLimitWaitMs: number;
   private readonly nowMs: () => number;
+  private readonly quotaGuard?: KookQuotaGuardLike;
 
   private activeRequests = 0;
   private readonly slotWaiters: Array<() => void> = [];
@@ -279,6 +314,7 @@ export class KookRestClient {
     this.maxConcurrentRequests = maxConcurrentRequests;
     this.maxRateLimitWaitMs = maxRateLimitWaitMs;
     this.nowMs = options.nowMs ?? (() => Date.now());
+    this.quotaGuard = options.quotaGuard;
   }
 
   async uploadAsset(png: Buffer, filename: string): Promise<string> {
@@ -300,14 +336,28 @@ export class KookRestClient {
     return requireStringField(asRecord(data), 'url', endpoint);
   }
 
-  async sendChannelImage(channelId: string, imageUrl: string): Promise<{ msgId: string }> {
+  async sendChannelImage(
+    channelId: string,
+    imageUrl: string,
+    options?: SendChannelImageOptions,
+  ): Promise<{ msgId: string }> {
     const endpoint = '/api/v3/message/create';
-    const data = await this.postJson(endpoint, {
+    const body: Record<string, unknown> = {
       type: 2,
       target_id: channelId,
       content: imageUrl,
+    };
+    const replyMsgId = options?.replyMsgId?.trim();
+    if (replyMsgId) {
+      body.reply_msg_id = replyMsgId;
+    }
+    const data = await this.postJson(endpoint, body);
+    const msgId = requireStringField(asRecord(data), 'msg_id', endpoint);
+    this.quotaGuard?.recordSend({
+      channelId,
+      kind: replyMsgId ? 'discounted_reply' : 'billed',
     });
-    return { msgId: requireStringField(asRecord(data), 'msg_id', endpoint) };
+    return { msgId };
   }
 
   async sendChannelMessage(
@@ -335,7 +385,16 @@ export class KookRestClient {
     }
 
     const data = await this.postJson(endpoint, body);
-    return { msgId: requireStringField(asRecord(data), 'msg_id', endpoint) };
+    const msgId = requireStringField(asRecord(data), 'msg_id', endpoint);
+    this.quotaGuard?.recordSend({
+      channelId,
+      kind: resolvedOptions.tempTargetId
+        ? 'free_temp'
+        : resolvedOptions.replyMsgId
+          ? 'discounted_reply'
+          : 'billed',
+    });
+    return { msgId };
   }
 
   async deleteChannelMessage(msgId: string): Promise<void> {
@@ -380,7 +439,89 @@ export class KookRestClient {
     }
 
     const data = await this.postJson(endpoint, body);
-    return { msgId: requireStringField(asRecord(data), 'msg_id', endpoint) };
+    const msgId = requireStringField(asRecord(data), 'msg_id', endpoint);
+    this.quotaGuard?.recordSend({
+      channelId: null,
+      kind: options?.replyMsgId ? 'discounted_reply' : 'billed',
+    });
+    return { msgId };
+  }
+
+  async getCurrentUser(): Promise<KookCurrentUser> {
+    const endpoint = '/api/v3/user/me';
+    const record = asRecord(await this.getJson(endpoint));
+    const rawClientId = record?.client_id;
+    const clientId =
+      typeof rawClientId === 'string' && rawClientId.trim().length > 0
+        ? rawClientId.trim()
+        : rawClientId === null
+          ? null
+          : undefined;
+    return {
+      id: requireStringField(record, 'id', endpoint),
+      username: typeof record?.username === 'string' ? record.username : '',
+      ...(clientId !== undefined ? { clientId } : {}),
+    };
+  }
+
+  async getGuildList(page = 1, pageSize = 50): Promise<KookGuildListResponse> {
+    if (!Number.isInteger(page) || page < 1) {
+      throw new RangeError(`KookRestClient getGuildList page must be a positive integer, got ${page}`);
+    }
+    if (!Number.isInteger(pageSize) || pageSize < 1) {
+      throw new RangeError(
+        `KookRestClient getGuildList pageSize must be a positive integer, got ${pageSize}`,
+      );
+    }
+
+    const endpoint = `/api/v3/guild/list?page=${encodeURIComponent(String(page))}&page_size=${encodeURIComponent(String(pageSize))}`;
+    const record = asRecord(await this.getJson(endpoint));
+
+    const items: KookGuildListItem[] = [];
+    if (Array.isArray(record?.items)) {
+      for (const rawItem of record.items) {
+        const item = asRecord(rawItem);
+        const id = asOptionalNonEmptyString(item?.id);
+        if (!item || !id) {
+          continue;
+        }
+        const icon = asOptionalNonEmptyString(item.icon);
+        const topic = asOptionalNonEmptyString(item.topic);
+        const region = asOptionalNonEmptyString(item.region);
+        const defaultChannelId = asOptionalNonEmptyString(item.default_channel_id);
+        const welcomeChannelId = asOptionalNonEmptyString(item.welcome_channel_id);
+        items.push({
+          id,
+          name: typeof item.name === 'string' ? item.name : '',
+          userId: typeof item.user_id === 'string' ? item.user_id : '',
+          ...(icon !== undefined ? { icon } : {}),
+          ...(topic !== undefined ? { topic } : {}),
+          ...(region !== undefined ? { region } : {}),
+          ...(defaultChannelId !== undefined ? { defaultChannelId } : {}),
+          ...(welcomeChannelId !== undefined ? { welcomeChannelId } : {}),
+        });
+      }
+    }
+
+    const metaRecord = asRecord(record?.meta);
+    return {
+      items,
+      meta: {
+        page: asFiniteNumber(metaRecord?.page) ?? page,
+        pageTotal: asFiniteNumber(metaRecord?.page_total) ?? (items.length > 0 ? 1 : 0),
+        pageSize: asFiniteNumber(metaRecord?.page_size) ?? pageSize,
+        total: asFiniteNumber(metaRecord?.total) ?? items.length,
+      },
+    };
+  }
+
+  async leaveGuild(guildId: string): Promise<void> {
+    const trimmedGuildId = guildId.trim();
+    if (trimmedGuildId.length === 0) {
+      throw new Error('KookRestClient leaveGuild requires a non-empty guildId');
+    }
+    const endpoint = '/api/v3/guild/leave';
+    await this.postJson(endpoint, { guild_id: trimmedGuildId });
   }
 
   async getGuildView(guildId: string): Promise<KookGuildView> {
@@ -601,16 +742,14 @@ export class KookRestClient {
     if (remaining === null || remaining > 0) {
       return;
     }
+    const now = this.nowMs();
     const resetWaitMs = parseRateLimitResetMs(
       headers.get('x-rate-limit-reset'),
-      this.nowMs(),
+      now,
       this.maxRateLimitWaitMs,
     );
     if (resetWaitMs !== null && resetWaitMs > 0) {
-      this.rateLimitBlockedUntilMs = Math.max(
-        this.rateLimitBlockedUntilMs,
-        this.nowMs() + resetWaitMs,
-      );
+      this.rateLimitBlockedUntilMs = Math.max(this.rateLimitBlockedUntilMs, now + resetWaitMs);
     }
   }
 

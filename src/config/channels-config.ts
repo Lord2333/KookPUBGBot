@@ -39,6 +39,28 @@ export const DEFAULT_SMART_POLL_SCHEDULE: readonly PollScheduleEntry[] = Object.
 
 export type ChannelSource = 'file' | 'legacy_env' | 'dynamic';
 
+export const CHANNEL_TIERS = ['shared_trial', 'byok_standard', 'vip'] as const;
+export type ChannelTier = (typeof CHANNEL_TIERS)[number];
+
+export const CHANNEL_SIZE_TIERS = ['small', 'large'] as const;
+export type ChannelSizeTier = (typeof CHANNEL_SIZE_TIERS)[number];
+
+export const DEFAULT_CHANNEL_TIER: ChannelTier = 'byok_standard';
+export const DEFAULT_CHANNEL_SIZE_TIER: ChannelSizeTier = 'small';
+export const DEFAULT_DAILY_MSG_CAP = 400;
+
+export function defaultMaxAutoWatchForTier(tier: ChannelTier): number {
+  switch (tier) {
+    case 'shared_trial':
+      return 10;
+    case 'vip':
+      return 30;
+    case 'byok_standard':
+    default:
+      return 20;
+  }
+}
+
 export interface ChannelLlmConfig extends LlmConfig {
   allowPrivateUrl: boolean;
 }
@@ -64,8 +86,14 @@ export interface ChannelConfig {
   includeArcade: boolean;
   includeCustom: boolean;
   dailySummaryEnabled: boolean;
-  // Optional on ChannelConfig for Wave 1 compatibility with unmigrated callers; always populated by loadFileChannelsConfig.
+  // Optional on ChannelConfig for backwards compatibility with unmigrated callers; always populated by loadFileChannelsConfig.
   monthlySummaryEnabled?: boolean;
+  tier?: ChannelTier;
+  sizeTier?: ChannelSizeTier;
+  maxAutoWatch?: number;
+  useSharedPubgPool?: boolean;
+  sharedPubgKeyId?: string | null;
+  dailyMsgCap?: number;
   timezone: string;
   adviceMode: AdviceMode;
   llm?: ChannelLlmConfig;
@@ -74,6 +102,12 @@ export interface ChannelConfig {
 
 export type LoadedChannelConfig = ChannelConfig & {
   monthlySummaryEnabled: boolean;
+  tier: ChannelTier;
+  sizeTier: ChannelSizeTier;
+  maxAutoWatch: number;
+  useSharedPubgPool: boolean;
+  sharedPubgKeyId: string | null;
+  dailyMsgCap: number;
 };
 
 export interface ChannelFileLlmInput {
@@ -105,6 +139,12 @@ export interface ChannelFileDefaultsInput {
   includeCustom?: boolean;
   dailySummaryEnabled?: boolean;
   monthlySummaryEnabled?: boolean;
+  tier?: ChannelTier;
+  sizeTier?: ChannelSizeTier;
+  maxAutoWatch?: number;
+  useSharedPubgPool?: boolean;
+  sharedPubgKeyId?: string | null;
+  dailyMsgCap?: number;
   timezone?: string;
   adviceMode?: AdviceMode;
   llm?: ChannelFileLlmInput;
@@ -141,8 +181,14 @@ export interface ChannelDefaultsConfig {
   includeArcade: boolean;
   includeCustom: boolean;
   dailySummaryEnabled: boolean;
-  // Optional on ChannelDefaultsConfig for Wave 1 compatibility; always populated by loadFileChannelsConfig.
+  // Optional on ChannelDefaultsConfig for backwards compatibility; always populated by loadFileChannelsConfig.
   monthlySummaryEnabled?: boolean;
+  tier?: ChannelTier;
+  sizeTier?: ChannelSizeTier;
+  maxAutoWatch?: number;
+  useSharedPubgPool?: boolean;
+  sharedPubgKeyId?: string | null;
+  dailyMsgCap?: number;
   timezone: string;
   adviceMode: AdviceMode;
   llm?: Partial<ChannelLlmConfig>;
@@ -151,6 +197,12 @@ export interface ChannelDefaultsConfig {
 
 export type LoadedChannelDefaultsConfig = ChannelDefaultsConfig & {
   monthlySummaryEnabled: boolean;
+  tier: ChannelTier;
+  sizeTier: ChannelSizeTier;
+  maxAutoWatch: number;
+  useSharedPubgPool: boolean;
+  sharedPubgKeyId: string | null;
+  dailyMsgCap: number;
 };
 
 export interface LoadedChannelsResult {
@@ -226,6 +278,12 @@ const defaultsFileFieldsShape = {
   includeCustom: z.boolean().optional(),
   dailySummaryEnabled: z.boolean().optional(),
   monthlySummaryEnabled: z.boolean().optional(),
+  tier: z.enum(CHANNEL_TIERS).optional(),
+  sizeTier: z.enum(CHANNEL_SIZE_TIERS).optional(),
+  maxAutoWatch: z.number().int().min(1).max(100).optional(),
+  useSharedPubgPool: z.boolean().optional(),
+  sharedPubgKeyId: nonEmptyTrimmedString.nullable().optional(),
+  dailyMsgCap: z.number().int().min(10).max(5000).optional(),
   timezone: nonEmptyTrimmedString.optional(),
   adviceMode: z.enum(ADVICE_MODES).optional(),
   llm: llmFileSchema.optional(),
@@ -367,6 +425,12 @@ function buildDefaultsFromEnv(
     includeCustom: config.includeCustom,
     dailySummaryEnabled: config.dailySummaryEnabled,
     monthlySummaryEnabled: config.monthlySummaryEnabled ?? DEFAULT_MONTHLY_SUMMARY_ENABLED,
+    tier: DEFAULT_CHANNEL_TIER,
+    sizeTier: DEFAULT_CHANNEL_SIZE_TIER,
+    maxAutoWatch: defaultMaxAutoWatchForTier(DEFAULT_CHANNEL_TIER),
+    useSharedPubgPool: false,
+    sharedPubgKeyId: null,
+    dailyMsgCap: DEFAULT_DAILY_MSG_CAP,
     timezone: config.timezone,
     adviceMode: config.adviceMode,
     ...(llmDefaults !== undefined ? { llm: llmDefaults } : {}),
@@ -516,6 +580,12 @@ export function loadFileChannelsConfig(
         includeCustom: config.includeCustom,
         dailySummaryEnabled: config.dailySummaryEnabled,
         monthlySummaryEnabled: defaults.monthlySummaryEnabled,
+        tier: defaults.tier,
+        sizeTier: defaults.sizeTier,
+        maxAutoWatch: defaults.maxAutoWatch,
+        useSharedPubgPool: defaults.useSharedPubgPool,
+        sharedPubgKeyId: defaults.sharedPubgKeyId,
+        dailyMsgCap: defaults.dailyMsgCap,
         timezone: config.timezone,
         adviceMode: config.adviceMode,
         ...(legacyLlm !== undefined ? { llm: legacyLlm } : {}),
@@ -638,6 +708,27 @@ export function loadFileChannelsConfig(
     }
     if (fileDefaults.monthlySummaryEnabled !== undefined) {
       defaults.monthlySummaryEnabled = fileDefaults.monthlySummaryEnabled;
+    }
+    if (fileDefaults.tier !== undefined) {
+      defaults.tier = fileDefaults.tier;
+      if (fileDefaults.maxAutoWatch === undefined) {
+        defaults.maxAutoWatch = defaultMaxAutoWatchForTier(fileDefaults.tier);
+      }
+    }
+    if (fileDefaults.sizeTier !== undefined) {
+      defaults.sizeTier = fileDefaults.sizeTier;
+    }
+    if (fileDefaults.maxAutoWatch !== undefined) {
+      defaults.maxAutoWatch = fileDefaults.maxAutoWatch;
+    }
+    if (fileDefaults.useSharedPubgPool !== undefined) {
+      defaults.useSharedPubgPool = fileDefaults.useSharedPubgPool;
+    }
+    if (fileDefaults.sharedPubgKeyId !== undefined) {
+      defaults.sharedPubgKeyId = fileDefaults.sharedPubgKeyId;
+    }
+    if (fileDefaults.dailyMsgCap !== undefined) {
+      defaults.dailyMsgCap = fileDefaults.dailyMsgCap;
     }
     if (fileDefaults.timezone !== undefined) {
       if (!validateTimezone(fileDefaults.timezone)) {
@@ -809,6 +900,17 @@ export function loadFileChannelsConfig(
       warnings.push(retentionWarning);
     }
 
+    const tier = entry.tier ?? defaults.tier;
+    const sizeTier = entry.sizeTier ?? defaults.sizeTier;
+    const maxAutoWatch =
+      entry.maxAutoWatch ??
+      fileDefaults?.maxAutoWatch ??
+      defaultMaxAutoWatchForTier(tier);
+    const useSharedPubgPool = entry.useSharedPubgPool ?? defaults.useSharedPubgPool;
+    const sharedPubgKeyId =
+      entry.sharedPubgKeyId !== undefined ? entry.sharedPubgKeyId : defaults.sharedPubgKeyId;
+    const dailyMsgCap = entry.dailyMsgCap ?? defaults.dailyMsgCap;
+
     channels.push({
       channelId: entry.channelId,
       ...(entry.guildId !== undefined ? { guildId: entry.guildId } : {}),
@@ -834,6 +936,12 @@ export function loadFileChannelsConfig(
       includeCustom: entry.includeCustom ?? defaults.includeCustom,
       dailySummaryEnabled: entry.dailySummaryEnabled ?? defaults.dailySummaryEnabled,
       monthlySummaryEnabled: entry.monthlySummaryEnabled ?? defaults.monthlySummaryEnabled,
+      tier,
+      sizeTier,
+      maxAutoWatch,
+      useSharedPubgPool,
+      sharedPubgKeyId,
+      dailyMsgCap,
       timezone,
       adviceMode,
       ...(llm !== undefined ? { llm } : {}),

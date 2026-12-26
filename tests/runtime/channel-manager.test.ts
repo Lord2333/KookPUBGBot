@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { gzipSync } from 'node:zlib';
 import type { Dispatcher } from 'undici';
@@ -7,12 +10,19 @@ import type {
   ChannelDefaultsConfig,
 } from '../../src/config/channels-config.js';
 import type { AppConfig } from '../../src/config/env.js';
+import { KookQuotaGuard } from '../../src/kook/quota-guard.js';
+import { MatchProcessor } from '../../src/pipeline/match-processor.js';
+import { MonthlySummaryService } from '../../src/pipeline/monthly-summary.js';
 import { TelemetrySemaphore } from '../../src/pipeline/telemetry-semaphore.js';
 import { PubgKeyPool } from '../../src/pubg/key-pool.js';
 import { PubgReadCache } from '../../src/pubg/match-cache.js';
 import type { PubgResponseLike } from '../../src/pubg/client.js';
+import { buildSharedKeyAad, SharedPubgKeyManager } from '../../src/pubg/shared-key-pool.js';
+import { AssetUrlCache } from '../../src/render/asset-url-cache.js';
 import {
   ChannelManager,
+  deriveChannelStatus,
+  PublicModeReloadNotSupportedError,
   type ChannelManagerOptions,
 } from '../../src/runtime/channel-manager.js';
 import {
@@ -21,9 +31,15 @@ import {
   type ChannelKookErrorAlert,
   type ChannelRuntimeLogger,
 } from '../../src/runtime/channel-runtime.js';
-import { parseMasterKey, SecretBox } from '../../src/security/secret-box.js';
+import { fingerprintSecret, parseMasterKey, SecretBox } from '../../src/security/secret-box.js';
 import { ChannelStore } from '../../src/storage/channel-store.js';
 import { openDatabase } from '../../src/storage/db.js';
+import { GuildStore } from '../../src/storage/guild-store.js';
+import { SharedKeyStore } from '../../src/storage/shared-key-store.js';
+import {
+  SYSTEM_SETTING_KEYS,
+  SystemSettingsStore,
+} from '../../src/storage/system-settings-store.js';
 import type { MatchReportViewModel } from '../../src/render/card-html.js';
 import type { DailySummaryCardViewModel } from '../../src/render/daily-card-html.js';
 
@@ -834,7 +850,7 @@ describe('ChannelManager & ChannelRuntime', () => {
     await manager.disableDynamicChannel('ch-override');
     expect(manager.getChannel('ch-override')).toBeUndefined();
 
-    // Dynamic channel with allowPrivateUrl in ChannelRuntime still forced to false
+    // Dynamic channel with explicit allowPrivateUrl initializes LLM circuit breaker cleanly
     const dynamicRt = new ChannelRuntime({
       db,
       config: {
@@ -1233,5 +1249,931 @@ describe('ChannelManager & ChannelRuntime', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('ignores file/legacy channels in public profile, warns on residual channels.json, throws PublicModeReloadNotSupportedError, and reads dynamic limits from systemSettingsStore (RF-4)', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'kook-pubg-public-'));
+    try {
+      const residualPath = join(tempDir, 'channels.json');
+      writeFileSync(residualPath, '{"channels":[]}', 'utf8');
+
+      const { db, channelStore } = setupDb();
+      const systemSettingsStore = new SystemSettingsStore(db);
+      const guildStore = new GuildStore(db);
+      guildStore.upsertGuild({ guildId: 'g-pub-1', name: 'Pub Guild 1' });
+      guildStore.upsertGuild({ guildId: 'g-pub-2', name: 'Pub Guild 2' });
+      guildStore.upsertGuild({ guildId: 'g-pub-exited', name: 'Exited Guild' });
+      guildStore.markExited(
+        'g-pub-exited',
+        new Date(BASE_NOW_MS - 3600_000).toISOString(),
+        new Date(BASE_NOW_MS + 6 * 86_400_000).toISOString(),
+      );
+
+      channelStore.insertChannel({
+        channelId: 'ch-pub-1',
+        guildId: 'g-pub-1',
+        ownerKookId: 'owner-1',
+        pubgApiKey: 'pub-key-1',
+      });
+      channelStore.insertChannel({
+        channelId: 'ch-pub-2',
+        guildId: 'g-pub-2',
+        ownerKookId: 'owner-2',
+        pubgApiKey: 'pub-key-2',
+      });
+      channelStore.insertChannel({
+        channelId: 'ch-pub-exited',
+        guildId: 'g-pub-exited',
+        ownerKookId: 'owner-3',
+        pubgApiKey: 'pub-key-3',
+      });
+      channelStore.insertChannel({
+        channelId: 'ch-pub-hib',
+        guildId: 'g-pub-1',
+        ownerKookId: 'owner-4',
+        pubgApiKey: 'pub-key-4',
+        hibernatedAt: new Date(BASE_NOW_MS - 86_400_000).toISOString(),
+      });
+
+      const pubgKeyPool = new PubgKeyPool({
+        fetchImpl: vi.fn(async () => makeJsonPubgResponse(makePlayerApiPayload([]))),
+      });
+      activePools.push(pubgKeyPool);
+      const logger = createSilentLogger();
+
+      const manager = new ChannelManager({
+        db,
+        appConfig: makeAppConfig({
+          deploymentProfile: 'public',
+          channelsFilePath: residualPath,
+          maxActiveChannels: 1,
+        }),
+        defaults: makeDefaults(),
+        fileChannels: [
+          makeFileChannel('ch-file-ignored', { source: 'file', pubgApiKey: 'ignored-file-key' }),
+          makeFileChannel('ch-legacy-ignored', { source: 'legacy_env', pubgApiKey: 'ignored-legacy-key' }),
+        ],
+        channelStore,
+        systemSettingsStore,
+        guildStore,
+        pubgKeyPool,
+        matchCache: new PubgReadCache(),
+        telemetrySemaphore: new TelemetrySemaphore(1),
+        cardRenderer: {
+          render: vi.fn(async () => Buffer.from('png')),
+          renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+          renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
+        },
+        kookClient: {
+          uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+          sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+          sendChannelMessage: vi.fn(async () => ({ msgId: 'm2' })),
+        },
+        logger,
+        nowMs: () => BASE_NOW_MS,
+        runPollersImmediatelyOnStart: false,
+        maxStartupJitterMs: 0,
+      });
+      activeManagers.push(manager);
+
+      // Should warn about residual channels.json / ignored file entries
+      const warnText = (logger.warn as ReturnType<typeof vi.fn>).mock.calls
+        .map((c) => JSON.stringify(c))
+        .join('\n');
+      expect(warnText).toContain('channels.json');
+
+      // Reload MUST throw PublicModeReloadNotSupportedError in public mode
+      await expect(manager.reloadFileChannels()).rejects.toBeInstanceOf(
+        PublicModeReloadNotSupportedError,
+      );
+      await expect(manager.reconcileFileChannels([])).rejects.toBeInstanceOf(
+        PublicModeReloadNotSupportedError,
+      );
+
+      // Fallback to appConfig.maxActiveChannels (1) when DB has no limits override
+      expect(manager.getMaxActiveChannels()).toBe(1);
+      // DB system_settings overrides .env default
+      systemSettingsStore.set(
+        SYSTEM_SETTING_KEYS.limits,
+        { maxActiveChannels: 5, idleHibernateDays: 14 },
+        'admin_api',
+      );
+      expect(manager.getMaxActiveChannels()).toBe(5);
+
+      await manager.startAll();
+      // File/legacy/exited/hibernated channels are all skipped; only the 2 active DB channels start
+      expect(manager.getChannel('ch-file-ignored')).toBeUndefined();
+      expect(manager.getChannel('ch-legacy-ignored')).toBeUndefined();
+      expect(manager.getChannel('ch-pub-exited')).toBeUndefined();
+      expect(manager.getChannel('ch-pub-hib')).toBeUndefined();
+      expect(manager.getChannel('ch-pub-1')).toBeDefined();
+      expect(manager.getChannel('ch-pub-2')).toBeDefined();
+      expect(manager.getActiveChannelCount()).toBe(2);
+      expect(manager.isFileManagedChannel('ch-file-ignored')).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('manages shared PUBG key pool assignment, hard bounds, pause/resume without clobbering manual pause, and 401 failover hot-migration (RF-5)', async () => {
+    const now = BASE_NOW_MS;
+    const { db, secretBox, channelStore } = setupDb();
+    const sharedKeyStore = new SharedKeyStore(db, () => new Date(now).toISOString());
+    const badSharedKey = 'shared-key-bad-secret-token-111';
+    const goodSharedKey = 'shared-key-good-secret-token-222';
+    const fpBad = fingerprintSecret(badSharedKey);
+    const fpGood = fingerprintSecret(goodSharedKey);
+
+    sharedKeyStore.create({
+      id: 'sk-1',
+      label: 'Shared Key 1',
+      apiKeyEnc: secretBox.encrypt(badSharedKey, buildSharedKeyAad('sk-1')),
+      keyFingerprint: fpBad,
+      configuredRpm: 10,
+      enabled: true,
+      healthStatus: 'healthy',
+    });
+    sharedKeyStore.create({
+      id: 'sk-2',
+      label: 'Shared Key 2',
+      apiKeyEnc: secretBox.encrypt(goodSharedKey, buildSharedKeyAad('sk-2')),
+      keyFingerprint: fpGood,
+      configuredRpm: 15,
+      enabled: true,
+      healthStatus: 'healthy',
+    });
+
+    const fetchImpl = vi.fn(async (_url: string, init?: { headers?: Record<string, string> }) => {
+      const auth = init?.headers?.Authorization ?? '';
+      if (auth.includes(badSharedKey)) {
+        return makeJsonPubgResponse({ errors: [{ title: 'Unauthorized' }] }, 401);
+      }
+      return makeJsonPubgResponse(makePlayerApiPayload([]));
+    });
+
+    const pubgKeyPool = new PubgKeyPool({ fetchImpl, nowMs: () => now, sleepMs: async () => {} });
+    activePools.push(pubgKeyPool);
+
+    let managerRef!: ChannelManager;
+    const sharedPubgKeyManager = new SharedPubgKeyManager({
+      store: sharedKeyStore,
+      secretBox,
+      keyPool: pubgKeyPool,
+      listChannelsUsingKey: (keyId) => channelStore.listUsingSharedKey(keyId).map((c) => c.channelId),
+      reassignChannelKey: async (channelId, toKeyId) => {
+        channelStore.updateChannel(channelId, { sharedPubgKeyId: toKeyId });
+        const rec = channelStore.findByChannelId(channelId);
+        if (rec) {
+          await managerRef.upsertDynamicChannel(rec);
+        }
+      },
+      nowMs: () => now,
+    });
+
+    // Shared trial channels with intentionally aggressive values to test hard bounds clamping
+    channelStore.insertChannel({
+      channelId: 'ch-sh-1',
+      guildId: 'g-sh-1',
+      ownerKookId: 'o-1',
+      tier: 'shared_trial',
+      useSharedPubgPool: true,
+      sharedPubgKeyId: 'sk-1',
+      pollIntervalSec: 60, // should clamp >= 300
+      maxAutoWatch: 50, // should clamp <= 10
+    });
+    channelStore.insertChannel({
+      channelId: 'ch-sh-2',
+      guildId: 'g-sh-2',
+      ownerKookId: 'o-2',
+      tier: 'shared_trial',
+      useSharedPubgPool: true,
+      sharedPubgKeyId: 'sk-1',
+      pollIntervalSec: 120,
+      maxAutoWatch: 25,
+    });
+    channelStore.insertChannel({
+      channelId: 'ch-byok-1',
+      guildId: 'g-byok-1',
+      ownerKookId: 'o-3',
+      tier: 'byok_standard',
+      useSharedPubgPool: false,
+      pubgApiKey: 'byok-secret-key',
+      pollIntervalSec: 60,
+      maxAutoWatch: 20,
+    });
+
+    const manager = new ChannelManager({
+      db,
+      appConfig: makeAppConfig({ deploymentProfile: 'public', maxActiveChannels: 10 }),
+      defaults: makeDefaults(),
+      fileChannels: [],
+      channelStore,
+      sharedPubgKeyManager,
+      pubgKeyPool,
+      matchCache: new PubgReadCache({ nowMs: () => now }),
+      telemetrySemaphore: new TelemetrySemaphore(1),
+      cardRenderer: {
+        render: vi.fn(async () => Buffer.from('png')),
+        renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
+      },
+      kookClient: {
+        uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+        sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+        sendChannelMessage: vi.fn(async () => ({ msgId: 'm2' })),
+      },
+      logger: createSilentLogger(),
+      nowMs: () => now,
+      runPollersImmediatelyOnStart: false,
+      maxStartupJitterMs: 0,
+    });
+    managerRef = manager;
+    activeManagers.push(manager);
+
+    await manager.startAll();
+    const rtSh1 = manager.getChannel('ch-sh-1')!;
+    const rtSh2 = manager.getChannel('ch-sh-2')!;
+    const rtByok = manager.getChannel('ch-byok-1')!;
+
+    expect(rtSh1.useSharedPubgPool).toBe(true);
+    expect(rtSh1.sharedPubgKeyId).toBe('sk-1');
+    expect(rtSh1.config.pollIntervalSec).toBe(300);
+    expect(rtSh1.maxAutoWatch).toBe(10);
+    expect(rtSh2.config.pollIntervalSec).toBe(300);
+    expect(rtSh2.maxAutoWatch).toBe(10);
+    expect(rtByok.useSharedPubgPool).toBe(false);
+    expect(rtByok.config.pollIntervalSec).toBe(60);
+    expect(rtByok.maxAutoWatch).toBe(20);
+
+    // Manually pause ch-sh-2 before global shared pool pause
+    rtSh2.matchStore.setAutoPushPaused(true);
+
+    const affectedPause = await manager.setSharedPoolPaused(true);
+    expect(affectedPause).toBe(2);
+    expect(manager.getChannel('ch-sh-1')!.getHealthSnapshot().status).toBe('paused');
+    expect(manager.getChannel('ch-sh-2')!.getHealthSnapshot().status).toBe('paused');
+    expect(manager.getChannel('ch-byok-1')!.getHealthSnapshot().status).toBe('running');
+
+    const affectedResume = await manager.setSharedPoolPaused(false);
+    expect(affectedResume).toBe(2);
+    expect(manager.getChannel('ch-sh-1')!.getHealthSnapshot().status).toBe('running');
+    // Manual admin pause on ch-sh-2 must NOT be overwritten
+    expect(manager.getChannel('ch-sh-2')!.getHealthSnapshot().status).toBe('paused');
+    expect(manager.getChannel('ch-byok-1')!.getHealthSnapshot().status).toBe('running');
+
+    // Trigger 401 on shared key sk-1 during pollOnce -> must NOT deadlock, must failover both channels to sk-2
+    rtSh1.rosterStore.upsertPlayer({ accountId: 'account.alice', pubgName: 'Alice', platform: 'steam' });
+    await rtSh1.poller.pollOnce();
+
+    await vi.waitFor(() => {
+      expect(sharedKeyStore.getById('sk-1')?.healthStatus).toBe('auth_error');
+      expect(manager.getChannel('ch-sh-1')?.sharedPubgKeyId).toBe('sk-2');
+      expect(manager.getChannel('ch-sh-2')?.sharedPubgKeyId).toBe('sk-2');
+    });
+    expect(channelStore.findByChannelId('ch-sh-1')?.sharedPubgKeyId).toBe('sk-2');
+    expect(channelStore.findByChannelId('ch-sh-2')?.sharedPubgKeyId).toBe('sk-2');
+    expect(manager.getChannel('ch-sh-1')?.getHealthSnapshot().status).toBe('running');
+
+    // Explicit bulk reassignment helper
+    const reassigned = await manager.reassignChannelsUsingSharedKey('sk-2', 'sk-2');
+    expect(reassigned.sort()).toEqual(['ch-sh-1', 'ch-sh-2']);
+  });
+
+  it('slows down 7d-idle channels (2x), hibernates 30d-idle channels, wakes in 0ms jitter, stops exited/deleted channels idempotently, and derives status strictly (RF-10)', async () => {
+    let now = BASE_NOW_MS;
+    const dayMs = 86_400_000;
+    const createdOld = new Date(now - 40 * dayMs).toISOString();
+    const { db, secretBox } = setupDb();
+    const channelStore = new ChannelStore(db, secretBox, () => createdOld);
+    const guildStore = new GuildStore(db);
+    const systemSettingsStore = new SystemSettingsStore(db);
+
+    guildStore.upsertGuild({ guildId: 'g-1', name: 'Guild 1' });
+    guildStore.upsertGuild({ guildId: 'g-2', name: 'Guild 2' });
+
+    channelStore.insertChannel({
+      channelId: 'ch-active',
+      guildId: 'g-1',
+      ownerKookId: 'o-1',
+      pubgApiKey: 'k-1',
+      pollIntervalSec: 120,
+      lastMatchAt: new Date(now - 2 * dayMs).toISOString(),
+    });
+    channelStore.insertChannel({
+      channelId: 'ch-slow',
+      guildId: 'g-1',
+      ownerKookId: 'o-2',
+      pubgApiKey: 'k-2',
+      pollIntervalSec: 120,
+      lastCommandAt: new Date(now - 10 * dayMs).toISOString(),
+    });
+    channelStore.insertChannel({
+      channelId: 'ch-hib',
+      guildId: 'g-2',
+      ownerKookId: 'o-3',
+      pubgApiKey: 'k-3',
+      pollIntervalSec: 120,
+      lastMatchAt: new Date(now - 31 * dayMs).toISOString(),
+      lastCommandAt: createdOld,
+    });
+
+    const pubgKeyPool = new PubgKeyPool({
+      fetchImpl: vi.fn(async () => makeJsonPubgResponse(makePlayerApiPayload([]))),
+      nowMs: () => now,
+    });
+    activePools.push(pubgKeyPool);
+
+    const manager = new ChannelManager({
+      db,
+      appConfig: makeAppConfig({ deploymentProfile: 'public', maxActiveChannels: 5 }),
+      defaults: makeDefaults(),
+      fileChannels: [],
+      channelStore,
+      guildStore,
+      systemSettingsStore,
+      pubgKeyPool,
+      matchCache: new PubgReadCache({ nowMs: () => now }),
+      telemetrySemaphore: new TelemetrySemaphore(1),
+      cardRenderer: {
+        render: vi.fn(async () => Buffer.from('png')),
+        renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
+      },
+      kookClient: {
+        uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+        sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+        sendChannelMessage: vi.fn(async () => ({ msgId: 'm2' })),
+      },
+      logger: createSilentLogger(),
+      nowMs: () => now,
+      runPollersImmediatelyOnStart: false,
+      maxStartupJitterMs: 0,
+    });
+    activeManagers.push(manager);
+
+    await manager.startAll();
+    expect(manager.getActiveChannelCount()).toBe(3);
+
+    // Run hibernation check: ch-slow -> 2x interval (240s); ch-hib -> hibernated & stopped
+    const check1 = await manager.runIdleHibernationCheck(now);
+    expect(check1.slowedChannelIds).toEqual(['ch-slow']);
+    expect(check1.hibernatedChannelIds).toEqual(['ch-hib']);
+    expect(manager.getChannel('ch-active')?.config.pollIntervalSec).toBe(120);
+    expect(manager.getChannel('ch-slow')?.config.pollIntervalSec).toBe(240);
+    expect(manager.getChannel('ch-hib')).toBeUndefined();
+    expect(manager.getActiveChannelCount()).toBe(2);
+    expect(channelStore.findByChannelId('ch-hib')?.hibernatedAt).not.toBeNull();
+
+    // Command activity restores ch-slow on next check
+    manager.recordCommandActivity('ch-slow');
+    expect(channelStore.findByChannelId('ch-slow')?.lastCommandAt).toBe(new Date(now).toISOString());
+
+    // Wake ch-hib -> clears hibernatedAt, updates lastCommandAt, restarts immediately
+    now += 1000;
+    const woke = await manager.wakeChannel('ch-hib');
+    expect(woke).not.toBeNull();
+    expect(woke?.channelId).toBe('ch-hib');
+    expect(woke?.config.pollIntervalSec).toBe(120);
+    expect(channelStore.findByChannelId('ch-hib')?.hibernatedAt).toBeNull();
+    expect(channelStore.findByChannelId('ch-hib')?.lastCommandAt).toBe(new Date(now).toISOString());
+    expect(manager.getActiveChannelCount()).toBe(3);
+
+    // Respect dynamic idleHibernateDays from systemSettingsStore (e.g. 15 days)
+    systemSettingsStore.set(SYSTEM_SETTING_KEYS.limits, { idleHibernateDays: 15 }, 'admin_api');
+    now += 16 * dayMs;
+    const check2 = await manager.runIdleHibernationCheck(now);
+    expect(check2.hibernatedChannelIds.sort()).toEqual(['ch-active', 'ch-hib', 'ch-slow']);
+    expect(manager.getActiveChannelCount()).toBe(0);
+
+    // Wake ch-active and ch-slow, test stopGuildChannels / stopDeletedChannel idempotency
+    await manager.wakeChannel('ch-active');
+    await manager.wakeChannel('ch-slow');
+    await manager.wakeChannel('ch-hib');
+    expect(await manager.stopDeletedChannel('ch-active')).toBe(true);
+    expect(await manager.stopDeletedChannel('ch-active')).toBe(false);
+    expect(await manager.stopGuildChannels('g-1')).toBe(1); // ch-slow only
+    expect(await manager.stopGuildChannels('g-1')).toBe(0);
+
+    // Cannot wake channel belonging to an exited guild
+    guildStore.markExited(
+      'g-2',
+      new Date(now).toISOString(),
+      new Date(now + 7 * dayMs).toISOString(),
+    );
+    expect(await manager.wakeChannel('ch-hib')).toBeNull();
+
+    // deriveChannelStatus strict priority: exited > hibernated > runtime health > !enabled => paused
+    expect(
+      deriveChannelStatus(
+        { enabled: true, hibernatedAt: '2026-12-01T00:00:00.000Z' },
+        { status: 'running' },
+        { exitedAt: '2026-12-02T00:00:00.000Z' },
+      ),
+    ).toBe('exited');
+    expect(
+      deriveChannelStatus(
+        { enabled: true, hibernatedAt: '2026-12-01T00:00:00.000Z' },
+        { status: 'auth_error' },
+        { exitedAt: null },
+      ),
+    ).toBe('hibernated');
+    expect(
+      deriveChannelStatus({ enabled: true, hibernatedAt: null }, { status: 'kook_error' }, null),
+    ).toBe('kook_error');
+    expect(
+      deriveChannelStatus({ enabled: true, hibernatedAt: null }, { status: 'auth_error' }, null),
+    ).toBe('auth_error');
+    expect(
+      deriveChannelStatus({ enabled: true, hibernatedAt: null }, { status: 'paused' }, null),
+    ).toBe('paused');
+    expect(
+      deriveChannelStatus({ enabled: true, hibernatedAt: null }, { status: 'running' }, null),
+    ).toBe('running');
+    expect(deriveChannelStatus({ enabled: false, hibernatedAt: null }, null, null)).toBe('paused');
+
+    const statusSummary = manager.getChannelStatusSummary();
+    expect(statusSummary.exited).toBeGreaterThanOrEqual(1);
+    expect(statusSummary.total).toBe(3);
+  });
+
+  it('wires assetUrlCache, replyMsgId, quotaGuard, and onMatchRecorded across MatchProcessor, MonthlySummaryService, and ChannelRuntime', async () => {
+    const now = Date.parse('2026-12-20T12:00:00.000Z');
+    const assetUrlCache = new AssetUrlCache({ nowMs: () => now });
+    const matchCreatedAt = new Date(now - 35 * 60_000).toISOString();
+    const expectedFinishedAtIso = new Date(Date.parse(matchCreatedAt) + 1500 * 1000).toISOString();
+
+    const sendChannelImage = vi.fn(async () => ({ msgId: 'img-ok' }));
+    const uploadAsset = vi.fn(async () => 'https://img.kookapp.cn/cached-match.png');
+    const render = vi.fn(async () => Buffer.from('png'));
+    const onMatchRecorded = vi.fn();
+
+    let allowAuto = false;
+    const processor = new MatchProcessor({
+      rosterStore: {
+        listActive: () => [
+          {
+            accountId: 'account.alice',
+            pubgName: 'Alice',
+            platform: 'steam',
+            displayName: '阿丽',
+            kookUserId: null,
+            isActive: true,
+            autoWatch: true,
+            tempWatchExpiresAtMs: null,
+            createdAt: '',
+            updatedAt: '',
+          },
+        ],
+      },
+      matchStore: {
+        markMatchSkipped: vi.fn(),
+        claimRosterMatch: vi.fn(() => true),
+        markPushed: vi.fn(),
+        markFailedAttempt: vi.fn(() => ({ retryCount: 1, terminal: false })),
+      },
+      pubgClient: {
+        fetchMatch: vi.fn(async () => ({
+          matchId: 'm-cache-1',
+          platform: 'steam' as const,
+          createdAt: matchCreatedAt,
+          durationSec: 1500,
+          gameMode: 'squad-fpp',
+          mapName: 'Baltic_Main',
+          matchType: 'official',
+          isCustomMatch: false,
+          rosters: [
+            {
+              rosterId: 'r-1',
+              rank: 1,
+              teamId: 1,
+              won: true,
+              participants: [
+                {
+                  accountId: 'account.alice',
+                  name: 'Alice',
+                  kills: 3,
+                  assists: 1,
+                  dbnos: 2,
+                  damageDealt: 400,
+                  revives: 0,
+                  survivalTimeSec: 1500,
+                  headshotKills: 1,
+                  longestKill: 150,
+                  winPlace: 1,
+                },
+              ],
+            },
+          ],
+          telemetryUrl: null,
+        })),
+        openTelemetryStream: vi.fn(),
+      },
+      adviceProvider: { name: 'rules', generate: vi.fn(async () => []) },
+      cardRenderer: { render },
+      kookClient: { uploadAsset, sendChannelImage },
+      assetUrlCache,
+      canAutoPush: () => allowAuto,
+      onMatchRecorded,
+      config: {
+        kookChannelId: 'ch-pipe',
+        includeArcade: false,
+        includeCustom: false,
+        maxMatchAgeMinutes: 60,
+        timezone: 'Asia/Shanghai',
+      },
+      nowMs: () => now,
+    });
+
+    // Blocked by quotaGuard on auto-push -> 0 render / 0 upload / 0 send
+    const blocked = await processor.processMatch('m-cache-1', 'steam');
+    expect(blocked.pushedRosters).toBe(0);
+    expect(blocked.skippedReason).toBe('skipped_quota');
+    expect(render).not.toHaveBeenCalled();
+    expect(uploadAsset).not.toHaveBeenCalled();
+
+    // Auto-push succeeds -> populates assetUrlCache, calls sendChannelImage with ONLY 2 args, calls onMatchRecorded
+    allowAuto = true;
+    const autoRes = await processor.processMatch('m-cache-1', 'steam');
+    expect(autoRes.pushedRosters).toBe(1);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(uploadAsset).toHaveBeenCalledTimes(1);
+    expect(sendChannelImage).toHaveBeenCalledTimes(1);
+    expect(sendChannelImage).toHaveBeenLastCalledWith(
+      'ch-pipe',
+      'https://img.kookapp.cn/cached-match.png',
+    );
+    expect(onMatchRecorded).toHaveBeenCalledWith(expectedFinishedAtIso);
+    expect(assetUrlCache.get('ch-pipe:match:m-cache-1:r-1')).toBe(
+      'https://img.kookapp.cn/cached-match.png',
+    );
+
+    // Manual !pubg last hits assetUrlCache -> 0 extra render / 0 extra upload, forwards replyMsgId
+    const manualRes = await processor.processMatch('m-cache-1', 'steam', {
+      force: true,
+      focusAccountId: 'account.alice',
+      replyMsgId: 'msg-req-9',
+    });
+    expect(manualRes.pushedRosters).toBe(1);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(uploadAsset).toHaveBeenCalledTimes(1);
+    expect(sendChannelImage).toHaveBeenLastCalledWith(
+      'ch-pipe',
+      'https://img.kookapp.cn/cached-match.png',
+      { replyMsgId: 'msg-req-9' },
+    );
+
+    // MonthlySummaryService quotaGuard + assetUrlCache + replyMsgId
+    const monthUpload = vi.fn(async () => 'https://img.kookapp.cn/cached-month.png');
+    const monthSend = vi.fn(async () => ({ msgId: 'm-img' }));
+    const monthRender = vi.fn(async () => Buffer.from('month-png'));
+    const monthReview = vi.fn(async () => ({ playerReviews: [], source: 'rules' as const }));
+    let allowMonthAuto = false;
+    const latestMs = Date.parse('2026-11-20T20:00:00+08:00');
+    const monthlyService = new MonthlySummaryService({
+      dailyStatsStore: {
+        listByMonth: () => [
+          {
+            matchId: 'mm-1',
+            rosterId: 'rr-1',
+            gamingDate: '2026-11-20',
+            startedAtMs: latestMs - 1500_000,
+            finishedAtMs: latestMs,
+            durationSec: 1500,
+            mapZh: '艾伦格',
+            modeLabel: '四排 FPP',
+            rank: 1,
+            totalTeams: 25,
+            won: true,
+            accountId: 'account.alice',
+            pubgName: 'Alice',
+            displayName: '阿丽',
+            kills: 4,
+            assists: 1,
+            deaths: 0,
+            dbnos: 2,
+            damageDealt: 500,
+            revives: 0,
+            survivalTimeSec: 1500,
+            headshotKills: 1,
+            longestKill: 180,
+            heals: 2,
+            boosts: 3,
+            healAmount: 100,
+            throwablePickups: 3,
+            throwablesUsed: 2,
+            throwableDamage: 50,
+            throwableKills: 0,
+            friendlyFireDamage: 0,
+            diedOutsideSafeZone: false,
+            selfKilled: false,
+            telemetryDegraded: false,
+          },
+        ],
+        getMonthlySummarySent: () => null,
+        markMonthlySummarySent: vi.fn(),
+      },
+      matchStore: { isAutoPushPaused: () => false },
+      rosterStore: { listActive: () => [] },
+      cardRenderer: { renderMonthlySummary: monthRender },
+      kookClient: { uploadAsset: monthUpload, sendChannelImage: monthSend },
+      reviewProvider: { name: 'rules', generate: monthReview },
+      assetUrlCache,
+      canAutoPush: () => allowMonthAuto,
+      channelId: 'ch-pipe',
+      channelName: 'Pipe',
+      timezone: 'Asia/Shanghai',
+      adviceMode: 'rules',
+      monthlySummaryEnabled: true,
+      monthlySummaryHour: 10,
+      nowMs: () => now,
+    });
+
+    const monthBlocked = await monthlyService.pushMonthlySummary({
+      yearMonth: '2026-11',
+      markAsSent: true,
+    });
+    expect(monthBlocked.sent).toBe(false);
+    expect(monthBlocked.skippedReason).toBe('quota');
+    expect(monthRender).not.toHaveBeenCalled();
+
+    const monthManual1 = await monthlyService.pushMonthlySummary({
+      yearMonth: '2026-11',
+      force: true,
+      replyMsgId: 'msg-m-1',
+    });
+    expect(monthManual1.sent).toBe(true);
+    expect(monthRender).toHaveBeenCalledTimes(1);
+    expect(monthUpload).toHaveBeenCalledTimes(1);
+    expect(monthSend).toHaveBeenLastCalledWith(
+      'ch-pipe',
+      'https://img.kookapp.cn/cached-month.png',
+      { replyMsgId: 'msg-m-1' },
+    );
+    expect(assetUrlCache.get(`ch-pipe:month:2026-11:${latestMs}`)).toBe(
+      'https://img.kookapp.cn/cached-month.png',
+    );
+
+    const monthManual2 = await monthlyService.pushMonthlySummary({
+      yearMonth: '2026-11',
+      force: true,
+    });
+    expect(monthManual2.sent).toBe(true);
+    expect(monthReview).toHaveBeenCalledTimes(1);
+    expect(monthRender).toHaveBeenCalledTimes(1);
+    expect(monthUpload).toHaveBeenCalledTimes(1);
+    expect(monthSend).toHaveBeenLastCalledWith(
+      'ch-pipe',
+      'https://img.kookapp.cn/cached-month.png',
+    );
+
+    // ChannelRuntime metadata, dailySummaryPushStore, health snapshot, resetHealth, and quotaGuard integration
+    const { db, channelStore } = setupDb();
+    const quotaGuard = new KookQuotaGuard({ dailyLimit: 100, nowMs: () => now });
+    const pubgKeyPool = new PubgKeyPool({
+      fetchImpl: vi.fn(async () => makeJsonPubgResponse(makePlayerApiPayload([]))),
+      nowMs: () => now,
+    });
+    activePools.push(pubgKeyPool);
+    channelStore.insertChannel({
+      channelId: 'ch-rt-meta',
+      guildId: 'g-meta',
+      ownerKookId: 'o-meta',
+      pubgApiKey: 'k-meta',
+      tier: 'vip',
+      sizeTier: 'large',
+      maxAutoWatch: 30,
+      dailyMsgCap: 500,
+    });
+    const rt = new ChannelRuntime({
+      db,
+      config: makeFileChannel('ch-rt-meta', {
+        source: 'dynamic',
+        tier: 'vip',
+        sizeTier: 'large',
+        maxAutoWatch: 30,
+        dailyMsgCap: 500,
+      }),
+      pubgKeyPool,
+      matchCache: new PubgReadCache({ nowMs: () => now }),
+      telemetrySemaphore: new TelemetrySemaphore(1),
+      cardRenderer: {
+        render: vi.fn(async () => Buffer.from('png')),
+        renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
+      },
+      kookClient: {
+        uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/rt.png'),
+        sendChannelImage: vi.fn(async () => ({ msgId: 'rt-1' })),
+        sendChannelMessage: vi.fn(async () => ({ msgId: 'rt-2' })),
+      },
+      assetUrlCache,
+      quotaGuard,
+      nowMs: () => now,
+      runImmediatelyOnStart: false,
+    });
+    expect(rt.tier).toBe('vip');
+    expect(rt.sizeTier).toBe('large');
+    expect(rt.maxAutoWatch).toBe(30);
+    expect(rt.dailyMsgCap).toBe(500);
+    expect(rt.useSharedPubgPool).toBe(false);
+    expect(rt.sharedPubgKeyId).toBeNull();
+    expect(rt.dailySummaryPushStore).toBeDefined();
+    const snap = rt.getHealthSnapshot();
+    expect(snap.pushedMatchCount).toBe(0);
+    expect(snap.activeGroupCount).toBe(0);
+    expect(() => rt.resetHealth()).not.toThrow();
+    await rt.stop();
+  });
+
+  it('propagates dynamic allowPrivateLlmUrl only when explicitly true and enforces SSRF guard otherwise (RF-4)', async () => {
+    const now = BASE_NOW_MS;
+    const { db, channelStore } = setupDb();
+    const matchCreatedAt = new Date(now - 35 * 60_000).toISOString();
+
+    const pubgKeyPool = new PubgKeyPool({
+      fetchImpl: vi.fn(async (url: string) => {
+        if (url.includes('/matches/match-ssrf-1')) {
+          return makeJsonPubgResponse(makeMatchApiPayload('match-ssrf-1', matchCreatedAt));
+        }
+        return makeGzipTelemetryResponse([]);
+      }),
+      nowMs: () => now,
+    });
+    activePools.push(pubgKeyPool);
+
+    const llmFetchImpl = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    advices: [{ accountId: 'account.alice', text: '保持火力输出' }],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+
+    // Self-serve DM dynamic channel (default allowPrivateLlmUrl = false)
+    channelStore.insertChannel({
+      channelId: 'ch-llm-denied',
+      guildId: 'g-llm-1',
+      ownerKookId: 'o-1',
+      pubgApiKey: 'k-llm-1',
+      adviceMode: 'llm',
+      llmBaseUrl: 'http://127.0.0.1:11434/v1',
+      llmApiKey: 'sk-local-denied',
+      llmModel: 'qwen2.5',
+      llmMaxRetries: 0,
+    });
+    // Migrated / super-admin approved dynamic channel (allowPrivateLlmUrl = true)
+    channelStore.insertChannel({
+      channelId: 'ch-llm-allowed',
+      guildId: 'g-llm-2',
+      ownerKookId: 'o-2',
+      pubgApiKey: 'k-llm-2',
+      adviceMode: 'llm',
+      llmBaseUrl: 'http://127.0.0.1:11434/v1',
+      llmApiKey: 'sk-local-allowed',
+      llmModel: 'qwen2.5',
+      llmMaxRetries: 0,
+      allowPrivateLlmUrl: true,
+    });
+
+    const manager = new ChannelManager({
+      db,
+      appConfig: makeAppConfig({ deploymentProfile: 'public', maxActiveChannels: 5 }),
+      defaults: makeDefaults(),
+      fileChannels: [],
+      channelStore,
+      pubgKeyPool,
+      matchCache: new PubgReadCache({ nowMs: () => now }),
+      telemetrySemaphore: new TelemetrySemaphore(1),
+      cardRenderer: {
+        render: vi.fn(async () => Buffer.from('png')),
+        renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
+      },
+      kookClient: {
+        uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+        sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+        sendChannelMessage: vi.fn(async () => ({ msgId: 'm2' })),
+      },
+      llmFetchImpl,
+      logger: createSilentLogger(),
+      nowMs: () => now,
+      runPollersImmediatelyOnStart: false,
+      maxStartupJitterMs: 0,
+    });
+    activeManagers.push(manager);
+
+    await manager.startAll();
+    const rtDenied = manager.getChannel('ch-llm-denied')!;
+    const rtAllowed = manager.getChannel('ch-llm-allowed')!;
+
+    expect(rtDenied.config.llm?.allowPrivateUrl).toBe(false);
+    expect(rtAllowed.config.llm?.allowPrivateUrl).toBe(true);
+
+    rtDenied.rosterStore.upsertPlayer({
+      accountId: 'account.alice',
+      pubgName: 'Alice',
+      platform: 'steam',
+    });
+    rtAllowed.rosterStore.upsertPlayer({
+      accountId: 'account.alice',
+      pubgName: 'Alice',
+      platform: 'steam',
+    });
+
+    // Denied channel must be blocked by SSRF guard before calling llmFetchImpl
+    await rtDenied.matchProcessor.processMatch('match-ssrf-1', 'steam', { force: true });
+    expect(llmFetchImpl).not.toHaveBeenCalled();
+
+    // Explicitly allowed channel reaches loopback endpoint through OpenAiCompatLlmClient
+    await rtAllowed.matchProcessor.processMatch('match-ssrf-1', 'steam', { force: true });
+    expect(llmFetchImpl).toHaveBeenCalledTimes(1);
+    expect(String(llmFetchImpl.mock.calls[0]?.[0])).toContain('http://127.0.0.1:11434/v1');
+  });
+
+  it('stops active runtime when upsertDynamicChannel cannot resolve config and preserves hibernatedAt on failed wakeChannel (#126)', async () => {
+    const now = BASE_NOW_MS;
+    const { db, channelStore } = setupDb();
+    const systemSettingsStore = new SystemSettingsStore(db);
+    const pubgKeyPool = new PubgKeyPool({
+      fetchImpl: vi.fn(async () => makeJsonPubgResponse(makePlayerApiPayload([]))),
+      nowMs: () => now,
+    });
+    activePools.push(pubgKeyPool);
+
+    channelStore.insertChannel({
+      channelId: 'ch-live-drop',
+      guildId: 'g-fix-1',
+      ownerKookId: 'o-1',
+      pubgApiKey: 'valid-key-before-clear',
+    });
+    const hibIso = new Date(now - 5 * 86_400_000).toISOString();
+    channelStore.insertChannel({
+      channelId: 'ch-hib-cap',
+      guildId: 'g-fix-2',
+      ownerKookId: 'o-2',
+      pubgApiKey: 'valid-hib-key',
+      hibernatedAt: hibIso,
+      lastCommandAt: hibIso,
+    });
+
+    const manager = new ChannelManager({
+      db,
+      appConfig: makeAppConfig({ deploymentProfile: 'public', maxActiveChannels: 1 }),
+      defaults: makeDefaults(),
+      fileChannels: [],
+      channelStore,
+      systemSettingsStore,
+      pubgKeyPool,
+      matchCache: new PubgReadCache({ nowMs: () => now }),
+      telemetrySemaphore: new TelemetrySemaphore(1),
+      cardRenderer: {
+        render: vi.fn(async () => Buffer.from('png')),
+        renderDailySummary: vi.fn(async () => Buffer.from('daily')),
+        renderMonthlySummary: vi.fn(async () => Buffer.from('monthly')),
+      },
+      kookClient: {
+        uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+        sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+        sendChannelMessage: vi.fn(async () => ({ msgId: 'm2' })),
+      },
+      logger: createSilentLogger(),
+      nowMs: () => now,
+      runPollersImmediatelyOnStart: false,
+      maxStartupJitterMs: 0,
+    });
+    activeManagers.push(manager);
+
+    await manager.startAll();
+    const liveRt = manager.getChannel('ch-live-drop')!;
+    expect(liveRt).toBeDefined();
+    const stopSpy = vi.spyOn(liveRt, 'stop');
+
+    // Waking ch-hib-cap while at maxActiveChannels=1 MUST return null WITHOUT clearing hibernatedAt or updating lastCommandAt
+    expect(await manager.wakeChannel('ch-hib-cap')).toBeNull();
+    const stillHib = channelStore.findByChannelId('ch-hib-cap')!;
+    expect(stillHib.hibernatedAt).toBe(hibIso);
+    expect(stillHib.lastCommandAt).toBe(hibIso);
+
+    // Clearing pubgApiKey (unresolvable config) MUST stop and remove the active runtime
+    const cleared = channelStore.updateChannel('ch-live-drop', { pubgApiKey: null });
+    expect(await manager.upsertDynamicChannel(cleared)).toBeNull();
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(manager.getChannel('ch-live-drop')).toBeUndefined();
+    expect(manager.getActiveChannelCount()).toBe(0);
+
+    // Waking ch-hib-cap with unresolvable config MUST also preserve hibernatedAt
+    channelStore.updateChannel('ch-hib-cap', { pubgApiKey: null });
+    expect(await manager.wakeChannel('ch-hib-cap')).toBeNull();
+    expect(channelStore.findByChannelId('ch-hib-cap')?.hibernatedAt).toBe(hibIso);
   });
 });

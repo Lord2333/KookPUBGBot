@@ -2466,6 +2466,131 @@ describe('MatchProcessor & MatchPoller', () => {
     expect(breakdown.moments && breakdown.moments.length).toBeGreaterThan(0);
     expect(breakdown.moments!.every((m) => m.isWinMatch === true)).toBe(true);
   });
+
+  it('prefers listActiveForPolling(nowMs), invokes onPollCycleComplete (even with 0 active players) without double-firing onSessionIdle, and propagates channelId/priority', async () => {
+    vi.useFakeTimers();
+    let now = Date.parse('2026-12-15T20:00:00+08:00');
+    vi.setSystemTime(now);
+
+    const { rosterStore, matchStore, dailyStatsStore } = createStores(() => now);
+    const listActiveForPolling = vi.spyOn(rosterStore, 'listActiveForPolling');
+    const logger = createSilentLogger();
+
+    // Alice has autoWatch=false with temp watch active for 10 min; Bob has autoWatch=false with no temp watch
+    rosterStore.upsertPlayer({
+      accountId: 'account.alice',
+      pubgName: 'Alice',
+      platform: 'steam',
+      autoWatch: false,
+      tempWatchExpiresAtMs: now + 10 * 60_000,
+    });
+    rosterStore.upsertPlayer({
+      accountId: 'account.bob',
+      pubgName: 'Bob',
+      platform: 'steam',
+      autoWatch: false,
+      tempWatchExpiresAtMs: null,
+    });
+
+    const fetchPlayersByIds = vi.fn(async () => [] as PubgPlayerSummary[]);
+    const onPollCycleComplete = vi.fn(async () => {});
+    const onSessionIdle = vi.fn(async () => {});
+
+    const processor = new MatchProcessor({
+      rosterStore,
+      matchStore,
+      dailyStatsStore,
+      pubgClient: {
+        fetchMatch: vi.fn(async () => makeMatchDetail()),
+        openTelemetryStream: vi.fn(async () => makeGzipTelemetryStream([])),
+      },
+      adviceProvider: new RuleBasedAdviceProvider(),
+      cardRenderer: { render: vi.fn(async () => Buffer.from('png')) },
+      kookClient: {
+        uploadAsset: vi.fn(async () => 'https://img.kookapp.cn/a.png'),
+        sendChannelImage: vi.fn(async () => ({ msgId: 'm1' })),
+      },
+      config: {
+        kookChannelId: 'channel-shared',
+        includeArcade: false,
+        includeCustom: false,
+        maxMatchAgeMinutes: 60,
+        timezone: 'Asia/Shanghai',
+      },
+      logger,
+      nowMs: () => now,
+    });
+
+    const poller = new MatchPoller({
+      rosterStore,
+      matchStore,
+      pubgClient: { fetchPlayersByIds },
+      matchProcessor: processor,
+      pollIntervalSec: 120,
+      pollSchedule: [{ cron: '0 18 * * *', intervalSec: 300 }],
+      timezone: 'Asia/Shanghai',
+      activeIdleMinutes: 26,
+      channelId: 'channel-shared',
+      tier: 'shared_trial',
+      useSharedPubgPool: true,
+      onPollCycleComplete,
+      onSessionIdle,
+      logger,
+      nowMs: () => now,
+      runImmediatelyOnStart: false,
+    });
+    activePollers.push(poller);
+
+    // 1. Shared pool idle -> shared_background + channelId
+    await poller.pollOnce();
+    expect(listActiveForPolling).toHaveBeenCalledWith(now);
+    expect(fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.alice'], {
+      priority: 'shared_background',
+      channelId: 'channel-shared',
+    });
+    expect(onPollCycleComplete).toHaveBeenCalledTimes(1);
+    expect(onSessionIdle).not.toHaveBeenCalled();
+
+    // 2. Active boost window -> byok_or_boost + channelId
+    poller.activateFastPolling();
+    await poller.pollOnce();
+    expect(fetchPlayersByIds).toHaveBeenLastCalledWith('steam', ['account.alice'], {
+      priority: 'byok_or_boost',
+      channelId: 'channel-shared',
+    });
+    expect(onPollCycleComplete).toHaveBeenCalledTimes(2);
+
+    // 3. Temp watch expires -> 0 active players, yet onPollCycleComplete STILL runs so idle groups push
+    now += 15 * 60_000;
+    vi.setSystemTime(now);
+    fetchPlayersByIds.mockClear();
+    await poller.pollOnce();
+    expect(fetchPlayersByIds).not.toHaveBeenCalled();
+    expect(onPollCycleComplete).toHaveBeenCalledTimes(3);
+    expect(onSessionIdle).not.toHaveBeenCalled();
+
+    // 4. BYOK channel always uses byok_or_boost even outside boost window
+    const byokPoller = new MatchPoller({
+      rosterStore,
+      matchStore,
+      pubgClient: { fetchPlayersByIds },
+      matchProcessor: processor,
+      pollIntervalSec: 120,
+      channelId: 'channel-byok',
+      tier: 'byok_standard',
+      useSharedPubgPool: false,
+      logger,
+      nowMs: () => now,
+      runImmediatelyOnStart: false,
+    });
+    activePollers.push(byokPoller);
+    rosterStore.setAutoWatch('account.bob', true);
+    await byokPoller.pollOnce();
+    expect(fetchPlayersByIds).toHaveBeenLastCalledWith('steam', ['account.bob'], {
+      priority: 'byok_or_boost',
+      channelId: 'channel-byok',
+    });
+  });
 });
 
 

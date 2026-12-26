@@ -1,11 +1,17 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Writable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  generateAdminSecret,
+  generateRandomPathPrefix,
+  hashAdminSecret,
+  saveAdminApiConfigAtomic,
+} from '../../src/admin/admin-config.js';
 import type { AppConfig } from '../../src/config/env.js';
 import type {
   KookWsClientOptions,
@@ -30,6 +36,7 @@ import { RosterStore } from '../../src/storage/roster-store.js';
 import {
   createApp,
   createAppLogger,
+  createSigHupHandler,
   type AppLogger,
   type BotApp,
 } from '../../src/index.js';
@@ -335,7 +342,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       // 1. Only uncached Charlie was looked up by name; cached Alice was reused without API call
       expect(pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
       expect(pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Charlie'], {
-        priority: 'background',
+        priority: 'byok_or_boost',
+        channelId: 'chan-pubg-1',
       });
 
       // 2. Poller started and ran an immediate poll with Alice + Charlie (Bob deactivated)
@@ -504,7 +512,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenLastCalledWith(
         'kakao',
         ['KakaoFriend'],
-        { priority: 'background' },
+        { priority: 'byok_or_boost', channelId: 'chan-pubg-1' },
       );
 
       await app1.stop();
@@ -584,7 +592,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(boot1Mocks.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith(
         'steam',
         ['Alice', 'Bob'],
-        { priority: 'background' },
+        { priority: 'byok_or_boost', channelId: 'chan-pubg-1' },
       );
 
       // Poller started and ran immediately
@@ -709,7 +717,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       expect(boot2Mocks.pubgClient.fetchPlayersByIds).toHaveBeenCalledWith(
         'steam',
         ['account.alice'],
-        { priority: 'background' },
+        { priority: 'byok_or_boost', channelId: 'chan-pubg-1' },
       );
 
       // WebSocket still started on subsequent boot
@@ -984,7 +992,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       expect(pubgClient.fetchPlayersByNames).not.toHaveBeenCalled();
       expect(pubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['account.bob'], {
-        priority: 'background',
+        priority: 'byok_or_boost',
+        channelId: 'chan-pubg-1',
       });
 
       const verifyDb = openDatabase(dbPath);
@@ -1037,10 +1046,12 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       activeApps.pop();
 
       expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('steam', ['Alice'], {
-        priority: 'background',
+        priority: 'byok_or_boost',
+        channelId: 'chan-pubg-1',
       });
       expect(boot1.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend'], {
-        priority: 'background',
+        priority: 'byok_or_boost',
+        channelId: 'chan-pubg-1',
       });
 
       const midDb = openDatabase(dbPath);
@@ -1085,7 +1096,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledTimes(1);
       expect(boot2.pubgClient.fetchPlayersByNames).toHaveBeenCalledWith('kakao', ['KakaoFriend'], {
-        priority: 'background',
+        priority: 'byok_or_boost',
+        channelId: 'chan-pubg-1',
       });
 
       const finalDb = openDatabase(dbPath);
@@ -1126,7 +1138,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
       const updateCheckFetch = vi.fn(async (url: string | URL) => {
         fetchCalls.push(String(url));
-        return new Response(JSON.stringify({ name: 'kook-pubg-bot', version: '1.0.4' }), {
+        return new Response(JSON.stringify({ name: 'kook-pubg-bot', version: '1.2.0' }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
@@ -1164,8 +1176,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         string,
       ];
       expect(chanId).toBe('chan-pubg-1');
-      expect(msg).toContain('v1.0.3');
-      expect(msg).toContain('v1.0.4');
+      expect(msg).toContain('v1.1.0');
+      expect(msg).toContain('v1.2.0');
       expect(msg).toContain('https://github.com/Lord2333/KookPUBGBot/releases/latest');
 
       await app1.stop();
@@ -1373,19 +1385,31 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       let capturedOnEvent: KookWsClientOptions['onEvent'] | null = null;
       const logger = createSilentLogger();
 
-      // Seed Alice with no historical matches
+      // Seed Alice and Bob with no historical matches (v1.1.0 requires >=2 consecutive squad matches to auto-push)
       pubgClient.fetchPlayersByNames.mockResolvedValueOnce([
         { accountId: 'acc-alice', name: 'Alice', platform: 'steam', matchIds: [] },
+        { accountId: 'acc-bob', name: 'Bob', platform: 'steam', matchIds: [] },
       ]);
 
-      // First poll discovers match-e2e-1; subsequent polls see no new matches
+      // First poll discovers two consecutive squad matches; subsequent polls see no new matches
       pubgClient.fetchPlayersByIds.mockResolvedValue([
-        { accountId: 'acc-alice', name: 'Alice', platform: 'steam', matchIds: ['match-e2e-1'] },
+        {
+          accountId: 'acc-alice',
+          name: 'Alice',
+          platform: 'steam',
+          matchIds: ['match-e2e-2', 'match-e2e-1'],
+        },
+        {
+          accountId: 'acc-bob',
+          name: 'Bob',
+          platform: 'steam',
+          matchIds: ['match-e2e-2', 'match-e2e-1'],
+        },
       ]);
-      pubgClient.fetchMatch.mockResolvedValue({
-        matchId: 'match-e2e-1',
-        platform: 'steam',
-        createdAt: new Date(startMs - 20 * 60_000).toISOString(),
+      const makeSquadMatch = (matchId: string, createdAtMs: number, rosterId: string) => ({
+        matchId,
+        platform: 'steam' as const,
+        createdAt: new Date(createdAtMs).toISOString(),
         durationSec: 1140,
         mapName: 'Baltic_Main',
         gameMode: 'squad',
@@ -1394,7 +1418,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         telemetryUrl: null,
         rosters: [
           {
-            rosterId: 'roster-e2e-1',
+            rosterId,
             teamId: 1,
             rank: 1,
             won: true,
@@ -1415,17 +1439,41 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
                 boosts: 5,
                 deathType: 'alive',
               },
+              {
+                accountId: 'acc-bob',
+                name: 'Bob',
+                kills: 3,
+                assists: 1,
+                dbnos: 2,
+                damageDealt: 420,
+                revives: 1,
+                survivalTimeSec: 1140,
+                headshotKills: 1,
+                longestKill: 110,
+                winPlace: 1,
+                heals: 2,
+                boosts: 3,
+                deathType: 'alive',
+              },
             ],
           },
         ],
       });
+      pubgClient.fetchMatch.mockImplementation(async (_platform, matchId) =>
+        matchId === 'match-e2e-1'
+          ? makeSquadMatch('match-e2e-1', startMs - 40 * 60_000, 'roster-e2e-1')
+          : makeSquadMatch('match-e2e-2', startMs - 20 * 60_000, 'roster-e2e-2'),
+      );
 
       const app = await createApp(
         makeConfig(dbPath, {
           interactionMode: 'interactive',
           startupNotifyEnabled: false,
           dailySummaryEnabled: true,
-          seedPlayers: [{ pubgName: 'Alice', displayName: '阿丽' }],
+          seedPlayers: [
+            { pubgName: 'Alice', displayName: '阿丽' },
+            { pubgName: 'Bob', displayName: '阿波' },
+          ],
           pollIntervalSec: 120,
           pollSchedule: [{ cron: '0 18 * * *', intervalSec: 300 }],
           pollActiveIdleMinutes: 26,
@@ -1452,8 +1500,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       await app.start();
       await vi.advanceTimersByTimeAsync(0);
 
-      // Match card pushed once; daily summary NOT yet pushed
-      expect(cardRenderer.render).toHaveBeenCalledTimes(1);
+      // Two squad match cards pushed; daily summary NOT yet pushed
+      expect(cardRenderer.render).toHaveBeenCalledTimes(2);
       expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(0);
 
       // Advance 24 minutes (12 fast polls of 2 min each) -> still inside 26-min idle window
@@ -1462,20 +1510,20 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       }
       expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(0);
 
-      // Advance final 2 minutes (total 26 min idle since match finished) -> auto-pushes 今日战况 once!
+      // Advance final 2 minutes (total 26+ min idle since match-e2e-2 finished) -> auto-pushes 今日战况 once!
       await vi.advanceTimersByTimeAsync(120_000);
       expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(1);
       expect(kookClient.uploadAsset).toHaveBeenLastCalledWith(
         expect.any(Buffer),
         'pubg-daily-summary-2026-12-15.png',
       );
-      expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(2);
+      expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(3);
 
       // Further idle polls (e.g. 20 minutes) must NOT re-send daily summary
       await vi.advanceTimersByTimeAsync(20 * 60_000);
       expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(1);
 
-      // Manual !pubg today over KOOK WebSocket bypasses watermark and renders on demand
+      // Manual !pubg today over KOOK WebSocket (20m later, past 10m URL reuse TTL) renders on demand
       expect(capturedOnEvent).not.toBeNull();
       await capturedOnEvent!({
         channel_type: 'GROUP',
@@ -1489,7 +1537,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       });
 
       expect(cardRenderer.renderDailySummary).toHaveBeenCalledTimes(2);
-      expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(3);
+      expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(4);
 
       await app.stop();
       activeApps.pop();
@@ -1708,7 +1756,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         extra: { type: 9, author: { id: 'user-1', bot: false } },
       });
 
-      // 4. Subsequent !pubg last Alice must skip LLM (scope=daily) and fall back to rules
+      // 4. Advance past 10m AssetUrlCache TTL & 15s heavy-command cooldown; !pubg last Alice must skip LLM (scope=daily) and fall back to rules
+      await vi.advanceTimersByTimeAsync(11 * 60_000);
       await capturedOnEvent1!({
         channel_type: 'GROUP',
         type: 9,
@@ -1725,7 +1774,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         'AI 单局评',
       );
 
-      // 5. Subsequent !pubg today must call LLM with updated roast system prompt
+      // 5. Advance past 10m AssetUrlCache TTL & 15s cooldown; !pubg today must call LLM with updated roast system prompt
+      await vi.advanceTimersByTimeAsync(11 * 60_000);
       await capturedOnEvent1!({
         channel_type: 'GROUP',
         type: 9,
@@ -2531,6 +2581,22 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         extra: { type: 9, author: { id: 'owner-1', bot: false } },
       });
 
+      // DM Step sz (v1.1.0): click small channel size tier button (<= 10 players)
+      const sizeCard = [...dmMessages].reverse().find((m) => m.startsWith('[') && m.includes('小型'))!;
+      await capturedOnEvent!({
+        channel_type: 'PERSON',
+        type: 255,
+        target_id: 'owner-1',
+        author_id: 'owner-1',
+        content: '',
+        msg_id: 'btn-size-small',
+        msg_timestamp: Date.now(),
+        extra: {
+          type: 'message_btn_click',
+          body: { user_id: 'owner-1', value: extractButtonValueFromCard(sizeCard, '小型') },
+        },
+      });
+
       // DM Step 3: click smart schedule button
       const pollCard = [...dmMessages].reverse().find((m) => m.startsWith('[') && m.includes('智能'))!;
       await capturedOnEvent!({
@@ -2566,7 +2632,8 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       // Flush immediate poll on newly activated dynamic channel
       await vi.advanceTimersByTimeAsync(0);
       expect(poolPubgClient.fetchPlayersByIds).toHaveBeenCalledWith('steam', ['acc-wizard-alice'], {
-        priority: 'background',
+        priority: 'byok_or_boost',
+        channelId: 'dyn-chan-1',
       });
 
       // Confirm !pubg list works live in the newly onboarded channel
@@ -2666,7 +2733,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
 
     it('supports end-to-end !pubg last 1-day cache hit, !pubg month without polluting monthly_summary_sent, logs retention/monthly metadata, and stops DataRetentionService before db.close() (RF-4, RF-8)', async () => {
       vi.useFakeTimers();
-      const nowAtBoot = Date.parse('2026-12-01T12:00:00+08:00');
+      const nowAtBoot = Date.parse('2026-12-05T12:00:00+08:00');
       vi.setSystemTime(nowAtBoot);
 
       const dbPath = createTempDbPath();
@@ -2827,6 +2894,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         makeConfig(dbPath, {
           interactionMode: 'interactive',
           adviceMode: 'llm',
+          pollIntervalSec: 3600,
           llm: {
             baseUrl: 'https://relay.example.com/v1',
             apiKey: 'sk-secret-bootstrap-check',
@@ -2901,24 +2969,44 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
         expect(llmClient.completeJson).toHaveBeenCalledTimes(1);
         expect(cardRenderer.render).toHaveBeenCalledTimes(1);
 
-        // Second !pubg last -> MUST hit MatchReportCacheStore (0 extra fetchMatch / telemetry / LLM calls)
+        // Second !pubg last from another user 1s later -> MUST hit 10m AssetUrlCache (0 extra fetchMatch / telemetry / LLM / render / upload!)
+        await capturedOnEvent!({
+          channel_type: 'GROUP',
+          type: 9,
+          target_id: 'chan-pubg-1',
+          author_id: 'u2',
+          content: '!pubg last Alice',
+          msg_id: 'msg-last-2',
+          msg_timestamp: Date.now() + 1000,
+          extra: { type: 9, author: { id: 'u2', bot: false } },
+        });
+        expect(pubgClient.fetchMatch).toHaveBeenCalledTimes(1);
+        expect(pubgClient.openTelemetryStream).toHaveBeenCalledTimes(1);
+        expect(llmClient.completeJson).toHaveBeenCalledTimes(1);
+        expect(cardRenderer.render).toHaveBeenCalledTimes(1);
+        expect(kookClient.uploadAsset).toHaveBeenCalledTimes(1);
+        expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(2);
+
+        // Third !pubg last after 11m (past 10m AssetUrlCache TTL, inside 1d MatchReportCacheStore TTL) -> re-renders without extra fetch/telemetry/LLM!
+        await vi.advanceTimersByTimeAsync(11 * 60_000);
         await capturedOnEvent!({
           channel_type: 'GROUP',
           type: 9,
           target_id: 'chan-pubg-1',
           author_id: 'u1',
           content: '!pubg last Alice',
-          msg_id: 'msg-last-2',
-          msg_timestamp: Date.now() + 1000,
+          msg_id: 'msg-last-3',
+          msg_timestamp: Date.now(),
           extra: { type: 9, author: { id: 'u1', bot: false } },
         });
         expect(pubgClient.fetchMatch).toHaveBeenCalledTimes(1);
         expect(pubgClient.openTelemetryStream).toHaveBeenCalledTimes(1);
         expect(llmClient.completeJson).toHaveBeenCalledTimes(1);
         expect(cardRenderer.render).toHaveBeenCalledTimes(2);
-        expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(2);
+        expect(kookClient.sendChannelImage).toHaveBeenCalledTimes(3);
 
-        // Manual !pubg month -> renders November report without polluting monthly_summary_sent:2026-11
+        // Manual !pubg month (after 15s heavy-command cooldown) -> renders November report without polluting monthly_summary_sent:2026-11
+        await vi.advanceTimersByTimeAsync(20_000);
         await capturedOnEvent!({
           channel_type: 'GROUP',
           type: 9,
@@ -2926,7 +3014,7 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
           author_id: 'u1',
           content: '!pubg month',
           msg_id: 'msg-month-1',
-          msg_timestamp: Date.now() + 2000,
+          msg_timestamp: Date.now(),
           extra: { type: 9, author: { id: 'u1', bot: false } },
         });
         expect(cardRenderer.renderMonthlySummary).toHaveBeenCalledTimes(1);
@@ -2953,6 +3041,965 @@ describe('Application Bootstrap (Mode A / Mode B Lifecycle & Graceful Shutdown)'
       openDbs.push(verifyDb);
       const verifyStats = new DailyStatsStore(verifyDb, 'chan-pubg-1');
       expect(verifyStats.getMonthlySummarySent('2026-11')).toBeNull();
+    });
+  });
+
+  describe('v1.1.0 Public Profile, Admin API v1 Hot-Reload, SIGHUP Coexistence & Shutdown Order (RF-4, RF-8, RF-10)', () => {
+    it('redacts v1.1.0 Admin API and shared-key secret fields in pino logs', () => {
+      const chunks: string[] = [];
+      const stream = new Writable({
+        write(chunk, _encoding, callback) {
+          chunks.push(chunk.toString());
+          callback();
+        },
+      });
+      const logger = createAppLogger('info', stream);
+      logger.info(
+        {
+          secret: 'raw-secret-1',
+          secretHash: 'hash-val-1',
+          secretSalt: 'salt-val-1',
+          adminSecret: 'admin-secret-1',
+          apiKeyEnc: 'enc:v1:abc',
+          pathPrefix: 'secretprefix123456',
+          nested: {
+            secretHash: 'hash-val-2',
+            secretSalt: 'salt-val-2',
+            adminSecret: 'admin-secret-2',
+            apiKeyEnc: 'enc:v1:def',
+            pathPrefix: 'nestedprefix123456',
+          },
+        },
+        'v1.1.0 redact check',
+      );
+      const output = chunks.join('');
+      for (const leak of [
+        'raw-secret-1',
+        'hash-val-1',
+        'salt-val-1',
+        'admin-secret-1',
+        'enc:v1:abc',
+        'secretprefix123456',
+        'hash-val-2',
+        'salt-val-2',
+        'admin-secret-2',
+        'enc:v1:def',
+        'nestedprefix123456',
+      ]) {
+        expect(output).not.toContain(leak);
+      }
+      expect(output).toContain('[REDACTED]');
+    });
+
+    it('boots in public mode ignoring residual channels.json and legacy .env, serves Admin API v1 (/meta, /overview, PATCH /system/settings, reload-channels 409), hot-rotates prefix/secret and disables without dropping WS, and manages bot.pid lifecycle (RF-4, RF-8, RF-10)', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'kook-pubg-public-e2e-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'bot.sqlite');
+      const channelsPath = join(dir, 'channels.json');
+      const adminConfigPath = join(dir, 'admin-api.json');
+      const pidFilePath = join(dir, 'bot.pid');
+
+      // Place a residual channels.json that MUST be ignored in public mode
+      writeFileSync(
+        channelsPath,
+        JSON.stringify({
+          version: 1,
+          channels: [
+            {
+              channelId: 'residual-file-chan',
+              name: 'ShouldBeIgnored',
+              pubgApiKey: 'file-key-should-be-ignored',
+              interactionMode: 'interactive',
+            },
+          ],
+        }),
+      );
+
+      const { createServer } = await import('node:net');
+      const freePort = await new Promise<number>((resolvePort, rejectPort) => {
+        const probe = createServer();
+        probe.once('error', rejectPort);
+        probe.listen(0, '127.0.0.1', () => {
+          const info = probe.address();
+          if (!info || typeof info === 'string') {
+            probe.close(() => rejectPort(new Error('Failed to allocate ephemeral port')));
+            return;
+          }
+          const allocated = info.port;
+          probe.close((err) => (err ? rejectPort(err) : resolvePort(allocated)));
+        });
+      });
+
+      const masterKey = randomBytes(32);
+      const initialPrefix = generateRandomPathPrefix(20);
+      const initialSecret = generateAdminSecret(32);
+      const initialHash = hashAdminSecret(initialSecret);
+      saveAdminApiConfigAtomic(adminConfigPath, {
+        version: 1,
+        enabled: true,
+        host: '127.0.0.1',
+        port: freePort,
+        pathPrefix: initialPrefix,
+        secretSalt: initialHash.salt,
+        secretHash: initialHash.hash,
+        corsOrigins: ['https://admin.example.com'],
+        trustProxy: false,
+        updatedAt: new Date().toISOString(),
+      });
+
+      const { pubgClient, kookClient, cardRenderer } = makeMockClients();
+      const wsStart = vi.fn(async () => {});
+      const wsStop = vi.fn(async () => {});
+      const wsGetMetrics = vi.fn(() => ({
+        connected: true,
+        lastHeartbeatLatencyMs: 42,
+        reconnectCount24h: 1,
+      }));
+      const fullKookClient = {
+        ...kookClient,
+        getCurrentUser: vi.fn(async () => ({
+          id: 'bot-user-99',
+          username: 'PUBGBot',
+          clientId: 'client-id-99',
+        })),
+        getGuildList: vi.fn(async () => ({
+          items: [],
+          meta: { page: 1, pageTotal: 0, pageSize: 50, total: 0 },
+        })),
+        leaveGuild: vi.fn(async () => {}),
+        deleteChannelMessage: vi.fn(async () => {}),
+      };
+
+      const shutdownOrder: string[] = [];
+      const archiveBackupService = {
+        start: vi.fn(),
+        stop: vi.fn(async () => {
+          shutdownOrder.push('archive_backup_stop');
+        }),
+        getLastBackupAt: vi.fn(() => '2026-12-26T03:30:00.000Z'),
+      };
+      const dataRetentionService = {
+        start: vi.fn(),
+        stop: vi.fn(async () => {
+          shutdownOrder.push('retention_stop');
+        }),
+        runOnce: vi.fn(() => ({
+          ranAtUtc: '2026-12-26T04:00:00.000Z',
+          deletedMatchCache: 0,
+          deletedProcessedMatches: 0,
+          deletedDailyStats: 0,
+          deletedDailySummaryPushes: 0,
+          purgedExitedGuilds: 0,
+          prunedAuditLogs: 0,
+          prunedBroadcastJobs: 0,
+          executedAtIso: '2026-12-26T04:00:00.000Z',
+          matchReportCacheDeleted: 0,
+          terminalErrorsCleared: 0,
+          processedMatchesDeleted: 0,
+          dailyStatsDeleted: 0,
+          dailySummaryMetaDeleted: 0,
+          monthlySentMetaDeleted: 0,
+          totalDeletedRows: 0,
+          purgedChannelMonths: [],
+          skippedChannelMonths: [],
+          autoVacuumMode: 2,
+          freelistCountBeforeVacuum: 0,
+          incrementalVacuumRan: false,
+          walCheckpointed: false,
+          optimized: false,
+          durationMs: 0,
+        })),
+        getLastRunAtUtc: vi.fn(() => '2026-12-26T04:00:00.000Z'),
+      };
+
+      const { DatabaseSync } = await import('node:sqlite');
+      const origClose = DatabaseSync.prototype.close;
+      const closeSpy = vi
+        .spyOn(DatabaseSync.prototype, 'close')
+        .mockImplementation(function (this: DatabaseSync) {
+          shutdownOrder.push('db_close');
+          return origClose.call(this);
+        });
+
+      const logger = createSilentLogger();
+
+      const app = await createApp(
+        makeConfig(dbPath, {
+          deploymentProfile: 'public',
+          configMasterKey: masterKey,
+          kookAppId: '123456789',
+          kookChannelId: 'legacy-env-should-be-ignored',
+          pubgApiKey: 'legacy-key-should-be-ignored',
+          channelsFilePath: channelsPath,
+          selfServeOnboardingEnabled: true,
+          inviteCodeRequired: true,
+          maxActiveChannels: 150,
+          renderConcurrency: 2,
+          retention: {
+            matchCacheDays: 1,
+            processedMatchDays: 15,
+            dailyStatsMonths: 1,
+            cleanupHour: 4,
+          },
+        }),
+        {
+          cwd: dir,
+          logger,
+          pubgClient,
+          kookClient: fullKookClient,
+          cardRenderer,
+          archiveBackupService,
+          dataRetentionService,
+          adminApiConfigPath: adminConfigPath,
+          adminApiWatcherPollMs: 60_000,
+          botPidFilePath: pidFilePath,
+          dailyMaintenanceIntervalMs: 60_000,
+          createKookWsClient: () => ({
+            start: wsStart,
+            stop: wsStop,
+            getMetrics: wsGetMetrics,
+          }),
+          maxStartupJitterMs: 0,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(app);
+
+      try {
+        await app.start();
+
+        // 1. Public mode warned about residual channels.json & did NOT activate file or legacy_env channels
+        expect(logger.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ channelsFilePath: channelsPath }),
+          expect.stringContaining('DEPLOYMENT_PROFILE=public'),
+        );
+        expect(fullKookClient.getCurrentUser).toHaveBeenCalledTimes(1);
+        expect(wsStart).toHaveBeenCalledTimes(1);
+        expect(existsSync(pidFilePath)).toBe(true);
+        expect(readFileSync(pidFilePath, 'utf8').trim()).toBe(String(process.pid));
+
+        // 2. reloadFileChannels() in public mode ignores channels.json completely
+        const reloadResult = await app.reloadFileChannels();
+        expect(reloadResult).toEqual({
+          added: [],
+          updated: [],
+          removed: [],
+          unchanged: [],
+          skippedOverCapacity: [],
+        });
+
+        // 3. Query Admin API v1 over real loopback HTTP
+        const addr = app.getAdminApiAddress();
+        expect(addr).not.toBeNull();
+        const port = addr!.port;
+        const baseUrl = `http://127.0.0.1:${port}`;
+
+        const metaRes = await fetch(`${baseUrl}/${initialPrefix}/api/v1/meta`, {
+          headers: { Authorization: `Bearer ${initialSecret}` },
+        });
+        expect(metaRes.status).toBe(200);
+        const metaJson = (await metaRes.json()) as {
+          ok: boolean;
+          data: {
+            deploymentProfile: string;
+            botVersion: string;
+            capabilities: string[];
+            botIdentity: { userId: string | null; username: string | null };
+          };
+        };
+        expect(metaJson.ok).toBe(true);
+        expect(metaJson.data.deploymentProfile).toBe('public');
+        expect(metaJson.data.botVersion).toBe('1.1.0');
+        expect(metaJson.data.botIdentity.userId).toBe('bot-user-99');
+        expect(metaJson.data.capabilities).not.toContain('reload_file_channels');
+
+        const settingsRes = await fetch(`${baseUrl}/${initialPrefix}/api/v1/system/settings`, {
+          headers: { Authorization: `Bearer ${initialSecret}` },
+        });
+        expect(settingsRes.status).toBe(200);
+        const settingsJson = (await settingsRes.json()) as {
+          data: { retentionPolicy: { processedMatchRetentionDays: number } };
+        };
+        expect(settingsJson.data.retentionPolicy.processedMatchRetentionDays).toBe(15);
+
+        const overviewRes = await fetch(`${baseUrl}/${initialPrefix}/api/v1/overview`, {
+          headers: { Authorization: `Bearer ${initialSecret}` },
+        });
+        expect(overviewRes.status).toBe(200);
+        const overviewJson = (await overviewRes.json()) as {
+          ok: boolean;
+          data: {
+            deploymentProfile: string;
+            channelsSummary: { total: number; maxActive: number };
+            system: {
+              sqlite: {
+                schemaVersion: number;
+                lastRetentionRunAt: string | null;
+                lastBackupAt: string | null;
+              };
+              ws: { connected: boolean; lastHeartbeatLatencyMs: number | null; reconnectCount24h: number };
+            };
+          };
+        };
+        expect(overviewJson.data.deploymentProfile).toBe('public');
+        expect(overviewJson.data.channelsSummary.total).toBe(0);
+        expect(overviewJson.data.channelsSummary.maxActive).toBe(150);
+        expect(overviewJson.data.system.sqlite.schemaVersion).toBe(4);
+        expect(overviewJson.data.system.sqlite.lastRetentionRunAt).toBe('2026-12-26T04:00:00.000Z');
+        expect(overviewJson.data.system.sqlite.lastBackupAt).toBe('2026-12-26T03:30:00.000Z');
+        expect(overviewJson.data.system.ws).toEqual({
+          connected: true,
+          lastHeartbeatLatencyMs: 42,
+          reconnectCount24h: 1,
+        });
+
+        // POST /system/actions/reload-channels returns 409 CONFLICT in public mode
+        const reloadApiRes = await fetch(
+          `${baseUrl}/${initialPrefix}/api/v1/system/actions/reload-channels`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${initialSecret}` },
+          },
+        );
+        expect(reloadApiRes.status).toBe(409);
+
+        // PATCH /system/settings rejects retentionPolicy (403) and persists dynamic settings
+        const forbidRes = await fetch(`${baseUrl}/${initialPrefix}/api/v1/system/settings`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${initialSecret}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ retentionPolicy: { processedMatchRetentionDays: 30 } }),
+        });
+        expect(forbidRes.status).toBe(403);
+
+        const patchRes = await fetch(`${baseUrl}/${initialPrefix}/api/v1/system/settings`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${initialSecret}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            inviteCodeRequired: false,
+            limits: { maxActiveChannels: 88 },
+          }),
+        });
+        expect(patchRes.status).toBe(200);
+        const patchJson = (await patchRes.json()) as {
+          data: { inviteCodeRequired: boolean; limits: { maxActiveChannels: number } };
+        };
+        expect(patchJson.data.inviteCodeRequired).toBe(false);
+        expect(patchJson.data.limits.maxActiveChannels).toBe(88);
+
+        // 4. Hot-rotate pathPrefix (keep same port) -> old prefix immediately returns stealth 404, WS never drops
+        const nextPrefix = generateRandomPathPrefix(20);
+        saveAdminApiConfigAtomic(adminConfigPath, {
+          version: 1,
+          enabled: true,
+          host: '127.0.0.1',
+          port,
+          pathPrefix: nextPrefix,
+          secretSalt: initialHash.salt,
+          secretHash: initialHash.hash,
+          corsOrigins: ['https://admin.example.com'],
+          trustProxy: false,
+          updatedAt: new Date(Date.now() + 1000).toISOString(),
+        });
+        await app.reloadAdminApiConfig();
+
+        const oldPrefixRes = await fetch(`${baseUrl}/${initialPrefix}/api/v1/meta`, {
+          headers: { Authorization: `Bearer ${initialSecret}` },
+        });
+        expect(oldPrefixRes.status).toBe(404);
+        expect(oldPrefixRes.headers.get('access-control-allow-origin')).toBeNull();
+        expect(oldPrefixRes.headers.get('x-request-id')).toBeNull();
+
+        const newPrefixRes = await fetch(`${baseUrl}/${nextPrefix}/api/v1/meta`, {
+          headers: { Authorization: `Bearer ${initialSecret}` },
+        });
+        expect(newPrefixRes.status).toBe(200);
+
+        // 5. Hot-rotate admin secret -> old secret returns 401, new secret returns 200
+        const nextSecret = generateAdminSecret(32);
+        const nextHash = hashAdminSecret(nextSecret);
+        saveAdminApiConfigAtomic(adminConfigPath, {
+          version: 1,
+          enabled: true,
+          host: '127.0.0.1',
+          port,
+          pathPrefix: nextPrefix,
+          secretSalt: nextHash.salt,
+          secretHash: nextHash.hash,
+          corsOrigins: ['https://admin.example.com'],
+          trustProxy: false,
+          updatedAt: new Date(Date.now() + 2000).toISOString(),
+        });
+        await app.reloadAdminApiConfig();
+
+        const oldSecretRes = await fetch(`${baseUrl}/${nextPrefix}/api/v1/meta`, {
+          headers: { Authorization: `Bearer ${initialSecret}` },
+        });
+        expect(oldSecretRes.status).toBe(401);
+
+        const newSecretRes = await fetch(`${baseUrl}/${nextPrefix}/api/v1/meta`, {
+          headers: { Authorization: `Bearer ${nextSecret}` },
+        });
+        expect(newSecretRes.status).toBe(200);
+        expect(wsStop).not.toHaveBeenCalled();
+
+        // 6. Hot-disable Admin API -> releases listener without dropping WS
+        saveAdminApiConfigAtomic(adminConfigPath, {
+          version: 1,
+          enabled: false,
+          host: '127.0.0.1',
+          port,
+          pathPrefix: nextPrefix,
+          secretSalt: nextHash.salt,
+          secretHash: nextHash.hash,
+          corsOrigins: [],
+          trustProxy: false,
+          updatedAt: new Date(Date.now() + 3000).toISOString(),
+        });
+        await app.reloadAdminApiConfig();
+        expect(app.getAdminApiAddress()).toBeNull();
+        expect(wsStop).not.toHaveBeenCalled();
+
+        // 7. Strict graceful shutdown order: archiveBackup & retention stop strictly before db.close(); bot.pid removed
+        await app.stop();
+        activeApps.pop();
+
+        expect(wsStop).toHaveBeenCalledTimes(1);
+        const archiveIdx = shutdownOrder.indexOf('archive_backup_stop');
+        const retentionIdx = shutdownOrder.indexOf('retention_stop');
+        const dbCloseIdx = shutdownOrder.indexOf('db_close');
+        expect(archiveIdx).toBeGreaterThanOrEqual(0);
+        expect(retentionIdx).toBeGreaterThan(archiveIdx);
+        expect(dbCloseIdx).toBeGreaterThan(retentionIdx);
+        expect(existsSync(pidFilePath)).toBe(false);
+      } finally {
+        closeSpy.mockRestore();
+      }
+    });
+
+    it('coexists cleanly on SIGHUP in both private (channels + admin API) and public (admin API only) modes (RF-8)', async () => {
+      const logger = createSilentLogger();
+
+      const privateApp = {
+        reloadFileChannels: vi.fn(async () => ({
+          added: [],
+          updated: [],
+          removed: [],
+          unchanged: [],
+          skippedOverCapacity: [],
+        })),
+        reloadAdminApiConfig: vi.fn(async () => {}),
+      };
+      const privateHandler = createSigHupHandler({
+        deploymentProfile: 'private',
+        app: privateApp,
+        logger,
+      });
+      privateHandler();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(privateApp.reloadFileChannels).toHaveBeenCalledTimes(1);
+      expect(privateApp.reloadAdminApiConfig).toHaveBeenCalledTimes(1);
+
+      const publicApp = {
+        reloadFileChannels: vi.fn(async () => ({
+          added: [],
+          updated: [],
+          removed: [],
+          unchanged: [],
+          skippedOverCapacity: [],
+        })),
+        reloadAdminApiConfig: vi.fn(async () => {}),
+      };
+      const publicHandler = createSigHupHandler({
+        deploymentProfile: 'public',
+        app: publicApp,
+        logger,
+      });
+      publicHandler();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(publicApp.reloadFileChannels).not.toHaveBeenCalled();
+      expect(publicApp.reloadAdminApiConfig).toHaveBeenCalledTimes(1);
+    });
+
+    it('covers QA #133 fixes: hibernated autoPushPaused SQL, deleted_channel disable persistence, dynamic inviteCodeRequired, hot getBindMode, and shared key add/rotate/disable lifecycle', async () => {
+      const { createServer } = await import('node:net');
+      const { fingerprintSecret: fpSecret } = await import('../../src/security/secret-box.js');
+
+      const dir = mkdtempSync(join(tmpdir(), 'kook-pubg-qa133-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'bot.sqlite');
+      const adminConfigPath = join(dir, 'admin-api.json');
+      const pidFilePath = join(dir, 'bot.pid');
+      const masterKey = randomBytes(32);
+
+      // Seed DB with: hibernated channel (no runtime), deletable active channel, and shared-pool channel awaiting its first key.
+      const seedDb = openDatabase(dbPath);
+      const seedSecretBox = new SecretBox(masterKey);
+      const seedChannels = new ChannelStore(seedDb, seedSecretBox);
+      seedChannels.insertChannel({
+        channelId: 'ch-hib',
+        guildId: 'g-1',
+        channelName: 'Hibernated',
+        enabled: true,
+        hibernatedAt: '2026-12-01T00:00:00.000Z',
+        pubgApiKey: 'byok-hib-key-1',
+        ownerKookId: 'owner-1',
+      });
+      seedChannels.insertChannel({
+        channelId: 'ch-del',
+        guildId: 'g-del',
+        channelName: 'ToDelete',
+        enabled: true,
+        pubgApiKey: 'byok-del-key-1',
+        ownerKookId: 'owner-1',
+      });
+      seedChannels.insertChannel({
+        channelId: 'ch-wait',
+        guildId: 'g-wait',
+        channelName: 'WaitingSharedKey',
+        enabled: true,
+        tier: 'shared_trial',
+        useSharedPubgPool: true,
+        ownerKookId: 'owner-1',
+        pollIntervalSec: 300,
+      });
+      seedDb.close();
+
+      const freePort = await new Promise<number>((resolvePort, rejectPort) => {
+        const probe = createServer();
+        probe.once('error', rejectPort);
+        probe.listen(0, '127.0.0.1', () => {
+          const info = probe.address();
+          if (!info || typeof info === 'string') {
+            probe.close(() => rejectPort(new Error('Failed to allocate ephemeral port')));
+            return;
+          }
+          const allocated = info.port;
+          probe.close((err) => (err ? rejectPort(err) : resolvePort(allocated)));
+        });
+      });
+
+      const prefix = generateRandomPathPrefix(20);
+      const secret = generateAdminSecret(32);
+      const hash = hashAdminSecret(secret);
+      saveAdminApiConfigAtomic(adminConfigPath, {
+        version: 1,
+        enabled: true,
+        host: '127.0.0.1',
+        port: freePort,
+        pathPrefix: prefix,
+        secretSalt: hash.salt,
+        secretHash: hash.hash,
+        corsOrigins: [],
+        trustProxy: false,
+        updatedAt: new Date().toISOString(),
+      });
+
+      const acquiredFingerprints: string[] = [];
+      const mockPoolClient = {
+        fetchPlayersByNames: vi.fn(async () => []),
+        fetchPlayersByIds: vi.fn(async () => []),
+        fetchMatch: vi.fn(async () => {
+          throw new Error('Unexpected fetchMatch');
+        }),
+        openTelemetryStream: vi.fn(async () => {
+          throw new Error('Unexpected openTelemetryStream');
+        }),
+        verifyApiKey: vi.fn(async () => ({
+          ok: true,
+          status: 200,
+          latencyMs: 10,
+          rateLimitRpm: 10,
+        })),
+      };
+      const mockKeyPool = {
+        acquireClient: vi.fn((params: { apiKey: string }) => {
+          const fp = fpSecret(params.apiKey);
+          acquiredFingerprints.push(fp);
+          return {
+            client: mockPoolClient as unknown as ReturnType<PubgKeyPool['acquireClient']>['client'],
+            fingerprint: fp,
+            release: () => {},
+          };
+        }),
+        closeAll: vi.fn(async () => {}),
+      };
+
+      const dmMessages: string[] = [];
+      const { kookClient, cardRenderer } = makeMockClients();
+      const fullKook = {
+        ...kookClient,
+        deleteChannelMessage: vi.fn(async () => {}),
+        createUserChat: vi.fn(async () => ({
+          chatCode: 'chat-owner-1',
+          isFriend: true,
+          isBlocked: false,
+          isTargetBlocked: false,
+        })),
+        sendDirectMessage: vi.fn(async (_code: string, content: string) => {
+          dmMessages.push(content);
+          return { msgId: `dm-${dmMessages.length}` };
+        }),
+        getGuildView: vi.fn(async (guildId: string) => ({
+          id: guildId,
+          name: 'QA Guild',
+          userId: 'owner-qa',
+          roles: [],
+          channels: [{ id: 'ch-new-setup', name: 'general', type: 1, isCategory: false }],
+        })),
+        getChannelView: vi.fn(async (channelId: string) => ({
+          id: channelId,
+          guildId: 'g-setup',
+          name: 'general',
+          type: 1,
+          permissionOverwrites: [],
+          permissionUsers: [],
+        })),
+        getUserView: vi.fn(async () => ({
+          id: 'owner-qa',
+          username: 'Owner',
+          roles: [],
+        })),
+        getGuildList: vi.fn(async () => ({
+          items: [],
+          meta: { page: 1, pageTotal: 0, pageSize: 50, total: 0 },
+        })),
+        leaveGuild: vi.fn(async () => {}),
+        getCurrentUser: vi.fn(async () => ({
+          id: 'bot-qa',
+          username: 'PUBGBot',
+          clientId: 'cid-qa',
+        })),
+      };
+
+      let capturedOnEvent: KookWsClientOptions['onEvent'] | null = null;
+      const app = await createApp(
+        makeConfig(dbPath, {
+          deploymentProfile: 'public',
+          configMasterKey: masterKey,
+          inviteCodeRequired: true,
+          selfServeOnboardingEnabled: true,
+          maxActiveChannels: 50,
+          channelsFilePath: join(dir, 'missing-channels.json'),
+        }),
+        {
+          cwd: dir,
+          logger: createSilentLogger(),
+          pubgKeyPool: mockKeyPool,
+          kookClient: fullKook,
+          cardRenderer,
+          adminApiConfigPath: adminConfigPath,
+          adminApiWatcherPollMs: 60_000,
+          botPidFilePath: pidFilePath,
+          dailyMaintenanceIntervalMs: 60_000,
+          verifyPubgApiKey: vi.fn(async () => ({
+            ok: true,
+            status: 200,
+            latencyMs: 12,
+            rateLimitLimit: 10,
+          })),
+          createKookWsClient: (opts) => {
+            capturedOnEvent = opts.onEvent;
+            return {
+              start: vi.fn(async () => {}),
+              stop: vi.fn(async () => {}),
+              getMetrics: () => ({ connected: true, lastHeartbeatLatencyMs: 10, reconnectCount24h: 0 }),
+            };
+          },
+          maxStartupJitterMs: 0,
+          runPollerImmediatelyOnStart: false,
+        },
+      );
+      activeApps.push(app);
+
+      await app.start();
+      const baseUrl = `http://127.0.0.1:${freePort}/${prefix}/api/v1`;
+      const headers = {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+      };
+
+      // #1: PATCH /channels/ch-hib { autoPushPaused: true } must succeed (no channel_meta.updated_at crash)
+      const pauseRes = await fetch(`${baseUrl}/channels/ch-hib`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ autoPushPaused: true }),
+      });
+      expect(pauseRes.status).toBe(200);
+      const checkPauseDb = openDatabase(dbPath);
+      const metaRow = checkPauseDb
+        .prepare("SELECT value FROM channel_meta WHERE channel_id = 'ch-hib' AND key = 'auto_push_paused'")
+        .get() as { value: string } | undefined;
+      expect(metaRow?.value).toBe('1');
+      checkPauseDb.close();
+
+      // #3: deleted_channel event stops runtime AND sets enabled=false in SQLite
+      await capturedOnEvent!({
+        channel_type: 'GROUP',
+        type: 255,
+        target_id: 'g-del',
+        author_id: 'system',
+        content: '',
+        msg_id: 'evt-del-ch',
+        msg_timestamp: Date.now(),
+        extra: { type: 'deleted_channel', body: { id: 'ch-del' } },
+      });
+      const checkDelDb = openDatabase(dbPath);
+      const delRow = new ChannelStore(checkDelDb, seedSecretBox).findByChannelId('ch-del');
+      expect(delRow?.enabled).toBe(false);
+      checkDelDb.close();
+
+      // #4: PATCH /system/settings { inviteCodeRequired: false } immediately disables invite-code Step 0 in !pubg setup
+      const settingsPatchRes = await fetch(`${baseUrl}/system/settings`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ inviteCodeRequired: false }),
+      });
+      expect(settingsPatchRes.status).toBe(200);
+      await capturedOnEvent!({
+        channel_type: 'GROUP',
+        type: 9,
+        target_id: 'ch-new-setup',
+        author_id: 'owner-qa',
+        content: '!pubg setup',
+        msg_id: 'msg-setup-no-invite',
+        msg_timestamp: Date.now(),
+        extra: { type: 9, guild_id: 'g-setup', author: { id: 'owner-qa', bot: false } },
+      });
+      expect(dmMessages.length).toBeGreaterThanOrEqual(1);
+      const setupCard = dmMessages[dmMessages.length - 1]!;
+      expect(setupCard).not.toContain('输入邀请码');
+      expect(setupCard).toContain('PUBG');
+
+      // #5: Hot-changing host 127.0.0.1 -> 0.0.0.0 updates /meta adminApi.bindMode from loopback to custom
+      const metaBefore = (
+        await (await fetch(`${baseUrl}/meta`, { headers: { ...headers, Connection: 'close' } })).json()
+      ) as {
+        data: { adminApi: { bindMode: string } };
+      };
+      expect(metaBefore.data.adminApi.bindMode).toBe('loopback');
+
+      saveAdminApiConfigAtomic(adminConfigPath, {
+        version: 1,
+        enabled: true,
+        host: '0.0.0.0',
+        port: freePort,
+        pathPrefix: prefix,
+        secretSalt: hash.salt,
+        secretHash: hash.hash,
+        corsOrigins: [],
+        trustProxy: false,
+        updatedAt: new Date(Date.now() + 5000).toISOString(),
+      });
+      await app.reloadAdminApiConfig();
+
+      const metaAfter = (
+        await (await fetch(`${baseUrl}/meta`, { headers: { ...headers, Connection: 'close' } })).json()
+      ) as {
+        data: { adminApi: { bindMode: string } };
+      };
+      expect(metaAfter.data.adminApi.bindMode).toBe('custom');
+
+      // #6: Adding first shared key activates ch-wait; rotating apiKey updates runtime fingerprint; disabling stops runtime
+      const key1 = 'shared-key-alpha-secret';
+      const createKeyRes = await fetch(`${baseUrl}/shared-keys`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          label: 'pool-1',
+          apiKey: key1,
+          configuredRpm: 10,
+          verifyBeforeSave: false,
+        }),
+      });
+      expect(createKeyRes.status).toBe(201);
+      const createdKey = (await createKeyRes.json()) as { data: { id: string } };
+      const keyId = createdKey.data.id;
+
+      const waitAfterAdd = (await (
+        await fetch(`${baseUrl}/channels/ch-wait`, { headers })
+      ).json()) as { data: { status: string; sharedPubgKeyId: string | null } };
+      expect(waitAfterAdd.data.status).toBe('running');
+      expect(waitAfterAdd.data.sharedPubgKeyId).toBe(keyId);
+      expect(acquiredFingerprints).toContain(fpSecret(key1));
+
+      const key2 = 'shared-key-beta-rotated';
+      const rotateRes = await fetch(`${baseUrl}/shared-keys/${keyId}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ apiKey: key2 }),
+      });
+      expect(rotateRes.status).toBe(200);
+      expect(acquiredFingerprints).toContain(fpSecret(key2));
+
+      const disableRes = await fetch(`${baseUrl}/shared-keys/${keyId}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(disableRes.status).toBe(200);
+      const waitAfterDisable = (await (
+        await fetch(`${baseUrl}/channels/ch-wait`, { headers })
+      ).json()) as { data: { status: string } };
+      expect(waitAfterDisable.data.status).toBe('paused');
+
+      await app.stop();
+      activeApps.pop();
+    });
+
+    it('distributes channels across distinct backup shared keys during 401 failover in reassignChannelKey (#133)', async () => {
+      const { SharedKeyStore } = await import('../../src/storage/shared-key-store.js');
+      const { buildSharedKeyAad } = await import('../../src/pubg/shared-key-pool.js');
+      const { fingerprintSecret: fpSecret } = await import('../../src/security/secret-box.js');
+      const { PubgApiError } = await import('../../src/pubg/client.js');
+
+      const dir = mkdtempSync(join(tmpdir(), 'kook-pubg-qa133-failover-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'bot.sqlite');
+      const masterKey = randomBytes(32);
+      const secretBox = new SecretBox(masterKey);
+
+      const badRaw = 'shared-bad-key-401';
+      const b1Raw = 'shared-backup-key-one';
+      const b2Raw = 'shared-backup-key-two';
+
+      const seedDb = openDatabase(dbPath);
+      const skStore = new SharedKeyStore(seedDb);
+      skStore.create({
+        id: 'sk_bad',
+        label: 'bad',
+        apiKeyEnc: secretBox.encrypt(badRaw, buildSharedKeyAad('sk_bad')),
+        keyFingerprint: fpSecret(badRaw),
+        configuredRpm: 10,
+      });
+      skStore.create({
+        id: 'sk_b1',
+        label: 'backup-1',
+        apiKeyEnc: secretBox.encrypt(b1Raw, buildSharedKeyAad('sk_b1')),
+        keyFingerprint: fpSecret(b1Raw),
+        configuredRpm: 10,
+      });
+      skStore.create({
+        id: 'sk_b2',
+        label: 'backup-2',
+        apiKeyEnc: secretBox.encrypt(b2Raw, buildSharedKeyAad('sk_b2')),
+        keyFingerprint: fpSecret(b2Raw),
+        configuredRpm: 10,
+      });
+
+      const chStore = new ChannelStore(seedDb, secretBox);
+      chStore.insertChannel({
+        channelId: 'ch-f1',
+        guildId: 'g-f1',
+        channelName: 'Failover1',
+        enabled: true,
+        tier: 'shared_trial',
+        useSharedPubgPool: true,
+        sharedPubgKeyId: 'sk_bad',
+        ownerKookId: 'owner-1',
+        pollIntervalSec: 300,
+      });
+      chStore.insertChannel({
+        channelId: 'ch-f2',
+        guildId: 'g-f2',
+        channelName: 'Failover2',
+        enabled: true,
+        tier: 'shared_trial',
+        useSharedPubgPool: true,
+        sharedPubgKeyId: 'sk_bad',
+        ownerKookId: 'owner-1',
+        pollIntervalSec: 300,
+      });
+      const r1 = new RosterStore(seedDb, 'ch-f1');
+      r1.upsertPlayer({ accountId: 'acc-f1', pubgName: 'F1', platform: 'steam' });
+      const r2 = new RosterStore(seedDb, 'ch-f2');
+      r2.upsertPlayer({ accountId: 'acc-f2', pubgName: 'F2', platform: 'steam' });
+      seedDb.close();
+
+      const { kookClient, cardRenderer } = makeMockClients();
+
+      const mockKeyPool = {
+        acquireClient: vi.fn((params: { apiKey: string }) => {
+          const isBad = params.apiKey === badRaw;
+          const client = {
+            fetchPlayersByNames: vi.fn(async () => []),
+            fetchPlayersByIds: vi.fn(async () => {
+              if (isBad) {
+                throw new PubgApiError('Unauthorized', 401, 'https://api.pubg.com/players');
+              }
+              return [];
+            }),
+            fetchMatch: vi.fn(async () => {
+              throw new Error('Unexpected fetchMatch');
+            }),
+            openTelemetryStream: vi.fn(async () => {
+              throw new Error('Unexpected openTelemetryStream');
+            }),
+          };
+          return {
+            client: client as unknown as ReturnType<PubgKeyPool['acquireClient']>['client'],
+            fingerprint: fpSecret(params.apiKey),
+            release: () => {},
+          };
+        }),
+        closeAll: vi.fn(async () => {}),
+      };
+
+      const app = await createApp(
+        makeConfig(dbPath, {
+          deploymentProfile: 'public',
+          configMasterKey: masterKey,
+          selfServeOnboardingEnabled: true,
+          maxActiveChannels: 50,
+          channelsFilePath: join(dir, 'missing-channels.json'),
+        }),
+        {
+          cwd: dir,
+          logger: createSilentLogger(),
+          pubgKeyPool: mockKeyPool,
+          kookClient,
+          cardRenderer,
+          createKookWsClient: () => ({
+            start: vi.fn(async () => {}),
+            stop: vi.fn(async () => {}),
+          }),
+          maxStartupJitterMs: 0,
+          runPollerImmediatelyOnStart: true,
+        },
+      );
+      activeApps.push(app);
+
+      await app.start();
+      // Poll until both channels have migrated off sk_bad (max 2s)
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const inspect = openDatabase(dbPath);
+        const s = new ChannelStore(inspect, secretBox);
+        const id1 = s.findByChannelId('ch-f1')?.sharedPubgKeyId;
+        const id2 = s.findByChannelId('ch-f2')?.sharedPubgKeyId;
+        inspect.close();
+        if (id1 && id1 !== 'sk_bad' && id2 && id2 !== 'sk_bad') {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const verifyDb = openDatabase(dbPath);
+      openDbs.push(verifyDb);
+      const verifyStore = new ChannelStore(verifyDb, secretBox);
+      const assigned1 = verifyStore.findByChannelId('ch-f1')?.sharedPubgKeyId;
+      const assigned2 = verifyStore.findByChannelId('ch-f2')?.sharedPubgKeyId;
+      expect(new Set([assigned1, assigned2])).toEqual(new Set(['sk_b1', 'sk_b2']));
+
+      await app.stop();
+      activeApps.pop();
     });
   });
 });

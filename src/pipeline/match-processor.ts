@@ -20,6 +20,7 @@ import type {
   PubgPlatform,
   PubgRoster,
 } from '../pubg/types.js';
+import type { AssetUrlCache } from '../render/asset-url-cache.js';
 import type { CardMemberRow, MatchReportViewModel } from '../render/card-html.js';
 import type { PlaywrightCardRenderer } from '../render/card-renderer.js';
 import { redactSecretTokens } from '../security/secret-box.js';
@@ -75,6 +76,9 @@ export interface MatchProcessorOptions {
   adviceProvider: AdviceProvider;
   cardRenderer: Pick<PlaywrightCardRenderer, 'render'>;
   kookClient: Pick<KookRestClient, 'uploadAsset' | 'sendChannelImage'>;
+  assetUrlCache?: Pick<AssetUrlCache, 'get' | 'set' | 'getOrUpload'>;
+  canAutoPush?: () => boolean;
+  onMatchRecorded?: (finishedAtIso: string) => void;
   onKookPushSuccess?: () => void;
   onKookPushError?: (err: unknown) => void;
   config: MatchProcessorConfig;
@@ -85,12 +89,18 @@ export interface MatchProcessorOptions {
 export interface ProcessMatchOptions {
   force?: boolean;
   focusAccountId?: string;
+  replyMsgId?: string;
 }
 
 export interface ProcessMatchResult {
   matchId: string;
   pushedRosters: number;
-  skippedReason?: 'skipped_old' | 'skipped_mode' | 'no_matching_roster' | 'already_processed';
+  skippedReason?:
+    | 'skipped_old'
+    | 'skipped_mode'
+    | 'no_matching_roster'
+    | 'already_processed'
+    | 'skipped_quota';
   failedRosters: number;
 }
 
@@ -217,6 +227,7 @@ function buildNonGunBreakdownJson(
 }
 
 const DEFAULT_MATCH_CACHE_RETENTION_DAYS = 1;
+const MAX_MATCH_ACCOUNT_ROSTER_MAP_ENTRIES = 1_000;
 
 export class MatchProcessor {
   private readonly rosterStore: MatchProcessorOptions['rosterStore'];
@@ -230,11 +241,15 @@ export class MatchProcessor {
   private readonly adviceProvider: AdviceProvider;
   private readonly cardRenderer: MatchProcessorOptions['cardRenderer'];
   private readonly kookClient: MatchProcessorOptions['kookClient'];
+  private readonly assetUrlCache?: MatchProcessorOptions['assetUrlCache'];
+  private readonly canAutoPush?: () => boolean;
+  private readonly onMatchRecorded?: (finishedAtIso: string) => void;
   private readonly onKookPushSuccess?: () => void;
   private readonly onKookPushError?: (err: unknown) => void;
   private readonly config: MatchProcessorConfig;
   private readonly logger: PipelineLogger;
   private readonly nowMs: () => number;
+  private readonly matchAccountToRosterId = new Map<string, string>();
 
   constructor(options: MatchProcessorOptions) {
     this.rosterStore = options.rosterStore;
@@ -248,6 +263,9 @@ export class MatchProcessor {
     this.adviceProvider = options.adviceProvider;
     this.cardRenderer = options.cardRenderer;
     this.kookClient = options.kookClient;
+    this.assetUrlCache = options.assetUrlCache;
+    this.canAutoPush = options.canAutoPush;
+    this.onMatchRecorded = options.onMatchRecorded;
     this.onKookPushSuccess = options.onKookPushSuccess;
     this.onKookPushError = options.onKookPushError;
     this.config = options.config;
@@ -262,9 +280,67 @@ export class MatchProcessor {
   ): Promise<ProcessMatchResult> {
     const force = options?.force === true;
     const focusAccountId = options?.focusAccountId;
+    const replyMsgId = options?.replyMsgId?.trim() || undefined;
     const maxRetries = this.config.maxRetries ?? DEFAULT_MAX_RETRIES;
 
+    if (!force && this.canAutoPush && !this.canAutoPush()) {
+      this.logger.debug(
+        { matchId, channelId: this.config.kookChannelId },
+        'Skipped automatic match processing because quota guard disallowed auto-push',
+      );
+      return {
+        matchId,
+        pushedRosters: 0,
+        skippedReason: 'skipped_quota',
+        failedRosters: 0,
+      };
+    }
+
     if (force && focusAccountId && this.matchReportCacheStore) {
+      const cachedRosterId = this.getCachedRosterId(matchId, focusAccountId);
+      const rosterAssetKey = cachedRosterId
+        ? this.buildMatchAssetKey(matchId, cachedRosterId)
+        : null;
+      const accountAssetKey = this.buildMatchAccountAssetKey(matchId, focusAccountId);
+
+      if (this.assetUrlCache) {
+        const hitUrl =
+          (rosterAssetKey ? this.assetUrlCache.get(rosterAssetKey) : null) ??
+          this.assetUrlCache.get(accountAssetKey);
+        if (hitUrl) {
+          try {
+            await this.sendCardImageAndNotify(hitUrl, replyMsgId);
+            this.logger.info(
+              { matchId, focusAccountId, cached: true, assetUrlCached: true, force: true },
+              'Pushed PUBG match report from asset URL cache',
+            );
+            return {
+              matchId,
+              pushedRosters: 1,
+              failedRosters: 0,
+            };
+          } catch (err) {
+            const message = redactSecretTokens(formatError(err));
+            this.logger.error(
+              {
+                matchId,
+                focusAccountId,
+                cached: true,
+                assetUrlCached: true,
+                force: true,
+                err: message,
+              },
+              'Failed to push cached PUBG match report URL',
+            );
+            return {
+              matchId,
+              pushedRosters: 0,
+              failedRosters: 1,
+            };
+          }
+        }
+      }
+
       let cachedViewModel: MatchReportViewModel | null = null;
       try {
         cachedViewModel = this.matchReportCacheStore.findValidByMatchAndAccount(
@@ -279,12 +355,19 @@ export class MatchProcessor {
       }
       if (cachedViewModel) {
         try {
-          const png = await this.cardRenderer.render(cachedViewModel, {
-            priority: 'high',
-            channelId: this.config.kookChannelId,
-          });
           const filename = `pubg-match-${sanitizeFilenamePart(matchId)}-cached.png`;
-          await this.uploadAndSendCard(png, filename);
+          const renderAndUpload = async (): Promise<string> => {
+            const png = await this.cardRenderer.render(cachedViewModel, {
+              priority: 'high',
+              channelId: this.config.kookChannelId,
+            });
+            return this.uploadAssetAndNotify(png, filename);
+          };
+          const cacheKey = rosterAssetKey ?? accountAssetKey;
+          const assetUrl = this.assetUrlCache
+            ? await this.assetUrlCache.getOrUpload(cacheKey, renderAndUpload)
+            : await renderAndUpload();
+          await this.sendCardImageAndNotify(assetUrl, replyMsgId);
           this.logger.info(
             { matchId, focusAccountId, cached: true, force: true },
             'Pushed PUBG match report from 1-day cache',
@@ -389,127 +472,175 @@ export class MatchProcessor {
 
     for (const roster of rostersToProcess) {
       try {
-        const telemetry = await this.extractTelemetryForRoster(match, roster);
-        const members = buildSortedMembers(roster, trackedByAccountId);
+        const rosterAssetKey = this.buildMatchAssetKey(matchId, roster.rosterId);
+        const participantAccountIds = roster.participants.map((participant) => participant.accountId);
         const rank = roster.rank > 0 ? roster.rank : (roster.participants[0]?.winPlace ?? 0);
 
-        const squadMetrics: SquadMemberMetrics[] = members.map((member) => ({
-          accountId: member.accountId,
-          playerName: member.pubgName,
-          ...(member.displayName ? { displayName: member.displayName } : {}),
-          isTracked: member.isTracked,
-          kills: member.kills,
-          assists: member.assists,
-          dbnos: member.dbnos,
-          damageDealt: member.damageDealt,
-          revives: member.revives,
-          survivalTimeSec: member.survivalTimeSec,
-          headshotKills: member.headshotKills,
-          longestKill: member.longestKill,
-        }));
-
-        const ruleFindings: PlayerRuleFinding[] = members.map((member) => ({
-          accountId: member.accountId,
-          signals: telemetry.telemetryDegraded ? undefined : telemetry.playerSignals[member.accountId],
-        }));
-
-        const adviceContext: MatchAdviceContext = {
-          match: {
-            matchId,
-            mapZh: mapLabel.zh,
-            mapEn: mapLabel.en,
-            modeLabel,
-            rank,
-            totalTeams,
-            durationSec: match.durationSec,
-          },
-          squad: squadMetrics,
-          highlights: telemetry.highlights,
-          ruleFindings,
-          telemetryDegraded: telemetry.telemetryDegraded,
-        };
-
-        let advices: PlayerAdvice[] = [];
-        try {
-          advices = await this.adviceProvider.generate(adviceContext);
-        } catch (adviceErr) {
-          this.logger.warn(
-            {
-              matchId,
-              rosterId: roster.rosterId,
-              provider: this.adviceProvider.name,
-              err: redactSecretTokens(formatError(adviceErr)),
-            },
-            'Advice provider failed unexpectedly; continuing with empty advices',
-          );
+        if (force && this.assetUrlCache) {
+          const cachedUrl = this.assetUrlCache.get(rosterAssetKey);
+          if (cachedUrl) {
+            await this.sendCardImageAndNotify(cachedUrl, replyMsgId);
+            this.rememberRosterForMatch(matchId, roster.rosterId, participantAccountIds);
+            this.notifyMatchRecorded(finishedAtMs);
+            pushedRosters += 1;
+            this.logger.info(
+              {
+                matchId,
+                rosterId: roster.rosterId,
+                rank,
+                assetUrlCached: true,
+                force: true,
+              },
+              'Pushed PUBG match report to KOOK channel from asset URL cache',
+            );
+            continue;
+          }
         }
 
-        const viewModel: MatchReportViewModel = {
-          matchId,
-          rank,
-          totalTeams,
-          mapZh: mapLabel.zh,
-          mapEn: mapLabel.en,
-          modeLabel,
-          durationSec: match.durationSec,
-          finishedAtText,
-          members,
-          highlights: telemetry.highlights,
-          advices,
-          telemetryDegraded: telemetry.telemetryDegraded,
-        };
+        let telemetryDegraded = false;
+        let usedAssetUrl = '';
 
-        const png = await this.cardRenderer.render(viewModel, {
-          priority: force ? 'high' : 'normal',
-          channelId: this.config.kookChannelId,
-        });
-        const filename = `pubg-match-${sanitizeFilenamePart(matchId)}-${sanitizeFilenamePart(roster.rosterId)}.png`;
-        await this.uploadAndSendCard(png, filename);
+        const renderAndUploadRoster = async (): Promise<string> => {
+          const telemetry = await this.extractTelemetryForRoster(match, roster);
+          telemetryDegraded = telemetry.telemetryDegraded;
+          const members = buildSortedMembers(roster, trackedByAccountId);
 
-        if (!telemetry.telemetryDegraded && this.matchReportCacheStore) {
-          try {
-            this.matchReportCacheStore.put({
+          const squadMetrics: SquadMemberMetrics[] = members.map((member) => ({
+            accountId: member.accountId,
+            playerName: member.pubgName,
+            ...(member.displayName ? { displayName: member.displayName } : {}),
+            isTracked: member.isTracked,
+            kills: member.kills,
+            assists: member.assists,
+            dbnos: member.dbnos,
+            damageDealt: member.damageDealt,
+            revives: member.revives,
+            survivalTimeSec: member.survivalTimeSec,
+            headshotKills: member.headshotKills,
+            longestKill: member.longestKill,
+          }));
+
+          const ruleFindings: PlayerRuleFinding[] = members.map((member) => ({
+            accountId: member.accountId,
+            signals: telemetry.telemetryDegraded ? undefined : telemetry.playerSignals[member.accountId],
+          }));
+
+          const adviceContext: MatchAdviceContext = {
+            match: {
               matchId,
-              rosterId: roster.rosterId,
-              viewModel,
-              finishedAtMs,
-              ttlDays: this.matchCacheRetentionDays,
-            });
-          } catch (cacheErr) {
+              mapZh: mapLabel.zh,
+              mapEn: mapLabel.en,
+              modeLabel,
+              rank,
+              totalTeams,
+              durationSec: match.durationSec,
+            },
+            squad: squadMetrics,
+            highlights: telemetry.highlights,
+            ruleFindings,
+            telemetryDegraded: telemetry.telemetryDegraded,
+          };
+
+          let advices: PlayerAdvice[] = [];
+          try {
+            advices = await this.adviceProvider.generate(adviceContext);
+          } catch (adviceErr) {
             this.logger.warn(
               {
                 matchId,
                 rosterId: roster.rosterId,
-                err: redactSecretTokens(formatError(cacheErr)),
+                provider: this.adviceProvider.name,
+                err: redactSecretTokens(formatError(adviceErr)),
               },
-              'Failed to persist match report cache; continuing',
+              'Advice provider failed unexpectedly; continuing with empty advices',
             );
           }
-        }
 
-        if (!force) {
-          this.matchStore.markPushed(matchId, roster.rosterId);
-          this.recordDailyStatsSafely({
+          const viewModel: MatchReportViewModel = {
             matchId,
-            roster,
             rank,
             totalTeams,
             mapZh: mapLabel.zh,
+            mapEn: mapLabel.en,
             modeLabel,
-            startedAtMs,
-            finishedAtMs,
             durationSec: match.durationSec,
-            trackedByAccountId,
-            telemetry,
+            finishedAtText,
+            members,
+            highlights: telemetry.highlights,
+            advices,
+            telemetryDegraded: telemetry.telemetryDegraded,
+          };
+
+          const png = await this.cardRenderer.render(viewModel, {
+            priority: force ? 'high' : 'normal',
+            channelId: this.config.kookChannelId,
           });
+          const filename = `pubg-match-${sanitizeFilenamePart(matchId)}-${sanitizeFilenamePart(roster.rosterId)}.png`;
+          const assetUrl = await this.uploadAssetAndNotify(png, filename);
+          usedAssetUrl = assetUrl;
+
+          if (!telemetry.telemetryDegraded && this.matchReportCacheStore) {
+            try {
+              this.matchReportCacheStore.put({
+                matchId,
+                rosterId: roster.rosterId,
+                viewModel,
+                finishedAtMs,
+                ttlDays: this.matchCacheRetentionDays,
+              });
+            } catch (cacheErr) {
+              this.logger.warn(
+                {
+                  matchId,
+                  rosterId: roster.rosterId,
+                  err: redactSecretTokens(formatError(cacheErr)),
+                },
+                'Failed to persist match report cache; continuing',
+              );
+            }
+          }
+
+          if (!force) {
+            this.assetUrlCache?.set(rosterAssetKey, assetUrl);
+            this.rememberRosterForMatch(matchId, roster.rosterId, participantAccountIds);
+            await this.sendCardImageAndNotify(assetUrl, replyMsgId);
+            this.matchStore.markPushed(matchId, roster.rosterId);
+            this.recordDailyStatsSafely({
+              matchId,
+              roster,
+              rank,
+              totalTeams,
+              mapZh: mapLabel.zh,
+              modeLabel,
+              startedAtMs,
+              finishedAtMs,
+              durationSec: match.durationSec,
+              trackedByAccountId,
+              telemetry,
+            });
+          }
+
+          return assetUrl;
+        };
+
+        if (force) {
+          usedAssetUrl = this.assetUrlCache
+            ? await this.assetUrlCache.getOrUpload(rosterAssetKey, renderAndUploadRoster)
+            : await renderAndUploadRoster();
+          this.rememberRosterForMatch(matchId, roster.rosterId, participantAccountIds);
+          await this.sendCardImageAndNotify(usedAssetUrl, replyMsgId);
+        } else {
+          await renderAndUploadRoster();
         }
+
+        this.notifyMatchRecorded(finishedAtMs);
         pushedRosters += 1;
         this.logger.info(
           {
             matchId,
             rosterId: roster.rosterId,
             rank,
-            telemetryDegraded: telemetry.telemetryDegraded,
+            telemetryDegraded,
             force,
           },
           'Pushed PUBG match report to KOOK channel',
@@ -750,10 +881,79 @@ export class MatchProcessor {
     }
   }
 
-  private async uploadAndSendCard(png: Buffer, filename: string): Promise<void> {
+  private buildMatchAssetKey(matchId: string, rosterId: string): string {
+    return `${this.config.kookChannelId}:match:${matchId}:${rosterId}`;
+  }
+
+  private buildMatchAccountAssetKey(matchId: string, accountId: string): string {
+    return `${this.config.kookChannelId}:match:${matchId}:account:${accountId}`;
+  }
+
+  private rememberRosterForMatch(
+    matchId: string,
+    rosterId: string,
+    accountIds: readonly string[],
+  ): void {
+    if (!rosterId) {
+      return;
+    }
+    for (const accountId of accountIds) {
+      if (!accountId) {
+        continue;
+      }
+      const key = `${matchId}:${accountId}`;
+      if (this.matchAccountToRosterId.has(key)) {
+        this.matchAccountToRosterId.delete(key);
+      } else {
+        while (this.matchAccountToRosterId.size >= MAX_MATCH_ACCOUNT_ROSTER_MAP_ENTRIES) {
+          const oldest = this.matchAccountToRosterId.keys().next().value;
+          if (oldest === undefined) {
+            break;
+          }
+          this.matchAccountToRosterId.delete(oldest);
+        }
+      }
+      this.matchAccountToRosterId.set(key, rosterId);
+    }
+  }
+
+  private getCachedRosterId(matchId: string, accountId: string): string | undefined {
+    return this.matchAccountToRosterId.get(`${matchId}:${accountId}`);
+  }
+
+  private notifyMatchRecorded(finishedAtMs: number): void {
+    if (!this.onMatchRecorded || !Number.isFinite(finishedAtMs) || finishedAtMs <= 0) {
+      return;
+    }
     try {
-      const assetUrl = await this.kookClient.uploadAsset(png, filename);
-      await this.kookClient.sendChannelImage(this.config.kookChannelId, assetUrl);
+      this.onMatchRecorded(new Date(finishedAtMs).toISOString());
+    } catch {
+      // Never let activity tracking errors fail a completed match push
+    }
+  }
+
+  private async uploadAssetAndNotify(png: Buffer, filename: string): Promise<string> {
+    try {
+      return await this.kookClient.uploadAsset(png, filename);
+    } catch (kookErr) {
+      try {
+        this.onKookPushError?.(kookErr);
+      } catch {
+        // Never let callback errors mask the original KOOK failure
+      }
+      throw kookErr;
+    }
+  }
+
+  private async sendCardImageAndNotify(assetUrl: string, replyMsgId?: string): Promise<void> {
+    try {
+      if (replyMsgId) {
+        await this.kookClient.sendChannelImage(this.config.kookChannelId, assetUrl, {
+          replyMsgId,
+        });
+      } else {
+        await this.kookClient.sendChannelImage(this.config.kookChannelId, assetUrl);
+      }
     } catch (kookErr) {
       try {
         this.onKookPushError?.(kookErr);

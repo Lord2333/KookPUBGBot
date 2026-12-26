@@ -12,12 +12,18 @@ import {
   type KookCommandHandlerConfig,
   type KookCommandHandlerOptions,
 } from '../../src/kook/command-handler.js';
-import { KookApiError, type KookRestClient } from '../../src/kook/rest-client.js';
+import { KookQuotaGuard } from '../../src/kook/quota-guard.js';
+import {
+  KookApiError,
+  type KookRestClient,
+  type SendChannelMessageOptions,
+} from '../../src/kook/rest-client.js';
 import type {
   KookEventPayload,
   KookWsClientOptions,
   LoggerLike,
 } from '../../src/kook/ws-client.js';
+import type { PushDailySummaryResult } from '../../src/pipeline/daily-summary.js';
 import type { MatchProcessor, ProcessMatchResult } from '../../src/pipeline/match-processor.js';
 import type { MatchPoller } from '../../src/pipeline/poller.js';
 import { PubgApiError, PubgNotFoundError, type PubgClient } from '../../src/pubg/client.js';
@@ -26,6 +32,7 @@ import { openDatabase } from '../../src/storage/db.js';
 import { LlmSettingsStore } from '../../src/storage/llm-settings-store.js';
 import { MatchStore } from '../../src/storage/match-store.js';
 import { RosterStore } from '../../src/storage/roster-store.js';
+import { UserBindingStore } from '../../src/storage/user-binding-store.js';
 
 const CHANNEL_ID = 'chan-pubg-1';
 
@@ -183,8 +190,9 @@ describe('KookCommandHandler', () => {
     };
 
     const dailySummaryService = {
-      pushDailySummary: vi.fn(async () => ({
+      pushDailySummary: vi.fn(async (): Promise<PushDailySummaryResult> => ({
         sent: true,
+        status: 'sent',
         gamingDate: '2026-12-15',
         matchCount: 3,
         playerCount: 2,
@@ -624,6 +632,7 @@ describe('KookCommandHandler', () => {
         accountId: 'account.alice',
         pubgName: 'Alice',
         platform: 'kakao',
+        autoWatch: true,
       });
       expect(h.poller.bootstrapPlayerMatches).toHaveBeenCalledWith(['m-gap-1', 'm-gap-2']);
       expect(h.matchStore.isMatchFullyDone('m-gap-1')).toBe(true);
@@ -936,6 +945,7 @@ describe('KookCommandHandler', () => {
       expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-latest-1', 'steam', {
         force: true,
         focusAccountId: 'account.alice',
+        replyMsgId: 'msg-last-self',
       });
     });
 
@@ -974,6 +984,7 @@ describe('KookCommandHandler', () => {
       expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-bob-99', 'steam', {
         force: true,
         focusAccountId: 'account.bob',
+        replyMsgId: 'msg-last-bob',
       });
     });
 
@@ -1011,6 +1022,7 @@ describe('KookCommandHandler', () => {
       expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-alice-1', 'steam', {
         force: true,
         focusAccountId: 'account.alice',
+        replyMsgId: 'msg-last-tracked',
       });
 
       // Tracked player lookup by id returns 404 -> falls back to fetchPlayersByNames
@@ -1039,6 +1051,7 @@ describe('KookCommandHandler', () => {
       expect(h.matchProcessor.processMatch).toHaveBeenCalledWith('match-fallback-1', 'steam', {
         force: true,
         focusAccountId: 'account.bob-v2',
+        replyMsgId: 'msg-last-fb',
       });
     });
 
@@ -1250,14 +1263,20 @@ describe('KookCommandHandler', () => {
     it('handles !pubg today for sent summary, no_matches, and unavailable service', async () => {
       const h = createHarness();
 
-      // 1. Sent successfully -> calls pushDailySummary({ force: true }) and does not send extra text reply
+      // 1. Sent successfully -> calls pushDailySummary with auto scope, manual_today trigger, and replyMsgId
       await h.handler.handleEvent(makeEvent({ msg_id: 'msg-t1', content: '!pubg today' }));
-      expect(h.dailySummaryService.pushDailySummary).toHaveBeenCalledWith({ force: true });
+      expect(h.dailySummaryService.pushDailySummary).toHaveBeenCalledWith({
+        force: true,
+        scope: 'auto',
+        triggerType: 'manual_today',
+        replyMsgId: 'msg-t1',
+      });
       expect(h.kookClient.sendChannelMessage).not.toHaveBeenCalled();
 
       // 2. No matches recorded today -> replies with clear Chinese prompt
       h.dailySummaryService.pushDailySummary.mockResolvedValueOnce({
         sent: false,
+        status: 'no_matches',
         gamingDate: '2026-12-15',
         matchCount: 0,
         playerCount: 0,
@@ -1319,6 +1338,7 @@ describe('KookCommandHandler', () => {
         force: true,
         markAsSent: false,
         priority: 'high',
+        replyMsgId: 'msg-m-pre',
       });
 
       // 4. No arg at 2026-12-01 06:00+08:00 (gaming month 2026-12 -> default prev 2026-11), plus explicit past & realtime
@@ -1334,6 +1354,7 @@ describe('KookCommandHandler', () => {
         force: true,
         markAsSent: false,
         priority: 'high',
+        replyMsgId: 'msg-m-def',
       });
 
       await h.handler.handleEvent(
@@ -1344,6 +1365,7 @@ describe('KookCommandHandler', () => {
         force: true,
         markAsSent: false,
         priority: 'high',
+        replyMsgId: 'msg-m-past',
       });
 
       await h.handler.handleEvent(
@@ -1354,6 +1376,7 @@ describe('KookCommandHandler', () => {
         force: true,
         markAsSent: false,
         priority: 'high',
+        replyMsgId: 'msg-m-cur',
       });
       expect(h.kookClient.sendChannelMessage).not.toHaveBeenCalled();
 
@@ -1890,11 +1913,18 @@ describe('KookCommandHandler', () => {
           content: '!pubg add Ares_Sniper98k (met)all(met) **vip**',
         }),
       );
+      await h.handler.handleEvent(
+        makeEvent({
+          msg_id: 'msg-kmd-5',
+          content: '!pubg add Ares_Sniper98k **vip**',
+        }),
+      );
 
       const replyUnknown = h.kookClient.sendChannelMessage.mock.calls[0]?.[1] as string;
       const replyAddNotFound = h.kookClient.sendChannelMessage.mock.calls[1]?.[1] as string;
       const replyRemoveNotFound = h.kookClient.sendChannelMessage.mock.calls[2]?.[1] as string;
-      const replyAddOk = h.kookClient.sendChannelMessage.mock.calls[3]?.[1] as string;
+      const replyAddRejected = h.kookClient.sendChannelMessage.mock.calls[3]?.[1] as string;
+      const replyAddOk = h.kookClient.sendChannelMessage.mock.calls[4]?.[1] as string;
 
       expect(replyUnknown).not.toContain('(met)all(met)');
       expect(replyUnknown).toContain('\\(met\\)all\\(met\\)');
@@ -1905,9 +1935,8 @@ describe('KookCommandHandler', () => {
       expect(replyRemoveNotFound).not.toContain('[click](https://evil.test)');
       expect(replyRemoveNotFound).toContain('\\[click\\]\\(https://evil.test\\)');
 
+      expect(replyAddRejected).toContain('备注名不合规');
       expect(replyAddOk).toContain('Ares_Sniper98k');
-      expect(replyAddOk).not.toContain('(met)all(met)');
-      expect(replyAddOk).toContain('\\(met\\)all\\(met\\)');
       expect(replyAddOk).toContain('\\*\\*vip\\*\\*');
     });
   });
@@ -2275,6 +2304,7 @@ describe('detectPublicKeyLeak & MultiChannelCommandRouter (RF-4)', () => {
       force: true,
       markAsSent: false,
       priority: 'high',
+      replyMsgId: 'mm-1',
     });
 
     await h.router.handleEvent(
@@ -2286,5 +2316,459 @@ describe('detectPublicKeyLeak & MultiChannelCommandRouter (RF-4)', () => {
       '本频道未启用月度战报功能。',
       { tempTargetId: 'u2' },
     );
+  });
+
+  it('wakes hibernated channel on !pubg command, records command activity, routes self_exited_guild/deleted_channel/claim DM', async () => {
+    const db = openDatabase(':memory:');
+    openDbs.push(db);
+    const chHiber = makeFakeRuntime(db, 'chan-hiber');
+    chHiber.rosterStore.upsertPlayer({ accountId: 'acc-h', pubgName: 'HiberPlayer' });
+
+    const runtimeMap = new Map<string, ChannelRuntimeLike>();
+    const wakeChannelIfHibernated = vi.fn(async (channelId: string) => {
+      if (channelId === 'chan-hiber') {
+        runtimeMap.set('chan-hiber', chHiber.runtime);
+        return chHiber.runtime;
+      }
+      return null;
+    });
+    const onCommandActivity = vi.fn();
+    const guildLifecycleService = {
+      handleSelfJoinedGuild: vi.fn(async () => ({ admitted: true, action: 'silent' as const })),
+      handleSelfExitedGuild: vi.fn(async () => {}),
+      handleDeletedChannel: vi.fn(async () => {}),
+      handleClaimCommand: vi.fn(async (_uid: string, gid: string) => ({
+        ok: true,
+        message: `claimed:${gid}`,
+      })),
+    };
+    const restClient = {
+      sendChannelMessage: vi.fn(
+        async (
+          _channelId: string,
+          _content: string,
+          _options?: string | SendChannelMessageOptions,
+        ) => ({ msgId: 'out-1' }),
+      ),
+      deleteChannelMessage: vi.fn(async () => {}),
+      createUserChat: vi.fn(async () => ({
+        chatCode: 'dm-code-1',
+        isFriend: false,
+        isBlocked: false,
+        isTargetBlocked: false,
+      })),
+      sendDirectMessage: vi.fn(async () => ({ msgId: 'dm-out-1' })),
+    };
+    const router = new MultiChannelCommandRouter({
+      channelManager: {
+        getChannel: (id) => runtimeMap.get(id),
+        listChannels: () => [...runtimeMap.values()],
+        getActiveChannelCount: () => runtimeMap.size,
+        getMaxActiveChannels: () => 10,
+        isFileManagedChannel: () => false,
+        getChannelSource: () => 'dynamic',
+        upsertDynamicChannel: vi.fn(async () => null),
+        disableDynamicChannel: vi.fn(async () => {}),
+        removeDynamicChannel: vi.fn(async () => {}),
+        getGlobalHealthSummary: () => ({
+          activeChannels: runtimeMap.size,
+          maxActiveChannels: 10,
+          totalTrackedPlayers: 1,
+          channels: [],
+        }),
+      },
+      restClient,
+      guildLifecycleService,
+      wakeChannelIfHibernated,
+      onCommandActivity,
+    });
+
+    // 1. Hibernated channel receives !pubg list -> woken first, activity recorded, command responds
+    await router.handleEvent(makeEvent({ target_id: 'chan-hiber', msg_id: 'm-w', content: '!pubg list' }));
+    expect(wakeChannelIfHibernated).toHaveBeenCalledWith('chan-hiber');
+    expect(onCommandActivity).toHaveBeenCalledWith('chan-hiber');
+    expect(restClient.sendChannelMessage.mock.calls[0]?.[1]).toContain('HiberPlayer');
+
+    // 2. self_exited_guild & deleted_channel (reading extra.body.id)
+    await router.handleEvent({
+      ...makeEvent({ type: 255, content: '', target_id: '' }),
+      extra: { type: 'self_exited_guild', body: { guild_id: 'g-exit' } },
+    });
+    expect(guildLifecycleService.handleSelfExitedGuild).toHaveBeenCalledWith('g-exit');
+
+    await router.handleEvent({
+      ...makeEvent({ type: 255, content: '', target_id: 'g-del' }),
+      extra: { type: 'deleted_channel', body: { id: 'ch-del-1' } },
+    });
+    expect(guildLifecycleService.handleDeletedChannel).toHaveBeenCalledWith('g-del', 'ch-del-1');
+
+    // 3. PERSON DM !pubg claim <guild_id>
+    await router.handleEvent(
+      makeEvent({ channel_type: 'PERSON', author_id: 'owner-1', content: '!pubg claim g-99' }),
+    );
+    expect(guildLifecycleService.handleClaimCommand).toHaveBeenCalledWith('owner-1', 'g-99');
+    expect(restClient.sendDirectMessage).toHaveBeenCalledWith(
+      'dm-code-1',
+      'claimed:g-99',
+      { type: 9 },
+    );
+  });
+});
+
+describe('RF-3: global binding, proxy-bind auth, @mention anti-spoof, displayName sanitization, sizeTier/watch, temp watch & quota cooldown', () => {
+  const openDbs: DatabaseSync[] = [];
+
+  afterEach(() => {
+    while (openDbs.length > 0) {
+      openDbs.pop()!.close();
+    }
+  });
+
+  function createRf3Harness(options?: {
+    sizeTier?: 'small' | 'large';
+    tier?: 'shared_trial' | 'byok_standard' | 'vip';
+    maxAutoWatch?: number;
+    adminKookIds?: string[];
+    botUserId?: string;
+    dailyMsgCap?: number;
+    nowMs?: () => number;
+  }) {
+    const db = openDatabase(':memory:');
+    openDbs.push(db);
+    const nowMs = options?.nowMs ?? (() => Date.parse('2026-12-26T08:00:00.000Z'));
+    const rosterStore = new RosterStore(db, CHANNEL_ID, () => new Date(nowMs()).toISOString());
+    const matchStore = new MatchStore(db, CHANNEL_ID, nowMs);
+    const userBindingStore = new UserBindingStore(db, () => new Date(nowMs()).toISOString());
+    const quotaGuard = new KookQuotaGuard({ dailyLimit: 1000, heavyCommandCooldownMs: 15_000, nowMs });
+
+    const pubgClient = {
+      fetchPlayersByNames: vi.fn(async (platform: PubgPlatform, names: string[]) =>
+        names.map((name) => ({
+          accountId: `account.${name.toLowerCase()}`,
+          name,
+          platform,
+          matchIds: [`m-${name.toLowerCase()}-1`],
+        })),
+      ),
+      fetchPlayersByIds: vi.fn(async (platform: PubgPlatform, ids: string[]) =>
+        ids.map((id) => ({
+          accountId: id,
+          name: id.replace('account.', ''),
+          platform,
+          matchIds: [`m-${id}-latest`],
+        })),
+      ),
+      checkApiStatus: vi.fn(async () => ({
+        ok: true,
+        latencyMs: 50,
+        httpStatus: 200,
+        proxyEnabled: false,
+      })),
+    };
+
+    const kookClient = {
+      sendChannelMessage: vi.fn(
+        async (
+          _channelId: string,
+          _content: string,
+          _options?: string | SendChannelMessageOptions,
+        ) => ({ msgId: 'out-msg-1' }),
+      ),
+    };
+
+    const matchProcessor = {
+      processMatch: vi.fn(async (matchId: string) => ({
+        matchId,
+        pushedRosters: 1,
+        failedRosters: 0,
+      })),
+    };
+
+    const dailySummaryService = {
+      pushDailySummary: vi.fn(async () => ({
+        sent: true,
+        status: 'sent' as const,
+        gamingDate: '2026-12-26',
+        matchCount: 3,
+        playerCount: 3,
+      })),
+      getActiveGroupCount: vi.fn(() => 2),
+    };
+
+    const poller = {
+      bootstrapPlayerMatches: vi.fn((ids: string[]) => matchStore.baselineMatches(ids)),
+      activateFastPolling: vi.fn(() => ({
+        activated: true,
+        alreadyActive: false,
+        rescheduled: true,
+        status: {
+          mode: 'active_boost' as const,
+          currentIntervalSec: 120,
+          fastIntervalSec: 120,
+          activeIdleMinutes: 26,
+          scheduledIntervalSec: 600,
+          activeCron: '0 18 * * *',
+          boostExpiresAtMs: nowMs() + 26 * 60_000,
+          boostRemainingSec: 26 * 60,
+          nextTransitionAtMs: null,
+        },
+      })),
+    };
+
+    const onCommandActivity = vi.fn();
+    const handler = new KookCommandHandler({
+      rosterStore,
+      matchStore,
+      userBindingStore,
+      pubgClient,
+      kookClient,
+      matchProcessor,
+      dailySummaryService,
+      poller,
+      quotaGuard,
+      botUserId: options?.botUserId ?? '88888888',
+      onCommandActivity,
+      nowMs,
+      config: {
+        kookChannelId: CHANNEL_ID,
+        pubgPlatform: 'steam',
+        adminKookIds: options?.adminKookIds ?? ['100001'],
+        interactionMode: 'interactive',
+        adviceMode: 'rules',
+        sizeTier: options?.sizeTier ?? 'small',
+        tier: options?.tier ?? 'byok_standard',
+        maxAutoWatch: options?.maxAutoWatch ?? 10,
+        dailyMsgCap: options?.dailyMsgCap ?? 200,
+        timezone: 'Asia/Shanghai',
+      },
+    });
+
+    return {
+      db,
+      rosterStore,
+      matchStore,
+      userBindingStore,
+      quotaGuard,
+      pubgClient,
+      kookClient,
+      matchProcessor,
+      dailySummaryService,
+      poller,
+      onCommandActivity,
+      handler,
+    };
+  }
+
+  it('enforces sizeTier auto_watch linkage on bind, global binding fallback on last/today, and admin-only proxy-bind with @mention anti-spoof & displayName sanitization', async () => {
+    // Small channel -> autoWatch = true
+    const small = createRf3Harness({ sizeTier: 'small', maxAutoWatch: 2 });
+    await small.handler.handleEvent(
+      makeEvent({ author_id: '200001', msg_id: 'm1', content: '!pubg bind Alice 阿丽' }),
+    );
+    expect(small.rosterStore.findByAccountId('account.alice')?.autoWatch).toBe(true);
+    expect(small.userBindingStore.getByKookUserId('200001')?.accountId).toBe('account.alice');
+
+    // URL and (met)all(met) rejected in displayName
+    await small.handler.handleEvent(
+      makeEvent({ author_id: '200002', msg_id: 'm-url', content: '!pubg bind Bob https://spam.io' }),
+    );
+    expect(small.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('备注名不合规');
+    expect(small.kookClient.sendChannelMessage.mock.calls.at(-1)?.[2]).toEqual({ tempTargetId: '200002' });
+
+    await small.handler.handleEvent(
+      makeEvent({ author_id: '200002', msg_id: 'm-met', content: '!pubg bind Bob (met)all(met)' }),
+    );
+    expect(small.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('备注名不合规');
+    expect(small.rosterStore.findByAccountId('account.bob')).toBeNull();
+
+    // Non-admin proxy-bind rejected via @mention AND explicit 6-12 digit KOOK ID
+    await small.handler.handleEvent(
+      makeEvent({
+        author_id: '200002',
+        msg_id: 'm-p1',
+        content: '!pubg bind Bob (met)200099(met)',
+        extra: { mention: ['200099'], author: { id: '200002', bot: false } },
+      }),
+    );
+    expect(small.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('权限不足');
+    expect(small.kookClient.sendChannelMessage.mock.calls.at(-1)?.[2]).toEqual({ tempTargetId: '200002' });
+
+    await small.handler.handleEvent(
+      makeEvent({
+        author_id: '200002',
+        msg_id: 'm-p2',
+        content: '!pubg bind Bob 200099',
+      }),
+    );
+    expect(small.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('权限不足');
+
+    // Spoofed mention (not in extra.mention) is ignored and binds sender itself
+    await small.handler.handleEvent(
+      makeEvent({
+        author_id: '200002',
+        msg_id: 'm-spoof',
+        content: '!pubg bind Bob (met)200099(met)',
+        extra: { mention: [], author: { id: '200002', bot: false } },
+      }),
+    );
+    expect(small.rosterStore.findByAccountId('account.bob')?.kookUserId).toBe('200002');
+    expect(small.userBindingStore.getByKookUserId('200099')).toBeNull();
+
+    // Admin proxy-bind succeeds and respects maxAutoWatch (already 2/2 -> autoWatch = false!)
+    await small.handler.handleEvent(
+      makeEvent({
+        author_id: '100001',
+        msg_id: 'm-admin-bind',
+        content: '!pubg bind Charlie (met)200099(met) 查理',
+        extra: { mention: ['200099'], author: { id: '100001', bot: false } },
+      }),
+    );
+    const charlie = small.rosterStore.findByAccountId('account.charlie')!;
+    expect(charlie.kookUserId).toBe('200099');
+    expect(charlie.displayName).toBe('查理');
+    expect(charlie.autoWatch).toBe(false);
+    expect(small.userBindingStore.getByKookUserId('200099')?.accountId).toBe('account.charlie');
+
+    // Global binding fallback in a brand-new large channel with zero channel_players rows
+    const large = createRf3Harness({ sizeTier: 'large', maxAutoWatch: 5 });
+    large.userBindingStore.upsert({
+      kookUserId: '300001',
+      accountId: 'account.crossguild',
+      pubgName: 'CrossGuildPro',
+      platform: 'steam',
+    });
+    await large.handler.handleEvent(
+      makeEvent({ author_id: '300001', msg_id: 'm-cross-last', content: '!pubg last' }),
+    );
+    expect(large.matchProcessor.processMatch).toHaveBeenCalledWith(
+      'm-account.crossguild-latest',
+      'steam',
+      {
+        force: true,
+        focusAccountId: 'account.crossguild',
+        replyMsgId: 'm-cross-last',
+      },
+    );
+
+    // Unbind --global rejected for proxy, allowed for self
+    await large.handler.handleEvent(
+      makeEvent({
+        author_id: '100001',
+        msg_id: 'm-ug-deny',
+        content: '!pubg unbind 300001 --global',
+      }),
+    );
+    expect(large.userBindingStore.getByKookUserId('300001')).not.toBeNull();
+
+    await large.handler.handleEvent(
+      makeEvent({
+        author_id: '300001',
+        msg_id: 'm-ug-ok',
+        content: '!pubg unbind --global',
+      }),
+    );
+    expect(large.userBindingStore.getByKookUserId('300001')).toBeNull();
+  });
+
+  it('activates temp watch on !pubg start in large channel, expires after 26m, partitions !pubg watch list, handles ambiguous_groups on !pubg today, cooldown, and rich !pubg status', async () => {
+    let currentMs = Date.parse('2026-12-26T10:00:00.000Z');
+    const h = createRf3Harness({ sizeTier: 'large', maxAutoWatch: 10, nowMs: () => currentMs });
+
+    // Bind player in large channel -> autoWatch = false
+    await h.handler.handleEvent(
+      makeEvent({ author_id: '400001', msg_id: 'mb1', content: '!pubg bind BigChanUser' }),
+    );
+    expect(h.rosterStore.findByAccountId('account.bigchanuser')?.autoWatch).toBe(false);
+    expect(h.rosterStore.listActiveForPolling(currentMs)).toHaveLength(0);
+
+    // !pubg start activates 26-minute temp watch
+    await h.handler.handleEvent(
+      makeEvent({ author_id: '400001', msg_id: 'ms1', content: '!pubg start' }),
+    );
+    expect(h.rosterStore.listActiveForPolling(currentMs)).toHaveLength(1);
+    expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1]).toContain('临时激活');
+
+    // !pubg watch list shows partitioned sections
+    await h.handler.handleEvent(
+      makeEvent({ author_id: '400001', msg_id: 'ml1', content: '!pubg watch list' }),
+    );
+    const listText = h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
+    expect(listText).toContain('常驻自动监控 (0/10)');
+    expect(listText).toContain('临时激活 (1/10)');
+
+    // After 26m + 1ms, temp watch expires and leaves polling pool
+    currentMs += 26 * 60_000 + 1;
+    expect(h.rosterStore.listActiveForPolling(currentMs)).toHaveLength(0);
+
+    // Admin promotes player with !pubg watch add, then removes with !pubg watch remove (keeps binding!)
+    await h.handler.handleEvent(
+      makeEvent({
+        author_id: '100001',
+        msg_id: 'mw-add',
+        content: '!pubg watch add (met)400001(met)',
+        extra: { mention: ['400001'], author: { id: '100001', bot: false } },
+      }),
+    );
+    expect(h.rosterStore.findByAccountId('account.bigchanuser')?.autoWatch).toBe(true);
+
+    await h.handler.handleEvent(
+      makeEvent({
+        author_id: '100001',
+        msg_id: 'mw-rm',
+        content: '!pubg watch remove (met)400001(met)',
+        extra: { mention: ['400001'], author: { id: '100001', bot: false } },
+      }),
+    );
+    const afterWatchRm = h.rosterStore.findByAccountId('account.bigchanuser')!;
+    expect(afterWatchRm.autoWatch).toBe(false);
+    expect(afterWatchRm.isActive).toBe(true);
+    expect(afterWatchRm.kookUserId).toBe('400001');
+
+    // !pubg today ambiguous_groups sends temp_target_id listing squads and hinting !pubg today all
+    h.dailySummaryService.pushDailySummary.mockResolvedValueOnce({
+      sent: false,
+      status: 'ambiguous_groups',
+      gamingDate: '2026-12-26',
+      matchCount: 4,
+      playerCount: 6,
+      skippedReason: 'ambiguous_groups',
+      groups: [
+        { groupKey: 'g1', label: '车队 A', matchCount: 2, coreAccountIds: [], allAccountIds: [], lastMatchFinishedAtMs: currentMs },
+        { groupKey: 'g2', label: '车队 B', matchCount: 2, coreAccountIds: [], allAccountIds: [], lastMatchFinishedAtMs: currentMs },
+      ],
+    } as never);
+    await h.handler.handleEvent(makeEvent({ author_id: '400002', msg_id: 'mt-amb', content: '!pubg today' }));
+    const ambReply = h.kookClient.sendChannelMessage.mock.calls.at(-1)!;
+    expect(ambReply[1]).toContain('车队 A');
+    expect(ambReply[1]).toContain('!pubg today all');
+    expect(ambReply[2]).toEqual({ tempTargetId: '400002' });
+
+    // 15s heavy command cooldown: 2nd call notifies once via temp_target_id, 3rd call silent
+    const callsBeforeCd = h.kookClient.sendChannelMessage.mock.calls.length;
+    await h.handler.handleEvent(makeEvent({ author_id: '400002', msg_id: 'mt-cd1', content: '!pubg today all' }));
+    await h.handler.handleEvent(makeEvent({ author_id: '400002', msg_id: 'mt-cd2', content: '!pubg today all' }));
+    expect(h.kookClient.sendChannelMessage.mock.calls.length).toBe(callsBeforeCd + 1);
+    expect(h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[2]).toEqual({ tempTargetId: '400002' });
+
+    // !pubg status displays sizeTier, tier, watch slots, active group count, and quota without retention keys
+    h.quotaGuard.recordSend({ channelId: CHANNEL_ID, kind: 'billed', dailyCap: 200 });
+    await h.handler.handleEvent(makeEvent({ author_id: '400001', msg_id: 'mst', content: '!pubg status' }));
+    const statusText = h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
+    expect(statusText).toContain('large');
+    expect(statusText).toContain('byok_standard');
+    expect(statusText).toContain('0/10');
+    expect(statusText).toContain('2 组');
+    expect(statusText).toContain('1/200');
+
+    // When >10 busier channels push this channel out of topChannels, !pubg status must still report real usage via getChannelUsedToday
+    for (let i = 1; i <= 11; i += 1) {
+      const busyId = `busy-chan-${i}`;
+      h.quotaGuard.recordSend({ channelId: busyId, kind: 'billed', dailyCap: 200 });
+      h.quotaGuard.recordSend({ channelId: busyId, kind: 'billed', dailyCap: 200 });
+    }
+    expect(h.quotaGuard.getSnapshot().topChannels.some((c) => c.channelId === CHANNEL_ID)).toBe(false);
+    await h.handler.handleEvent(makeEvent({ author_id: '400001', msg_id: 'mst-top10', content: '!pubg status' }));
+    const statusOverflowText = h.kookClient.sendChannelMessage.mock.calls.at(-1)?.[1] as string;
+    expect(statusOverflowText).toContain('1/200');
   });
 });

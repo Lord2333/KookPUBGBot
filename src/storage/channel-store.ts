@@ -1,4 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
+import {
+  CHANNEL_SIZE_TIERS,
+  CHANNEL_TIERS,
+  type ChannelSizeTier,
+  type ChannelTier,
+} from '../config/channels-config.js';
 import type {
   AdviceMode,
   InteractionMode,
@@ -10,6 +16,8 @@ import type {
 import { parsePollScheduleJson } from '../pipeline/poll-schedule.js';
 import { buildSecretAad, type SecretBox } from '../security/secret-box.js';
 import { withTransaction } from './db.js';
+
+export { CHANNEL_SIZE_TIERS, CHANNEL_TIERS, type ChannelSizeTier, type ChannelTier };
 
 export interface DynamicChannelRecord {
   channelId: string;
@@ -47,6 +55,16 @@ export interface DynamicChannelRecord {
   adminKookIds: string[];
   ownerKookId: string;
   inviteCodeUsed: string | null;
+  tier: ChannelTier;
+  sizeTier: ChannelSizeTier;
+  maxAutoWatch: number;
+  useSharedPubgPool: boolean;
+  sharedPubgKeyId: string | null;
+  allowPrivateLlmUrl: boolean;
+  dailyMsgCap: number;
+  hibernatedAt: string | null;
+  lastMatchAt: string | null;
+  lastCommandAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -86,6 +104,16 @@ export interface InsertDynamicChannelInput {
   adminKookIds?: readonly string[];
   ownerKookId: string;
   inviteCodeUsed?: string | null;
+  tier?: ChannelTier;
+  sizeTier?: ChannelSizeTier;
+  maxAutoWatch?: number;
+  useSharedPubgPool?: boolean;
+  sharedPubgKeyId?: string | null;
+  allowPrivateLlmUrl?: boolean;
+  dailyMsgCap?: number;
+  hibernatedAt?: string | null;
+  lastMatchAt?: string | null;
+  lastCommandAt?: string | null;
 }
 
 export interface UpdateDynamicChannelPatch {
@@ -120,6 +148,16 @@ export interface UpdateDynamicChannelPatch {
   llmTimeoutMs?: number;
   llmMaxRetries?: number;
   adminKookIds?: readonly string[];
+  tier?: ChannelTier;
+  sizeTier?: ChannelSizeTier;
+  maxAutoWatch?: number;
+  useSharedPubgPool?: boolean;
+  sharedPubgKeyId?: string | null;
+  allowPrivateLlmUrl?: boolean;
+  dailyMsgCap?: number;
+  hibernatedAt?: string | null;
+  lastMatchAt?: string | null;
+  lastCommandAt?: string | null;
 }
 
 export class ChannelAlreadyExistsError extends Error {
@@ -167,6 +205,16 @@ interface RawChannelRow {
   admin_kook_ids_json: string;
   owner_kook_id: string;
   invite_code_used: string | null;
+  tier: ChannelTier;
+  size_tier: ChannelSizeTier;
+  max_auto_watch: number;
+  use_shared_pubg_pool: number;
+  shared_pubg_key_id: string | null;
+  allow_private_llm_url: number;
+  daily_msg_cap: number;
+  hibernated_at: string | null;
+  last_match_at: string | null;
+  last_command_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -178,11 +226,23 @@ const SELECT_CHANNEL_COLUMNS = `
   include_ibr, include_arcade, include_custom, daily_summary_enabled, monthly_summary_enabled, timezone,
   advice_mode, use_default_llm, llm_base_url, llm_api_key_enc, llm_model,
   llm_scope, llm_style, llm_extra_prompt, llm_timeout_ms, llm_max_retries,
-  admin_kook_ids_json, owner_kook_id, invite_code_used, created_at, updated_at
+  admin_kook_ids_json, owner_kook_id, invite_code_used,
+  tier, size_tier, max_auto_watch, use_shared_pubg_pool, shared_pubg_key_id,
+  allow_private_llm_url, daily_msg_cap, hibernated_at, last_match_at, last_command_at,
+  created_at, updated_at
 `;
 
 const PUBG_API_KEY_FIELD = 'pubg_api_key';
 const LLM_API_KEY_FIELD = 'llm_api_key';
+const CHANNEL_DELETE_BATCH_SIZE = 1000;
+const CHANNEL_BUSINESS_TABLES = [
+  'channel_players',
+  'processed_matches',
+  'daily_match_stats',
+  'match_report_cache',
+  'daily_summary_pushes',
+  'channel_meta',
+] as const;
 
 function isPrimaryKeyConflict(error: unknown): boolean {
   if (!error || typeof error !== 'object') {
@@ -333,7 +393,12 @@ export class ChannelStore {
     }
 
     const useDefaultPubgKey = input.useDefaultPubgKey ?? false;
+    const useSharedPubgPool = input.useSharedPubgPool ?? false;
     const useDefaultLlm = input.useDefaultLlm ?? false;
+
+    if (useSharedPubgPool && input.pubgApiKey !== undefined && input.pubgApiKey !== null) {
+      throw new Error('Cannot specify pubgApiKey when useSharedPubgPool is true');
+    }
 
     const pubgApiKeyEnc = this.encryptSecretForWrite(
       channelId,
@@ -361,6 +426,7 @@ export class ChannelStore {
       normalizedAdmins.unshift(ownerKookId);
     }
 
+    const normalizedInviteCode = input.inviteCodeUsed?.trim().toUpperCase() || null;
     const now = this.nowIso();
 
     try {
@@ -373,7 +439,10 @@ export class ChannelStore {
              include_ibr, include_arcade, include_custom, daily_summary_enabled, monthly_summary_enabled, timezone,
              advice_mode, use_default_llm, llm_base_url, llm_api_key_enc, llm_model,
              llm_scope, llm_style, llm_extra_prompt, llm_timeout_ms, llm_max_retries,
-             admin_kook_ids_json, owner_kook_id, invite_code_used, created_at, updated_at
+             admin_kook_ids_json, owner_kook_id, invite_code_used,
+             tier, size_tier, max_auto_watch, use_shared_pubg_pool, shared_pubg_key_id,
+             allow_private_llm_url, daily_msg_cap, hibernated_at, last_match_at, last_command_at,
+             created_at, updated_at
            ) VALUES (
              ?, ?, ?, 'dynamic', ?, ?,
              ?, ?, ?, ?, ?,
@@ -381,7 +450,10 @@ export class ChannelStore {
              ?, ?, ?, ?, ?, ?,
              ?, ?, ?, ?, ?,
              ?, ?, ?, ?, ?,
-             ?, ?, ?, ?, ?
+             ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, ?
            )`,
         )
         .run(
@@ -417,7 +489,17 @@ export class ChannelStore {
           input.llmMaxRetries ?? 1,
           JSON.stringify(normalizedAdmins),
           ownerKookId,
-          input.inviteCodeUsed ?? null,
+          normalizedInviteCode,
+          input.tier ?? 'byok_standard',
+          input.sizeTier ?? 'small',
+          input.maxAutoWatch ?? 10,
+          useSharedPubgPool ? 1 : 0,
+          input.sharedPubgKeyId ?? null,
+          (input.allowPrivateLlmUrl ?? false) ? 1 : 0,
+          input.dailyMsgCap ?? 400,
+          input.hibernatedAt ?? null,
+          input.lastMatchAt ?? null,
+          input.lastCommandAt ?? null,
           now,
           now,
         );
@@ -440,7 +522,14 @@ export class ChannelStore {
 
       const nextUseDefaultPubgKey =
         patch.useDefaultPubgKey ?? (existing.use_default_pubg_key === 1);
-      const nextPubgApiKeyEnc = this.resolveUpdatedSecret(
+      const nextUseSharedPubgPool =
+        patch.useSharedPubgPool ?? (existing.use_shared_pubg_pool === 1);
+
+      if (nextUseSharedPubgPool && patch.pubgApiKey !== undefined && patch.pubgApiKey !== null) {
+        throw new Error('Cannot specify pubgApiKey when useSharedPubgPool is true');
+      }
+
+      let nextPubgApiKeyEnc = this.resolveUpdatedSecret(
         channelId,
         PUBG_API_KEY_FIELD,
         existing.pubg_api_key_enc,
@@ -450,6 +539,16 @@ export class ChannelStore {
         'pubgApiKey',
         'useDefaultPubgKey',
       );
+      if (patch.useSharedPubgPool === true && patch.pubgApiKey === undefined) {
+        nextPubgApiKeyEnc = null;
+      }
+
+      const nextSharedPubgKeyId =
+        patch.sharedPubgKeyId !== undefined
+          ? patch.sharedPubgKeyId
+          : patch.useSharedPubgPool === false
+            ? null
+            : existing.shared_pubg_key_id;
 
       const nextUseDefaultLlm = patch.useDefaultLlm ?? (existing.use_default_llm === 1);
       const nextLlmApiKeyEnc = this.resolveUpdatedSecret(
@@ -516,6 +615,16 @@ export class ChannelStore {
                llm_timeout_ms = ?,
                llm_max_retries = ?,
                admin_kook_ids_json = ?,
+               tier = ?,
+               size_tier = ?,
+               max_auto_watch = ?,
+               use_shared_pubg_pool = ?,
+               shared_pubg_key_id = ?,
+               allow_private_llm_url = ?,
+               daily_msg_cap = ?,
+               hibernated_at = ?,
+               last_match_at = ?,
+               last_command_at = ?,
                updated_at = ?
            WHERE channel_id = ?`,
         )
@@ -566,6 +675,20 @@ export class ChannelStore {
           patch.llmTimeoutMs ?? existing.llm_timeout_ms,
           patch.llmMaxRetries ?? existing.llm_max_retries,
           nextAdminIdsJson,
+          patch.tier ?? existing.tier,
+          patch.sizeTier ?? existing.size_tier,
+          patch.maxAutoWatch ?? existing.max_auto_watch,
+          nextUseSharedPubgPool ? 1 : 0,
+          nextSharedPubgKeyId,
+          patch.allowPrivateLlmUrl !== undefined
+            ? patch.allowPrivateLlmUrl
+              ? 1
+              : 0
+            : existing.allow_private_llm_url,
+          patch.dailyMsgCap ?? existing.daily_msg_cap,
+          patch.hibernatedAt !== undefined ? patch.hibernatedAt : existing.hibernated_at,
+          patch.lastMatchAt !== undefined ? patch.lastMatchAt : existing.last_match_at,
+          patch.lastCommandAt !== undefined ? patch.lastCommandAt : existing.last_command_at,
           now,
           channelId,
         );
@@ -600,19 +723,124 @@ export class ChannelStore {
     return Number(result.changes) > 0;
   }
 
+  updateActivityTimestamps(
+    channelId: string,
+    timestamps: { lastMatchAt?: string | null; lastCommandAt?: string | null },
+  ): boolean {
+    const sets: string[] = [];
+    const params: Array<string | null> = [];
+    if (timestamps.lastMatchAt !== undefined) {
+      sets.push('last_match_at = ?');
+      params.push(timestamps.lastMatchAt);
+    }
+    if (timestamps.lastCommandAt !== undefined) {
+      sets.push('last_command_at = ?');
+      params.push(timestamps.lastCommandAt);
+    }
+    if (sets.length === 0) {
+      return false;
+    }
+    sets.push('updated_at = ?');
+    params.push(this.nowIso(), channelId);
+    const result = this.db
+      .prepare(`UPDATE channels SET ${sets.join(', ')} WHERE channel_id = ?`)
+      .run(...params);
+    return Number(result.changes) > 0;
+  }
+
+  setHibernated(channelId: string, hibernatedAt: string | null): boolean {
+    const result = this.db
+      .prepare('UPDATE channels SET hibernated_at = ?, updated_at = ? WHERE channel_id = ?')
+      .run(hibernatedAt, this.nowIso(), channelId);
+    return Number(result.changes) > 0;
+  }
+
+  listByGuildId(guildId: string): DynamicChannelRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT ${SELECT_CHANNEL_COLUMNS}
+         FROM channels
+         WHERE guild_id = ?
+         ORDER BY created_at ASC, channel_id ASC`,
+      )
+      .all(guildId) as unknown as RawChannelRow[];
+    return rows.map((row) => this.mapRow(row));
+  }
+
+  listUsingSharedKey(sharedKeyId: string): DynamicChannelRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT ${SELECT_CHANNEL_COLUMNS}
+         FROM channels
+         WHERE use_shared_pubg_pool = 1 AND shared_pubg_key_id = ?
+         ORDER BY created_at ASC, channel_id ASC`,
+      )
+      .all(sharedKeyId) as unknown as RawChannelRow[];
+    return rows.map((row) => this.mapRow(row));
+  }
+
+  reassignSharedKey(fromKeyId: string, toKeyId: string | null): number {
+    const result = this.db
+      .prepare(
+        `UPDATE channels
+         SET shared_pubg_key_id = ?, updated_at = ?
+         WHERE use_shared_pubg_pool = 1 AND shared_pubg_key_id = ?`,
+      )
+      .run(toKeyId, this.nowIso(), fromKeyId);
+    return Number(result.changes);
+  }
+
+  listByInviteCode(code: string): DynamicChannelRecord[] {
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) {
+      return [];
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT ${SELECT_CHANNEL_COLUMNS}
+         FROM channels
+         WHERE UPPER(invite_code_used) = ?
+         ORDER BY created_at ASC, channel_id ASC`,
+      )
+      .all(normalized) as unknown as RawChannelRow[];
+    return rows.map((row) => this.mapRow(row));
+  }
+
   deleteChannel(channelId: string, options?: { purgeData?: boolean }): boolean {
     const purgeData = options?.purgeData ?? true;
     return withTransaction(this.db, () => {
+      // Always overwrite encrypted secrets to NULL before deleting the row, regardless of purgeData.
+      this.db
+        .prepare(
+          'UPDATE channels SET pubg_api_key_enc = NULL, llm_api_key_enc = NULL WHERE channel_id = ?',
+        )
+        .run(channelId);
       const result = this.db.prepare('DELETE FROM channels WHERE channel_id = ?').run(channelId);
       if (purgeData) {
-        this.db.prepare('DELETE FROM channel_players WHERE channel_id = ?').run(channelId);
-        this.db.prepare('DELETE FROM processed_matches WHERE channel_id = ?').run(channelId);
-        this.db.prepare('DELETE FROM daily_match_stats WHERE channel_id = ?').run(channelId);
-        this.db.prepare('DELETE FROM channel_meta WHERE channel_id = ?').run(channelId);
-        this.db.prepare('DELETE FROM match_report_cache WHERE channel_id = ?').run(channelId);
+        for (const table of CHANNEL_BUSINESS_TABLES) {
+          this.deleteChannelRowsBatched(table, channelId);
+        }
       }
       return Number(result.changes) > 0;
     });
+  }
+
+  private deleteChannelRowsBatched(
+    table: (typeof CHANNEL_BUSINESS_TABLES)[number],
+    channelId: string,
+  ): void {
+    const stmt = this.db.prepare(
+      `DELETE FROM ${table}
+       WHERE rowid IN (
+         SELECT rowid FROM ${table} WHERE channel_id = ? LIMIT ?
+       )`,
+    );
+    while (true) {
+      const res = stmt.run(channelId, CHANNEL_DELETE_BATCH_SIZE);
+      if (Number(res.changes) < CHANNEL_DELETE_BATCH_SIZE) {
+        break;
+      }
+    }
   }
 
   private getRawRow(channelId: string): RawChannelRow | undefined {
@@ -752,6 +980,16 @@ export class ChannelStore {
       adminKookIds: parseAdminIdsJson(row.admin_kook_ids_json, row.channel_id),
       ownerKookId: row.owner_kook_id,
       inviteCodeUsed: row.invite_code_used,
+      tier: row.tier,
+      sizeTier: row.size_tier,
+      maxAutoWatch: Number(row.max_auto_watch),
+      useSharedPubgPool: row.use_shared_pubg_pool === 1,
+      sharedPubgKeyId: row.shared_pubg_key_id,
+      allowPrivateLlmUrl: row.allow_private_llm_url === 1,
+      dailyMsgCap: Number(row.daily_msg_cap),
+      hibernatedAt: row.hibernated_at,
+      lastMatchAt: row.last_match_at,
+      lastCommandAt: row.last_command_at,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };

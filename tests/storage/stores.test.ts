@@ -960,5 +960,60 @@ describe('SQLite database, RosterStore, MatchStore, DailyStatsStore, and LlmSett
       expect(dailyA.getMonthlySummarySent('2026-10')).toBe('2026-11-01T02:00:00.000Z');
     });
   });
+
+  describe('RosterStore v4 auto_watch and temp_watch polling semantics', () => {
+    it('supports listActiveForPolling, setAutoWatch, activateTempWatch, counts, getByKookUserId, and unbindByKookUserId', () => {
+      const db = createMemoryDb();
+      const roster = new RosterStore(db, CH_A);
+      const nowMs = Date.parse('2026-12-26T10:00:00.000Z');
+
+      const p1 = roster.upsertPlayer({ accountId: 'acc-1', pubgName: 'Permanent' });
+      const p2 = roster.upsertPlayer({ accountId: 'acc-2', pubgName: 'SelfOnly', autoWatch: false });
+      const p3 = roster.upsertPlayer({
+        accountId: 'acc-3',
+        pubgName: 'TempActive',
+        autoWatch: false,
+        tempWatchExpiresAtMs: nowMs + 10 * 60_000,
+      });
+      const p4 = roster.upsertPlayer({
+        accountId: 'acc-4',
+        pubgName: 'TempExpired',
+        autoWatch: false,
+        tempWatchExpiresAtMs: nowMs - 1,
+      });
+      expect(p1.player.autoWatch).toBe(true);
+      expect(p2.player.autoWatch).toBe(false);
+      expect(p3.player.tempWatchExpiresAtMs).toBe(nowMs + 10 * 60_000);
+      expect(p4.player.autoWatch).toBe(false);
+
+      expect(roster.countAutoWatch()).toBe(1);
+      expect(roster.countActiveTempWatch(nowMs)).toBe(1);
+      expect(roster.listActiveForPolling(nowMs).map((p) => p.accountId)).toEqual(['acc-1', 'acc-3']);
+
+      // Activate temp watch for p2, promote p3 to auto_watch
+      expect(roster.activateTempWatch('acc-2', nowMs + 26 * 60_000)).toBe(true);
+      expect(roster.setAutoWatch('acc-3', true)).toBe(true);
+      expect(roster.countAutoWatch()).toBe(2);
+      expect(roster.countActiveTempWatch(nowMs)).toBe(1);
+      expect(roster.listActiveForPolling(nowMs).map((p) => p.accountId)).toEqual([
+        'acc-1',
+        'acc-2',
+        'acc-3',
+      ]);
+
+      // After 26 min, acc-2 temp watch expires
+      expect(roster.listActiveForPolling(nowMs + 26 * 60_000).map((p) => p.accountId)).toEqual([
+        'acc-1',
+        'acc-3',
+      ]);
+      expect(roster.countActiveTempWatch(nowMs + 26 * 60_000)).toBe(0);
+
+      // getByKookUserId / unbindByKookUserId aliases
+      expect(roster.bindKookUser('acc-2', 'kook-222').ok).toBe(true);
+      expect(roster.getByKookUserId('kook-222')?.accountId).toBe('acc-2');
+      expect(roster.unbindByKookUserId('kook-222')).toBe(true);
+      expect(roster.getByKookUserId('kook-222')).toBeNull();
+    });
+  });
 });
 
